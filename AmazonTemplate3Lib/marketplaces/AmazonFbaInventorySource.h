@@ -3,6 +3,8 @@
 
 #pragma GCC optimize("O1")
 
+#include <QHash>
+
 #include "AbstractInventorySource.h"
 #include "AbstractInventorySourceFactory.h"
 
@@ -31,6 +33,12 @@ public:
     QCoro::Task<void> fetchSalesUnits(QString sku, int days, int *out) override;
 
     QCoro::Task<void> fetchTracking(QString fulfillmentOrderId, TrackingInfo *out) override;
+    QCoro::Task<void> fetchTrackingByItem(QString fulfillmentOrderId,
+                                          QHash<QString, TrackingInfo> *byItemId,
+                                          TrackingInfo *fallbackOut) override;
+    static void extractTrackingFromFulfillmentOrder(const QJsonObject &detailedOrder,
+                                                    QHash<QString, TrackingInfo> *byItemId,
+                                                    TrackingInfo *fallbackOut);
     QJsonObject previewFulfillmentOrder(FulfillmentRequest request) const override;
     QCoro::Task<bool> createFulfillmentOrder(FulfillmentRequest request) override;
 

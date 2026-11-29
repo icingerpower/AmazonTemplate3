@@ -57,8 +57,26 @@ public:
     // 3 (city), postCode, mobile.
     QCoro::Task<void> fetchOrderAddress(const QString &parentOrderSn, QJsonObject *out);
     QCoro::Task<QJsonArray> fetchLogisticsCompanies();
+    struct ShipmentItem {
+        QString parentOrderSn;
+        QString orderSn;
+        qint64  goodsId = 0;
+        qint64  skuId = 0;
+        int     quantity = 0;
+    };
+    struct ShipmentPackage {
+        QString trackingNumber;
+        QString carrierName;
+        QList<ShipmentItem> items;
+    };
+    // Confirm shipment for one or more packages in a single
+    // bg.logistics.shipment.v2.confirm call.
     // countryCode (e.g. "FR") disambiguates country-specific Temu carriers
     // like swiship(FR) when the source carrier is "Amazon Logistics".
+    QCoro::Task<bool> shipPackages(const QList<ShipmentPackage> &packages,
+                                   const QString &countryCode = {},
+                                   std::function<void(const QString&)> onProgress = {});
+    // Single-item convenience wrapper over shipPackages().
     QCoro::Task<bool> shipOrder(const QString &parentOrderSn, const QString &orderSn,
                                 qint64 goodsId, qint64 skuId, int quantity,
                                 const QString &trackingNumber, const QString &carrierName,

@@ -97,6 +97,12 @@ struct TrackingInfo {
     bool hasTracking() const { return !trackingNumber.isEmpty(); }
 };
 
+// One physical package (tracking + carrier) containing one or more order items.
+struct ShipmentPackage {
+    TrackingInfo tracking;
+    QList<MarketOrder> items;
+};
+
 // Request to create an outbound order at a fulfillment source.
 struct FulfillmentItem {
     QString sku;

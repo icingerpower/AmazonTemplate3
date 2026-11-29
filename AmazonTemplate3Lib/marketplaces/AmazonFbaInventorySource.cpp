@@ -105,13 +105,25 @@ QCoro::Task<void> AmazonFbaInventorySource::fetchSalesUnits(QString sku, int day
     co_await m_api->fetchSalesUnits(sku, days, kEuMarketplaceIds, out);
 }
 
-QCoro::Task<void> AmazonFbaInventorySource::fetchTracking(QString fulfillmentOrderId,
-                                                          TrackingInfo *out)
+void AmazonFbaInventorySource::extractTrackingFromFulfillmentOrder(
+    const QJsonObject &detailedOrder,
+    QHash<QString, TrackingInfo> *byItemId,
+    TrackingInfo *fallbackOut)
 {
-    *out = TrackingInfo{};
-    const QJsonObject detailedOrder = co_await m_api->getFulfillmentOrder(fulfillmentOrderId);
-    if (!m_api->lastError().isEmpty())
-        co_return;
+    if (byItemId) {
+        byItemId->clear();
+        // Seed every known order item with empty tracking so an unshipped item
+        // in a partially-shipped MCF order does not inherit another box's tracking.
+        const QJsonArray orderItems = detailedOrder.value(QStringLiteral("fulfillmentOrderItems")).toArray();
+        for (const QJsonValue &oiVal : orderItems) {
+            const QString itemId = oiVal.toObject()
+                .value(QStringLiteral("sellerFulfillmentOrderItemId")).toString();
+            if (!itemId.isEmpty())
+                byItemId->insert(itemId, TrackingInfo{});
+        }
+    }
+    if (fallbackOut)
+        *fallbackOut = TrackingInfo{};
 
     const QJsonArray shipments = detailedOrder.value(QStringLiteral("fulfillmentShipments")).toArray();
     for (const QJsonValue &shipVal : shipments) {
@@ -119,14 +131,72 @@ QCoro::Task<void> AmazonFbaInventorySource::fetchTracking(QString fulfillmentOrd
         QJsonArray packages = shipObj.value(QStringLiteral("fulfillmentShipmentPackage")).toArray();
         if (packages.isEmpty())
             packages = shipObj.value(QStringLiteral("fulfillmentShipmentPackages")).toArray();
+
+        QHash<int, TrackingInfo> pkgByNumber;
+        TrackingInfo firstShipTracking;
+        int trackedPackageCount = 0;
         for (const QJsonValue &pkgVal : packages) {
             const QJsonObject pkgObj = pkgVal.toObject();
-            out->trackingNumber = pkgObj.value(QStringLiteral("trackingNumber")).toString();
-            out->carrierName    = pkgObj.value(QStringLiteral("carrierCode")).toString();
-            if (out->hasTracking())
-                co_return;
+            TrackingInfo info;
+            info.trackingNumber = pkgObj.value(QStringLiteral("trackingNumber")).toString();
+            info.carrierName    = pkgObj.value(QStringLiteral("carrierCode")).toString();
+            if (!info.hasTracking())
+                continue;
+            ++trackedPackageCount;
+            if (!firstShipTracking.hasTracking())
+                firstShipTracking = info;
+            if (fallbackOut && !fallbackOut->hasTracking())
+                *fallbackOut = info;
+            const int pkgNum = pkgObj.value(QStringLiteral("packageNumber")).toInt(0);
+            if (pkgNum > 0)
+                pkgByNumber.insert(pkgNum, info);
+        }
+
+        if (!byItemId)
+            continue;
+
+        QJsonArray items = shipObj.value(QStringLiteral("fulfillmentShipmentItem")).toArray();
+        if (items.isEmpty())
+            items = shipObj.value(QStringLiteral("fulfillmentShipmentItems")).toArray();
+        for (const QJsonValue &itemVal : items) {
+            const QJsonObject itemObj = itemVal.toObject();
+            const QString itemId = itemObj.value(QStringLiteral("sellerFulfillmentOrderItemId")).toString();
+            if (itemId.isEmpty())
+                continue;
+            const int pkgNum = itemObj.value(QStringLiteral("packageNumber")).toInt(0);
+            TrackingInfo itemTracking;
+            if (pkgNum > 0 && pkgByNumber.contains(pkgNum)) {
+                itemTracking = pkgByNumber.value(pkgNum);
+            } else if (pkgNum <= 0 && trackedPackageCount == 1) {
+                itemTracking = firstShipTracking;
+            }
+            // Keep an already-resolved tracking if the same item appears across shipments.
+            if (!byItemId->contains(itemId) || itemTracking.hasTracking())
+                byItemId->insert(itemId, itemTracking);
         }
     }
+}
+
+QCoro::Task<void> AmazonFbaInventorySource::fetchTracking(QString fulfillmentOrderId,
+                                                          TrackingInfo *out)
+{
+    co_await fetchTrackingByItem(fulfillmentOrderId, nullptr, out);
+}
+
+QCoro::Task<void> AmazonFbaInventorySource::fetchTrackingByItem(QString fulfillmentOrderId,
+                                                                QHash<QString, TrackingInfo> *byItemId,
+                                                                TrackingInfo *fallbackOut)
+{
+    if (byItemId)
+        byItemId->clear();
+    if (fallbackOut)
+        *fallbackOut = TrackingInfo{};
+
+    const QJsonObject detailedOrder = co_await m_api->getFulfillmentOrder(fulfillmentOrderId);
+    if (!m_api->lastError().isEmpty())
+        co_return;
+
+    extractTrackingFromFulfillmentOrder(detailedOrder, byItemId, fallbackOut);
     co_return;
 }
 

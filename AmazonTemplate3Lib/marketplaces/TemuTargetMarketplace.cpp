@@ -109,13 +109,28 @@ QCoro::Task<void> TemuTargetMarketplace::fetchOrderAddress(QString orderId, Ship
     co_return;
 }
 
-QCoro::Task<bool> TemuTargetMarketplace::confirmShipment(MarketOrder order, TrackingInfo tracking,
+QCoro::Task<bool> TemuTargetMarketplace::confirmShipment(QList<ShipmentPackage> packages,
                                                          ProgressFn onProgress)
 {
-    const bool ok = co_await m_api->shipOrder(order.orderId, order.itemId,
-                                              order.goodsId, order.skuId, order.quantity,
-                                              tracking.trackingNumber, tracking.carrierName,
-                                              m_country, onProgress);
+    QList<TemuInventoryApi::ShipmentPackage> temuPackages;
+    temuPackages.reserve(packages.size());
+    for (const ShipmentPackage &pkg : packages) {
+        TemuInventoryApi::ShipmentPackage tp;
+        tp.trackingNumber = pkg.tracking.trackingNumber;
+        tp.carrierName    = pkg.tracking.carrierName;
+        tp.items.reserve(pkg.items.size());
+        for (const MarketOrder &order : pkg.items) {
+            TemuInventoryApi::ShipmentItem item;
+            item.parentOrderSn = order.orderId;
+            item.orderSn       = order.itemId;
+            item.goodsId       = order.goodsId;
+            item.skuId         = order.skuId;
+            item.quantity      = order.quantity;
+            tp.items.append(item);
+        }
+        temuPackages.append(tp);
+    }
+    const bool ok = co_await m_api->shipPackages(temuPackages, m_country, onProgress);
     co_return ok;
 }
 

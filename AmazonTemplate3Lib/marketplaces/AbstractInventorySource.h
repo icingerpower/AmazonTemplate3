@@ -3,6 +3,7 @@
 
 #pragma GCC optimize("O1")
 
+#include <QHash>
 #include <QJsonObject>
 #include <QList>
 #include <QString>
@@ -41,6 +42,16 @@ public:
     // ── Outbound fulfillment ────────────────────────────────────────────
     virtual QCoro::Task<void> fetchTracking(QString fulfillmentOrderId,
                                             TrackingInfo *out) = 0;
+    // Per-item tracking lookup for multi-item orders that may ship in separate
+    // packages. Sources without per-item package mapping fall back to
+    // fetchTracking() via *fallbackOut.
+    virtual QCoro::Task<void> fetchTrackingByItem(QString fulfillmentOrderId,
+                                                  QHash<QString, TrackingInfo> *byItemId,
+                                                  TrackingInfo *fallbackOut)
+    {
+        if (byItemId) byItemId->clear();
+        co_await fetchTracking(fulfillmentOrderId, fallbackOut);
+    }
     // Exact payload createFulfillmentOrder() would send — for confirmation UIs.
     virtual QJsonObject previewFulfillmentOrder(FulfillmentRequest request) const = 0;
     virtual QCoro::Task<bool> createFulfillmentOrder(FulfillmentRequest request) = 0;

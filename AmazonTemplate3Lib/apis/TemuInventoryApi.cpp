@@ -768,17 +768,28 @@ QCoro::Task<QJsonArray> TemuInventoryApi::fetchLogisticsCompanies()
     co_return merged;
 }
 
-QCoro::Task<bool> TemuInventoryApi::shipOrder(const QString &parentOrderSn, const QString &orderSn,
-                                              qint64 goodsId, qint64 skuId, int quantity,
-                                              const QString &trackingNumber, const QString &carrierName,
-                                              const QString &countryCode,
-                                              std::function<void(const QString&)> onProgress)
+QCoro::Task<bool> TemuInventoryApi::shipPackages(const QList<ShipmentPackage> &packages,
+                                                 const QString &countryCode,
+                                                 std::function<void(const QString&)> onProgress)
 {
     m_lastError.clear();
 
-    // 1. Find matched carrier ID
-    qint64 carrierId = 0;
-    QString matchedName;
+    if (packages.isEmpty()) {
+        m_lastError = QStringLiteral("No shipment packages provided");
+        co_return false;
+    }
+    for (const ShipmentPackage &pkg : packages) {
+        if (pkg.trackingNumber.trimmed().isEmpty()) {
+            m_lastError = QStringLiteral("Missing tracking number in shipment package");
+            co_return false;
+        }
+        if (pkg.items.isEmpty()) {
+            m_lastError = QStringLiteral("Shipment package has no order items");
+            co_return false;
+        }
+    }
+
+    // 1. Fetch Temu carriers once for all packages in this confirmation call.
     QStringList availableNames;
     QList<QPair<QString, qint64>> carriers; // name → providerId
     QJsonArray companies = co_await fetchLogisticsCompanies();
@@ -791,84 +802,133 @@ QCoro::Task<bool> TemuInventoryApi::shipOrder(const QString &parentOrderSn, cons
             continue;
         availableNames.append(name);
         carriers.append({name, id});
-
-        if (carrierId == 0 && !carrierName.isEmpty() &&
-            (name.compare(carrierName, Qt::CaseInsensitive) == 0 ||
-             name.contains(carrierName, Qt::CaseInsensitive) ||
-             carrierName.contains(name, Qt::CaseInsensitive))) {
-            carrierId = id;
-            matchedName = name;
-        }
     }
 
-    // Amazon MCF ships as "Amazon Logistics"; on Temu the matching carrier is
-    // "swiship(CC)" (Swiship is Amazon's MCF tracking site), else "Amazon
-    // shiping(CC)" / "Amazon Shipping (CC)".
-    if (carrierId == 0 && carrierName.contains(QLatin1String("amazon"), Qt::CaseInsensitive)
-        && !countryCode.isEmpty()) {
-        const QString ccTag = QStringLiteral("(%1)").arg(countryCode.toLower());
+    auto resolveCarrier = [&](const QString &carrierName, QString *matchedNameOut) -> qint64 {
+        qint64 carrierId = 0;
+        QString matchedName;
         for (const auto &[name, id] : carriers) {
-            const QString nl = name.toLower();
-            if (nl.contains(QLatin1String("swiship")) && nl.contains(ccTag)) {
-                carrierId = id; matchedName = name; break;
+            if (!carrierName.isEmpty() &&
+                (name.compare(carrierName, Qt::CaseInsensitive) == 0 ||
+                 name.contains(carrierName, Qt::CaseInsensitive) ||
+                 carrierName.contains(name, Qt::CaseInsensitive))) {
+                carrierId = id;
+                matchedName = name;
+                break;
             }
         }
-        if (carrierId == 0) {
+
+        // Amazon MCF ships as "Amazon Logistics"; on Temu the matching carrier is
+        // "swiship(CC)" (Swiship is Amazon's MCF tracking site), else "Amazon
+        // shiping(CC)" / "Amazon Shipping (CC)".
+        if (carrierId == 0 && carrierName.contains(QLatin1String("amazon"), Qt::CaseInsensitive)
+            && !countryCode.isEmpty()) {
+            const QString ccTag = QStringLiteral("(%1)").arg(countryCode.toLower());
             for (const auto &[name, id] : carriers) {
                 const QString nl = name.toLower();
-                if (nl.contains(QLatin1String("amazon")) && nl.contains(ccTag)) {
+                if (nl.contains(QLatin1String("swiship")) && nl.contains(ccTag)) {
                     carrierId = id; matchedName = name; break;
                 }
             }
+            if (carrierId == 0) {
+                for (const auto &[name, id] : carriers) {
+                    const QString nl = name.toLower();
+                    if (nl.contains(QLatin1String("amazon")) && nl.contains(ccTag)) {
+                        carrierId = id; matchedName = name; break;
+                    }
+                }
+            }
         }
-    }
+        if (matchedNameOut)
+            *matchedNameOut = matchedName;
+        return carrierId;
+    };
 
-    if (carrierId != 0) {
-        if (onProgress)
-            onProgress(QStringLiteral("Carrier '%1' matched to Temu carrier '%2' (ID %3)")
-                           .arg(carrierName, matchedName).arg(carrierId));
-    } else {
-        // No match — refuse rather than shipping with a wrong carrier.
-        m_lastError = companies.isEmpty()
-            ? QStringLiteral("Temu returned no logistics companies (%1)").arg(m_lastError)
-            : QStringLiteral("Carrier '%1' not found among Temu carriers: %2")
-                  .arg(carrierName, availableNames.join(QStringLiteral(", ")));
-        qWarning() << "Temu shipOrder:" << m_lastError;
-        co_return false;
-    }
-
-    // 2. Build SendRequest item
-    QJsonObject sendRequest;
-    sendRequest.insert(QStringLiteral("carrierId"), carrierId);
-    sendRequest.insert(QStringLiteral("trackingNumber"), trackingNumber);
-
-    QJsonObject itemInfo;
-    itemInfo.insert(QStringLiteral("parentOrderSn"), parentOrderSn);
-    itemInfo.insert(QStringLiteral("orderSn"), orderSn);
-    itemInfo.insert(QStringLiteral("goodsId"), goodsId);
-    itemInfo.insert(QStringLiteral("skuId"), skuId);
-    itemInfo.insert(QStringLiteral("quantity"), quantity);
-
-    QJsonArray orderSendInfoList;
-    orderSendInfoList.append(itemInfo);
-    sendRequest.insert(QStringLiteral("orderSendInfoList"), orderSendInfoList);
-
+    // 2. Build sendRequestList (one entry per tracking/package, each listing
+    // all order items shipped in that package).
     QJsonArray sendRequestList;
-    sendRequestList.append(sendRequest);
+    QSet<QString> uniqueParents;
+    QSet<QString> loggedCarriers;
+
+    for (const ShipmentPackage &pkg : packages) {
+        QString matchedName;
+        const qint64 carrierId = resolveCarrier(pkg.carrierName, &matchedName);
+        if (carrierId != 0) {
+            const QString logKey = pkg.carrierName + QLatin1Char('|') + QString::number(carrierId);
+            if (onProgress && !loggedCarriers.contains(logKey)) {
+                loggedCarriers.insert(logKey);
+                onProgress(QStringLiteral("Carrier '%1' matched to Temu carrier '%2' (ID %3)")
+                               .arg(pkg.carrierName, matchedName).arg(carrierId));
+            }
+        } else {
+            // No match — refuse rather than shipping with a wrong carrier.
+            m_lastError = companies.isEmpty()
+                ? QStringLiteral("Temu returned no logistics companies (%1)").arg(m_lastError)
+                : QStringLiteral("Carrier '%1' not found among Temu carriers: %2")
+                      .arg(pkg.carrierName, availableNames.join(QStringLiteral(", ")));
+            qWarning() << "Temu shipPackages:" << m_lastError;
+            co_return false;
+        }
+
+        QJsonObject sendRequest;
+        sendRequest.insert(QStringLiteral("carrierId"), carrierId);
+        sendRequest.insert(QStringLiteral("trackingNumber"), pkg.trackingNumber.trimmed());
+
+        QJsonArray orderSendInfoList;
+        for (const ShipmentItem &item : pkg.items) {
+            uniqueParents.insert(item.parentOrderSn);
+            QJsonObject itemInfo;
+            itemInfo.insert(QStringLiteral("parentOrderSn"), item.parentOrderSn);
+            itemInfo.insert(QStringLiteral("orderSn"), item.orderSn);
+            itemInfo.insert(QStringLiteral("goodsId"), item.goodsId);
+            itemInfo.insert(QStringLiteral("skuId"), item.skuId);
+            itemInfo.insert(QStringLiteral("quantity"), item.quantity);
+            orderSendInfoList.append(itemInfo);
+        }
+        sendRequest.insert(QStringLiteral("orderSendInfoList"), orderSendInfoList);
+        sendRequestList.append(sendRequest);
+    }
+
+    // Temu sendType:
+    //   0 = all products of one parent order shipped in one package
+    //   1 = products of one parent order split across multiple packages
+    //   2 = products of multiple parent orders combined in one package
+    int sendType = 0;
+    if (packages.size() > 1) {
+        sendType = 1;
+    } else if (uniqueParents.size() > 1) {
+        sendType = 2;
+    }
 
     QJsonObject businessParams;
-    businessParams.insert(QStringLiteral("sendType"), 0); // 0 = single shipping package
+    businessParams.insert(QStringLiteral("sendType"), sendType);
     businessParams.insert(QStringLiteral("sendRequestList"), sendRequestList);
 
     QJsonObject result;
     co_await _postRequest(QStringLiteral("bg.logistics.shipment.v2.confirm"), businessParams, &result);
 
     if (!m_lastError.isEmpty()) {
-        qWarning() << "Temu shipOrder failed:" << m_lastError;
+        qWarning() << "Temu shipPackages failed:" << m_lastError;
         co_return false;
     }
 
     co_return true;
+}
+
+QCoro::Task<bool> TemuInventoryApi::shipOrder(const QString &parentOrderSn, const QString &orderSn,
+                                              qint64 goodsId, qint64 skuId, int quantity,
+                                              const QString &trackingNumber, const QString &carrierName,
+                                              const QString &countryCode,
+                                              std::function<void(const QString&)> onProgress)
+{
+    ShipmentPackage pkg;
+    pkg.trackingNumber = trackingNumber;
+    pkg.carrierName    = carrierName;
+    pkg.items.append(ShipmentItem{parentOrderSn, orderSn, goodsId, skuId, quantity});
+    QList<ShipmentPackage> pkgs;
+    pkgs.append(pkg);
+    const bool ok = co_await shipPackages(pkgs, countryCode, onProgress);
+    co_return ok;
 }
 
 QCoro::Task<void> TemuInventoryApi::fetchComplianceEntities(int complianceInfoType,

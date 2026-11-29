@@ -45,9 +45,11 @@ public:
     virtual QCoro::Task<QList<MarketOrder>> fetchUnshippedOrders() = 0;
     virtual QCoro::Task<void> fetchOrderAddress(QString orderId,
                                                 ShippingAddress *out) = 0;
-    // Mark the order shipped on the marketplace with the given tracking.
-    virtual QCoro::Task<bool> confirmShipment(MarketOrder order,
-                                              TrackingInfo tracking,
+    // Mark one or more order items shipped on the marketplace. Packages for the
+    // same parent order are passed together so marketplaces like Temu receive
+    // all items sharing a tracking number in one confirmation call (and split
+    // packages as one multi-package confirmation).
+    virtual QCoro::Task<bool> confirmShipment(QList<ShipmentPackage> packages,
                                               ProgressFn onProgress) = 0;
 };
 

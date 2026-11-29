@@ -1,8 +1,75 @@
+#pragma GCC optimize("O1")
 #include <QtTest>
 #include <QBrush>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QTimer>
 
+#include "apis/TemuInventoryApi.h"
+#include "marketplaces/AmazonFbaInventorySource.h"
 #include "marketplaces/TableMarketplaceProducts.h"
 #include "marketplaces/TableMarketplaceOrders.h"
+
+namespace {
+class FakeTemuReply : public QNetworkReply
+{
+public:
+    FakeTemuReply(const QNetworkRequest &request, QByteArray body, int status, QObject *parent)
+        : QNetworkReply(parent), m_body(std::move(body))
+    {
+        setRequest(request);
+        setUrl(request.url());
+        open(QIODevice::ReadOnly);
+        QTimer::singleShot(0, this, [this, status] {
+            setAttribute(QNetworkRequest::HttpStatusCodeAttribute, status);
+            if (status != 200)
+                setError(ContentAccessDenied, QStringLiteral("HTTP error"));
+            setFinished(true);
+            emit readyRead();
+            emit finished();
+        });
+    }
+    void abort() override {}
+    qint64 bytesAvailable() const override
+    {
+        return m_body.size() - m_offset + QNetworkReply::bytesAvailable();
+    }
+protected:
+    qint64 readData(char *data, qint64 size) override
+    {
+        const auto n = std::min(size, m_body.size() - m_offset);
+        if (n <= 0) return -1;
+        memcpy(data, m_body.constData() + m_offset, n);
+        m_offset += n;
+        return n;
+    }
+private:
+    QByteArray m_body;
+    qint64 m_offset = 0;
+};
+
+class FakeTemuNetwork : public QNetworkAccessManager
+{
+public:
+    QList<QJsonObject> posts;
+    QByteArray companiesJson = R"json({"success":true,"result":[{"logisticsServiceProviderId":998264966,"logisticsBrandName":"swiship(FR)"},{"logisticsServiceProviderId":12345,"logisticsBrandName":"Colissimo"}]})json";
+    QByteArray confirmJson = R"({"success":true,"result":true})";
+protected:
+    QNetworkReply *createRequest(Operation, const QNetworkRequest &request, QIODevice *body) override
+    {
+        const QJsonObject obj = body ? QJsonDocument::fromJson(body->readAll()).object() : QJsonObject{};
+        posts.append(obj);
+        const QString type = obj.value(QStringLiteral("type")).toString();
+        const QByteArray resp = (type == QStringLiteral("bg.logistics.companies.get"))
+            ? companiesJson
+            : confirmJson;
+        return new FakeTemuReply(request, resp, 200, this);
+    }
+};
+} // namespace
 
 class TableMarketplaceProductsTests : public QObject
 {
@@ -217,6 +284,217 @@ private slots:
         QVERIFY(model.hasRedInRow(2));
         QVERIFY(model.hasRedInStore(1));
         QVERIFY(!model.hasRedInStore(2)); // ES still has no red
+    }
+
+    void syncPlanGroupsMultiItemParentOrdersAndHandlesSplitOrPartial()
+    {
+        // Reproduces the reported 2-product Temu order sharing one tracking number,
+        // plus a split-package parent order, a partially-tracked parent order,
+        // and an untracked order.
+        TableMarketplaceOrders::OrderRow a1;
+        a1.marketplaceId = QStringLiteral("temu_FR_Icinger");
+        a1.parentOrderSn = QStringLiteral("PO-069-04107731333751853");
+        a1.orderSn       = QStringLiteral("069-04107720847991853");
+        a1.targetOrderId = a1.orderSn;
+        a1.source        = QStringLiteral("Amazon FBA EU (Amazon Logistics)");
+        a1.trackingNumber = QStringLiteral("FR3277952856");
+        a1.goodsId       = 601001;
+        a1.skuId         = 170001;
+        a1.quantity      = 1;
+
+        TableMarketplaceOrders::OrderRow a2 = a1;
+        a2.orderSn       = QStringLiteral("069-04107726090871853");
+        a2.targetOrderId = a2.orderSn;
+        a2.goodsId       = 601002;
+        a2.skuId         = 170002;
+        a2.quantity      = 2;
+
+        // Split-package parent order (2 different tracking numbers)
+        TableMarketplaceOrders::OrderRow b1;
+        b1.marketplaceId = QStringLiteral("temu_FR_Icinger");
+        b1.parentOrderSn = QStringLiteral("PO-069-SPLIT");
+        b1.orderSn       = QStringLiteral("069-SPLIT-1");
+        b1.source        = QStringLiteral("Amazon FBA EU (Amazon Logistics)");
+        b1.trackingNumber = QStringLiteral("FR1111111111");
+        b1.goodsId       = 602001;
+        b1.skuId         = 171001;
+        b1.quantity      = 1;
+
+        TableMarketplaceOrders::OrderRow b2 = b1;
+        b2.orderSn       = QStringLiteral("069-SPLIT-2");
+        b2.trackingNumber = QStringLiteral("FR2222222222");
+        b2.goodsId       = 602002;
+        b2.skuId         = 171002;
+
+        // Partially-tracked parent order (1 tracked, 1 waiting) -> must be skipped
+        TableMarketplaceOrders::OrderRow c1;
+        c1.marketplaceId = QStringLiteral("temu_FR_Icinger");
+        c1.parentOrderSn = QStringLiteral("PO-069-PARTIAL");
+        c1.orderSn       = QStringLiteral("069-PARTIAL-1");
+        c1.source        = QStringLiteral("Amazon FBA EU (Amazon Logistics)");
+        c1.trackingNumber = QStringLiteral("FR3333333333");
+
+        TableMarketplaceOrders::OrderRow c2 = c1;
+        c2.orderSn       = QStringLiteral("069-PARTIAL-2");
+        c2.trackingNumber.clear();
+
+        // Completely untracked order -> skipped
+        TableMarketplaceOrders::OrderRow d1;
+        d1.marketplaceId = QStringLiteral("temu_FR_Icinger");
+        d1.parentOrderSn = QStringLiteral("PO-069-NONE");
+        d1.orderSn       = QStringLiteral("069-NONE-1");
+
+        const TableMarketplaceOrders::SyncPlan plan =
+            TableMarketplaceOrders::buildSyncPlan({a1, b1, a2, c1, c2, b2, d1});
+
+        QCOMPARE(plan.batches.size(), 2);
+
+        // Batch 0: PO-069-04107731333751853 merged into 1 package with BOTH items
+        const auto &batchA = plan.batches[0];
+        QCOMPARE(batchA.parentOrderSn, QStringLiteral("PO-069-04107731333751853"));
+        QCOMPARE(batchA.packages.size(), 1);
+        QCOMPARE(batchA.packages[0].tracking.trackingNumber, QStringLiteral("FR3277952856"));
+        QCOMPARE(batchA.packages[0].tracking.carrierName, QStringLiteral("Amazon Logistics"));
+        QCOMPARE(batchA.packages[0].items.size(), 2);
+        QCOMPARE(batchA.packages[0].items[0].itemId, QStringLiteral("069-04107720847991853"));
+        QCOMPARE(batchA.packages[0].items[1].itemId, QStringLiteral("069-04107726090871853"));
+        QCOMPARE(batchA.packages[0].items[1].quantity, 2);
+
+        // Batch 1: PO-069-SPLIT has 2 separate packages
+        const auto &batchB = plan.batches[1];
+        QCOMPARE(batchB.parentOrderSn, QStringLiteral("PO-069-SPLIT"));
+        QCOMPARE(batchB.packages.size(), 2);
+        QCOMPARE(batchB.packages[0].tracking.trackingNumber, QStringLiteral("FR1111111111"));
+        QCOMPARE(batchB.packages[0].items.size(), 1);
+        QCOMPARE(batchB.packages[1].tracking.trackingNumber, QStringLiteral("FR2222222222"));
+        QCOMPARE(batchB.packages[1].items.size(), 1);
+
+        // Skipped messages cover both the partial order and the untracked order
+        QCOMPARE(plan.skippedMessages.size(), 2);
+        QVERIFY(plan.skippedMessages[0].contains(QStringLiteral("PO-069-PARTIAL")));
+        QVERIFY(plan.skippedMessages[0].contains(QStringLiteral("1/2")));
+        QVERIFY(plan.skippedMessages[1].contains(QStringLiteral("069-NONE-1")));
+    }
+
+    void amazonFulfillmentTrackingExtractionMapsPerItemPackages()
+    {
+        const QJsonObject payload = QJsonDocument::fromJson(R"({
+            "fulfillmentOrderItems": [
+                {"sellerFulfillmentOrderItemId": "069-ITEM-1", "sellerSku": "SKU-1", "quantity": 1},
+                {"sellerFulfillmentOrderItemId": "069-ITEM-2", "sellerSku": "SKU-2", "quantity": 1},
+                {"sellerFulfillmentOrderItemId": "069-ITEM-3", "sellerSku": "SKU-3", "quantity": 1}
+            ],
+            "fulfillmentShipments": [
+                {
+                    "fulfillmentShipmentItem": [
+                        {"sellerFulfillmentOrderItemId": "069-ITEM-1", "packageNumber": 1},
+                        {"sellerFulfillmentOrderItemId": "069-ITEM-2", "packageNumber": 2}
+                    ],
+                    "fulfillmentShipmentPackage": [
+                        {"packageNumber": 1, "carrierCode": "Amazon Logistics", "trackingNumber": "TRK-1"},
+                        {"packageNumber": 2, "carrierCode": "Colissimo", "trackingNumber": "TRK-2"}
+                    ]
+                }
+            ]
+        })").object();
+
+        QHash<QString, TrackingInfo> byItem;
+        TrackingInfo fallback;
+        AmazonFbaInventorySource::extractTrackingFromFulfillmentOrder(payload, &byItem, &fallback);
+
+        QCOMPARE(fallback.trackingNumber, QStringLiteral("TRK-1"));
+        QCOMPARE(byItem.value(QStringLiteral("069-ITEM-1")).trackingNumber, QStringLiteral("TRK-1"));
+        QCOMPARE(byItem.value(QStringLiteral("069-ITEM-1")).carrierName, QStringLiteral("Amazon Logistics"));
+        QCOMPARE(byItem.value(QStringLiteral("069-ITEM-2")).trackingNumber, QStringLiteral("TRK-2"));
+        QCOMPARE(byItem.value(QStringLiteral("069-ITEM-2")).carrierName, QStringLiteral("Colissimo"));
+        // Unshipped item 3 is present in byItem with empty tracking (does not inherit TRK-1)
+        QVERIFY(byItem.contains(QStringLiteral("069-ITEM-3")));
+        QVERIFY(!byItem.value(QStringLiteral("069-ITEM-3")).hasTracking());
+    }
+
+    void temuShipPackagesSendsAllItemsInSingleConfirmCall()
+    {
+        FakeTemuNetwork network;
+        TemuInventoryApi api(QStringLiteral("fakeKey"), QStringLiteral("fakeSecret"), QStringLiteral("fakeToken"));
+        api.setNetworkAccessManager(&network);
+
+        // 1. Single package containing 2 items of the same parent order -> sendType 0, 1 confirm call
+        TemuInventoryApi::ShipmentPackage singlePkg;
+        singlePkg.trackingNumber = QStringLiteral("FR3277952856");
+        singlePkg.carrierName    = QStringLiteral("Amazon Logistics");
+        singlePkg.items = {
+            {QStringLiteral("PO-069-04107731333751853"), QStringLiteral("069-04107720847991853"), 601001, 170001, 1},
+            {QStringLiteral("PO-069-04107731333751853"), QStringLiteral("069-04107726090871853"), 601002, 170002, 2},
+        };
+
+        QList<TemuInventoryApi::ShipmentPackage> pkgs1{singlePkg};
+        bool done = false;
+        bool ok = false;
+        auto run1 = [&]() -> QCoro::Task<void> {
+            ok = co_await api.shipPackages(pkgs1, QStringLiteral("FR"));
+            done = true;
+        };
+        auto task1 = run1();
+        QTRY_VERIFY_WITH_TIMEOUT(done, 3000);
+        QVERIFY2(ok, qPrintable(api.lastError()));
+
+        // Exactly one bg.logistics.shipment.v2.confirm call with both items inside orderSendInfoList
+        QList<QJsonObject> confirmPosts;
+        for (const QJsonObject &p : network.posts) {
+            if (p.value(QStringLiteral("type")).toString() == QStringLiteral("bg.logistics.shipment.v2.confirm"))
+                confirmPosts.append(p);
+        }
+        QCOMPARE(confirmPosts.size(), 1);
+        const QJsonObject &req1 = confirmPosts.first();
+        QCOMPARE(req1.value(QStringLiteral("sendType")).toInt(), 0);
+        const QJsonArray sendList1 = req1.value(QStringLiteral("sendRequestList")).toArray();
+        QCOMPARE(sendList1.size(), 1);
+        const QJsonObject sr1 = sendList1[0].toObject();
+        QCOMPARE(sr1.value(QStringLiteral("carrierId")).toVariant().toLongLong(), 998264966LL);
+        QCOMPARE(sr1.value(QStringLiteral("trackingNumber")).toString(), QStringLiteral("FR3277952856"));
+        const QJsonArray items1 = sr1.value(QStringLiteral("orderSendInfoList")).toArray();
+        QCOMPARE(items1.size(), 2);
+        QCOMPARE(items1[0].toObject().value(QStringLiteral("orderSn")).toString(), QStringLiteral("069-04107720847991853"));
+        QCOMPARE(items1[1].toObject().value(QStringLiteral("orderSn")).toString(), QStringLiteral("069-04107726090871853"));
+        QCOMPARE(items1[1].toObject().value(QStringLiteral("quantity")).toInt(), 2);
+
+        // 2. Two packages for the same parent order -> sendType 1, sendRequestList has 2 packages
+        network.posts.clear();
+        TemuInventoryApi::ShipmentPackage splitPkg1;
+        splitPkg1.trackingNumber = QStringLiteral("FR111");
+        splitPkg1.carrierName    = QStringLiteral("Amazon Logistics");
+        splitPkg1.items = {{QStringLiteral("PO-069-SPLIT"), QStringLiteral("069-SPLIT-1"), 602001, 171001, 1}};
+
+        TemuInventoryApi::ShipmentPackage splitPkg2;
+        splitPkg2.trackingNumber = QStringLiteral("FR222");
+        splitPkg2.carrierName    = QStringLiteral("Colissimo");
+        splitPkg2.items = {{QStringLiteral("PO-069-SPLIT"), QStringLiteral("069-SPLIT-2"), 602002, 171002, 1}};
+
+        QList<TemuInventoryApi::ShipmentPackage> pkgs2{splitPkg1, splitPkg2};
+        done = false;
+        ok = false;
+        auto run2 = [&]() -> QCoro::Task<void> {
+            ok = co_await api.shipPackages(pkgs2, QStringLiteral("FR"));
+            done = true;
+        };
+        auto task2 = run2();
+        QTRY_VERIFY_WITH_TIMEOUT(done, 3000);
+        QVERIFY2(ok, qPrintable(api.lastError()));
+
+        confirmPosts.clear();
+        for (const QJsonObject &p : network.posts) {
+            if (p.value(QStringLiteral("type")).toString() == QStringLiteral("bg.logistics.shipment.v2.confirm"))
+                confirmPosts.append(p);
+        }
+        QCOMPARE(confirmPosts.size(), 1);
+        const QJsonObject &req2 = confirmPosts.first();
+        QCOMPARE(req2.value(QStringLiteral("sendType")).toInt(), 1);
+        const QJsonArray sendList2 = req2.value(QStringLiteral("sendRequestList")).toArray();
+        QCOMPARE(sendList2.size(), 2);
+        QCOMPARE(sendList2[0].toObject().value(QStringLiteral("carrierId")).toVariant().toLongLong(), 998264966LL);
+        QCOMPARE(sendList2[0].toObject().value(QStringLiteral("trackingNumber")).toString(), QStringLiteral("FR111"));
+        QCOMPARE(sendList2[1].toObject().value(QStringLiteral("carrierId")).toVariant().toLongLong(), 12345LL);
+        QCOMPARE(sendList2[1].toObject().value(QStringLiteral("trackingNumber")).toString(), QStringLiteral("FR222"));
     }
 };
 

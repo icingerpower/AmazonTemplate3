@@ -937,7 +937,15 @@ QCoro::Task<void> PaneMarketplaces::_onLoadOrders()
 
     // 2. For each marketplace order, fetch the fulfillment order tracking
     // directly by id: orderIdPrefix() + "-" + orderId (e.g. "temu-PO-…").
+    // Cache per fulfillmentId so multi-item parent orders only query the
+    // fulfillment source once while still resolving per-item packages.
     setStatus(tr("Fetching fulfillment tracking details…"));
+    struct CachedFulfillmentTracking {
+        QHash<QString, TrackingInfo> byItemId;
+        TrackingInfo fallback;
+        QString error;
+    };
+    QHash<QString, CachedFulfillmentTracking> trackingCache;
     bool authErrorLogged = false;
     for (const MarketOrder &order : allOrders) {
         if (!dlgPtr) { setEnabled(true); co_return; }
@@ -967,16 +975,24 @@ QCoro::Task<void> PaneMarketplaces::_onLoadOrders()
         const QString fulfillmentId =
             (mkt ? mkt->orderIdPrefix() : QStringLiteral("temu"))
             + QStringLiteral("-") + order.orderId;
-        appendLog(tr("→ Order %1 — fetching %2 order %3")
-                  .arg(order.itemId, _source()->displayName(), fulfillmentId));
 
-        _source()->clearLastError();
-        TrackingInfo tracking;
-        co_await _source()->fetchTracking(fulfillmentId, &tracking);
-        if (!dlgPtr) { setEnabled(true); co_return; }
+        if (!trackingCache.contains(fulfillmentId)) {
+            appendLog(tr("→ Order %1 — fetching %2 order %3")
+                      .arg(order.itemId, _source()->displayName(), fulfillmentId));
+            CachedFulfillmentTracking cached;
+            _source()->clearLastError();
+            co_await _source()->fetchTrackingByItem(fulfillmentId, &cached.byItemId, &cached.fallback);
+            if (!dlgPtr) { setEnabled(true); co_return; }
+            cached.error = _source()->lastError();
+            trackingCache.insert(fulfillmentId, cached);
+        } else {
+            appendLog(tr("→ Order %1 — reusing %2 order %3")
+                      .arg(order.itemId, _source()->displayName(), fulfillmentId));
+        }
 
-        if (!_source()->lastError().isEmpty()) {
-            const QString err = _source()->lastError();
+        const CachedFulfillmentTracking &cached = trackingCache.value(fulfillmentId);
+        if (!cached.error.isEmpty()) {
+            const QString &err = cached.error;
             const bool isAuth = err.contains(QLatin1String("403"));
             if (!isAuth) {
                 appendLog(tr("  ✗ %1").arg(err));
@@ -992,6 +1008,10 @@ QCoro::Task<void> PaneMarketplaces::_onLoadOrders()
             orderRows.append(row);
             continue;
         }
+
+        const TrackingInfo tracking = cached.byItemId.contains(order.itemId)
+            ? cached.byItemId.value(order.itemId)
+            : cached.fallback;
 
         row.source = QStringLiteral("%1 (%2)")
             .arg(_source()->displayName(),
@@ -1074,64 +1094,67 @@ QCoro::Task<void> PaneMarketplaces::_onSyncOrders()
     QPointer<QDialog> dlgPtr(dlg);
     dlg->show();
 
-    auto orders = m_ordersModel->orders();
-    int successCount = 0;
+    const auto orders = m_ordersModel->orders();
+    const TableMarketplaceOrders::SyncPlan syncPlan = TableMarketplaceOrders::buildSyncPlan(orders);
+    for (const QString &msg : syncPlan.skippedMessages)
+        appendLog(msg);
 
-    for (int i = 0; i < orders.size(); ++i) {
+    int successOrderCount = 0;
+    int successItemCount = 0;
+
+    for (int i = 0; i < syncPlan.batches.size(); ++i) {
         if (!dlgPtr) { setEnabled(true); co_return; }
-        const auto &order = orders[i];
+        const auto &batch = syncPlan.batches[i];
 
-        if (order.trackingNumber.isEmpty()) {
-            appendLog(tr("Skipping order %1: No tracking number found.").arg(order.orderSn));
-            continue;
+        QStringList itemIds;
+        QStringList trackingNums;
+        for (const ShipmentPackage &pkg : batch.packages) {
+            trackingNums.append(pkg.tracking.trackingNumber);
+            for (const MarketOrder &item : pkg.items)
+                itemIds.append(item.itemId);
         }
 
-        AbstractTargetMarketplace *mkt = _marketplaceById(order.marketplaceId);
+        AbstractTargetMarketplace *mkt = _marketplaceById(batch.marketplaceId);
         if (!mkt) {
             appendLog(tr("Skipping order %1: marketplace \"%2\" is not configured anymore.")
-                      .arg(order.orderSn, order.marketplaceId));
+                      .arg(batch.parentOrderSn, batch.marketplaceId));
             continue;
         }
 
-        statusLabel->setText(tr("Syncing order %1 (%2/%3)…").arg(order.orderSn).arg(i + 1).arg(orders.size()));
-        appendLog(tr("→ Shipping order %1 on %2 with tracking %3…")
-                  .arg(order.orderSn, mkt->displayName(), order.trackingNumber));
+        if (statusPtr) {
+            statusPtr->setText(tr("Syncing order %1 (%2/%3)…")
+                               .arg(batch.parentOrderSn)
+                               .arg(i + 1)
+                               .arg(syncPlan.batches.size()));
+        }
+        appendLog(tr("→ Shipping order %1 (%2 item(s): %3) on %4 with tracking %5…")
+                  .arg(batch.parentOrderSn)
+                  .arg(itemIds.size())
+                  .arg(itemIds.join(QStringLiteral(", ")),
+                       mkt->displayName(),
+                       trackingNums.join(QStringLiteral(", "))));
 
-        // Extract carrier name from ColSource (e.g. "Amazon FBA EU (Amazon Logistics)")
-        QString carrier = order.source;
-        const int open  = carrier.lastIndexOf(QLatin1Char('('));
-        if (open >= 0 && carrier.endsWith(QLatin1Char(')')))
-            carrier = carrier.mid(open + 1, carrier.length() - open - 2);
-
-        MarketOrder mo;
-        mo.marketplaceId = order.marketplaceId;
-        mo.orderId  = order.parentOrderSn;
-        mo.itemId   = order.orderSn;
-        mo.sku      = order.sku;
-        mo.goodsId  = order.goodsId;
-        mo.skuId    = order.skuId;
-        mo.quantity = order.quantity;
-
-        TrackingInfo tracking;
-        tracking.trackingNumber = order.trackingNumber;
-        tracking.carrierName    = carrier;
-
-        const bool ok = co_await mkt->confirmShipment(mo, tracking,
+        const bool ok = co_await mkt->confirmShipment(batch.packages,
             [appendLog](const QString &msg) { appendLog(QStringLiteral("  ") + msg); });
         if (!dlgPtr) { setEnabled(true); co_return; }
 
         if (ok) {
-            appendLog(tr("  ✓ Successfully shipped order %1 on %2.")
-                      .arg(order.orderSn, mkt->displayName()));
-            successCount++;
+            appendLog(tr("  ✓ Successfully shipped order %1 (%2 item(s)) on %3.")
+                      .arg(batch.parentOrderSn)
+                      .arg(itemIds.size())
+                      .arg(mkt->displayName()));
+            successOrderCount++;
+            successItemCount += itemIds.size();
         } else {
-            appendLog(tr("  ✗ Failed to ship order %1: %2").arg(order.orderSn, mkt->lastError()));
+            appendLog(tr("  ✗ Failed to ship order %1: %2").arg(batch.parentOrderSn, mkt->lastError()));
         }
     }
 
     if (barPtr) { barPtr->setRange(0, 1); barPtr->setValue(1); }
-    statusLabel->setText(tr("Done."));
-    appendLog(tr("─── Sync complete. %1 orders successfully synced. ───").arg(successCount));
+    if (statusPtr) statusPtr->setText(tr("Done."));
+    appendLog(tr("─── Sync complete. %1 item(s) across %2 order(s) successfully synced. ───")
+              .arg(successItemCount)
+              .arg(successOrderCount));
     if (closeBtnPtr) closeBtnPtr->setEnabled(true);
 
     setEnabled(true);

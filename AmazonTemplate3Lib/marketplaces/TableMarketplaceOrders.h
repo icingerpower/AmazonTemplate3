@@ -5,7 +5,10 @@
 #include <QDateTime>
 #include <QList>
 #include <QString>
+#include <QStringList>
 #include <QHash>
+
+#include "MarketplaceTypes.h"
 
 class TableMarketplaceOrders : public QAbstractTableModel
 {
@@ -39,6 +42,21 @@ public:
         qint64 skuId = 0;
         int quantity = 0;
     };
+
+    struct SyncBatch {
+        QString marketplaceId;
+        QString parentOrderSn;
+        QList<ShipmentPackage> packages; // grouped by (trackingNumber, carrierName)
+    };
+    struct SyncPlan {
+        QList<SyncBatch> batches;
+        QStringList skippedMessages;
+    };
+
+    // Group order rows by (marketplaceId, parentOrderSn) and merge items that
+    // share the same tracking number + carrier into one ShipmentPackage.
+    // Parent orders with missing or partial tracking are placed in skippedMessages.
+    static SyncPlan buildSyncPlan(const QList<OrderRow> &orders);
 
     explicit TableMarketplaceOrders(QObject *parent = nullptr);
 

@@ -1,5 +1,107 @@
 #include "TableMarketplaceOrders.h"
 
+namespace {
+QString extractCarrierFromSource(const QString &source)
+{
+    QString carrier = source;
+    const int open = carrier.lastIndexOf(QLatin1Char('('));
+    if (open >= 0 && carrier.endsWith(QLatin1Char(')')))
+        carrier = carrier.mid(open + 1, carrier.length() - open - 2);
+    return carrier.trimmed();
+}
+} // namespace
+
+TableMarketplaceOrders::SyncPlan TableMarketplaceOrders::buildSyncPlan(const QList<OrderRow> &orders)
+{
+    SyncPlan plan;
+
+    // Group rows by (marketplaceId, parentOrderSn), preserving first-seen order.
+    QHash<QString, QList<OrderRow>> byParent;
+    QStringList groupKeys;
+    for (const OrderRow &row : orders) {
+        const QString effectiveParent = !row.parentOrderSn.isEmpty() ? row.parentOrderSn : row.orderSn;
+        const QString key = row.marketplaceId + QChar(u'\0') + effectiveParent;
+        if (!byParent.contains(key))
+            groupKeys.append(key);
+        byParent[key].append(row);
+    }
+
+    for (const QString &key : groupKeys) {
+        const QList<OrderRow> &group = byParent[key];
+        const QString effectiveParent = !group.first().parentOrderSn.isEmpty()
+            ? group.first().parentOrderSn
+            : group.first().orderSn;
+
+        QList<OrderRow> tracked;
+        QList<OrderRow> untracked;
+        for (const OrderRow &row : group) {
+            if (row.trackingNumber.trimmed().isEmpty())
+                untracked.append(row);
+            else
+                tracked.append(row);
+        }
+
+        if (tracked.isEmpty()) {
+            for (const OrderRow &row : untracked) {
+                plan.skippedMessages.append(
+                    tr("Skipping order %1: No tracking number found.").arg(row.orderSn));
+            }
+            continue;
+        }
+
+        if (!untracked.isEmpty()) {
+            plan.skippedMessages.append(
+                tr("Skipping order %1: waiting for tracking numbers on all items (%2/%3 ready).")
+                    .arg(effectiveParent)
+                    .arg(tracked.size())
+                    .arg(group.size()));
+            continue;
+        }
+
+        SyncBatch batch;
+        batch.marketplaceId = tracked.first().marketplaceId;
+        batch.parentOrderSn = effectiveParent;
+
+        for (const OrderRow &row : tracked) {
+            const QString trackingNum = row.trackingNumber.trimmed();
+            const QString carrier = extractCarrierFromSource(row.source);
+
+            MarketOrder mo;
+            mo.marketplaceId = row.marketplaceId;
+            mo.orderId       = effectiveParent;
+            mo.itemId        = row.orderSn;
+            mo.sku           = row.sku;
+            mo.goodsId       = row.goodsId;
+            mo.skuId         = row.skuId;
+            mo.quantity      = row.quantity;
+            mo.orderDate     = row.orderDate;
+
+            int pkgIdx = -1;
+            for (int i = 0; i < batch.packages.size(); ++i) {
+                const TrackingInfo &existing = batch.packages[i].tracking;
+                if (existing.trackingNumber == trackingNum &&
+                    existing.carrierName.compare(carrier, Qt::CaseInsensitive) == 0) {
+                    pkgIdx = i;
+                    break;
+                }
+            }
+            if (pkgIdx >= 0) {
+                batch.packages[pkgIdx].items.append(mo);
+            } else {
+                ShipmentPackage pkg;
+                pkg.tracking.trackingNumber = trackingNum;
+                pkg.tracking.carrierName    = carrier;
+                pkg.items.append(mo);
+                batch.packages.append(pkg);
+            }
+        }
+
+        plan.batches.append(batch);
+    }
+
+    return plan;
+}
+
 TableMarketplaceOrders::TableMarketplaceOrders(QObject *parent)
     : QAbstractTableModel(parent)
 {

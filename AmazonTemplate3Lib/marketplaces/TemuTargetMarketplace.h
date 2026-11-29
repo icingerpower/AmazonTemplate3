@@ -34,7 +34,7 @@ public:
 
     QCoro::Task<QList<MarketOrder>> fetchUnshippedOrders() override;
     QCoro::Task<void> fetchOrderAddress(QString orderId, ShippingAddress *out) override;
-    QCoro::Task<bool> confirmShipment(MarketOrder order, TrackingInfo tracking,
+    QCoro::Task<bool> confirmShipment(QList<ShipmentPackage> packages,
                                       ProgressFn onProgress) override;
 
 private:
