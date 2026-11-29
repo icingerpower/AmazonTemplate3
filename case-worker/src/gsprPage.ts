@@ -588,14 +588,20 @@ async function saveAndClose(page: Page, dumpDir: string, tag: string): Promise<s
   ).first();
   const closeBtn = page.locator(CLOSE_BUTTON).first();
 
+  const errorAlert = page.locator(
+    `${FLYOUT} kat-alert[variant="danger"], `
+    + `${FLYOUT} kat-alert[variant="error"], `
+    + `${FLYOUT} [role="alert"]`
+  ).first();
+
   const confirmed = await Promise.race([
     successBox.waitFor({ state: "visible", timeout: 15_000 }).then(() => true).catch(() => false),
     closeBtn.waitFor({ state: "visible", timeout: 15_000 }).then(() => true).catch(() => false),
     page.locator(FLYOUT_PANEL).waitFor({ state: "hidden", timeout: 15_000 }).then(() => true).catch(() => false),
+    errorAlert.waitFor({ state: "visible", timeout: 15_000 }).then(() => false).catch(() => false),
   ]);
 
-  // If the new UI rendered an error alert on the confirmation screen, fail cleanly.
-  const errorAlert = page.locator(`${FLYOUT} kat-alert[variant="danger"], ${FLYOUT} [role="alert"]`).first();
+  // If the UI rendered an error alert (e.g. "Duplicate entity combination found"), fail cleanly.
   if (await errorAlert.isVisible().catch(() => false)) {
     await dumpDebug(page, dumpDir, `${tag}-after-save`);
     const errText = (await errorAlert.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
@@ -1008,6 +1014,212 @@ function findManufacturer(entries: ManufacturerEntry[], sku: string): Manufactur
   return best;
 }
 
+const GENERIC_ROOT_DOMAINS_RE =
+  /^(?:www\.|m\.)?(?:1688|alibaba|taobao|tmall|aliexpress)\.com$/i;
+const GENERIC_1688_SUBDOMAINS = new Set([
+  "www", "m", "detail", "s", "page", "login", "work",
+]);
+
+/**
+ * Normalize an email or URL for case-insensitive matching across spreadsheet
+ * variants: trim, lowercase, strip leading http(s):// and trailing /, ?, #.
+ * Returns "" for generic bare marketplace roots (e.g. "https://www.1688.com").
+ */
+export function normalizeManufacturerContact(contact: string): string {
+  const norm = contact
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/[/?#]+$/, "")
+    .toLowerCase();
+  if (!norm || GENERIC_ROOT_DOMAINS_RE.test(norm)) return "";
+  return norm;
+}
+
+/**
+ * Extract a supplier-specific `<shop>.1688.com` hostname from a normalized
+ * contact URL, excluding generic hosts like `detail.1688.com` or `www.1688.com`.
+ */
+export function extractUnique1688ShopHost(normalizedContact: string): string | null {
+  const m = normalizedContact.match(/^([a-z0-9-]+)\.1688\.com(?:\/|$)/i);
+  if (!m?.[1]) return null;
+  const sub = m[1].toLowerCase();
+  if (GENERIC_1688_SUBDOMAINS.has(sub)) return null;
+  return `${sub}.1688.com`;
+}
+
+/** Boundary-safe regex for matching a normalized email/URL/host inside card text. */
+export function contactMatchRegex(contact: string): RegExp {
+  return new RegExp(`(?:^|[\\s/:])${escapeRegex(contact)}(?:[/?#,\\s]|$)`, "i");
+}
+
+export interface MfrLookupQuery {
+  kind: "name" | "contact" | "alias" | "shop-host";
+  searchTerm: string;
+  regex: RegExp;
+  label: string;
+}
+
+/**
+ * Build the ordered list of registry lookup queries for a manufacturer entry.
+ * Amazon's EU manufacturer registry is shared across EU marketplaces and rejects
+ * duplicate contact/entity combinations ("Duplicate entity combination found"),
+ * so when the exact name isn't found we also look up by primary contact
+ * (email/URL), spreadsheet alias names sharing that contact, and (for 1688 shop
+ * URLs) the unique shop hostname.
+ */
+export function buildManufacturerLookupQueries(
+  entry: ManufacturerEntry,
+  manufacturers: ManufacturerEntry[]
+): MfrLookupQuery[] {
+  const queries: MfrLookupQuery[] = [];
+  const seen = new Set<string>();
+  const add = (key: string, q: MfrLookupQuery) => {
+    if (!q.searchTerm || seen.has(key)) return;
+    seen.add(key);
+    queries.push(q);
+  };
+
+  // 1. Entry's own name (fast path)
+  const nameSearch = entry.name.slice(0, 30).trim();
+  const nameMatch = entry.name.slice(0, 25).trim();
+  if (nameMatch) {
+    add(`name:${nameMatch.toLowerCase()}`, {
+      kind: "name",
+      searchTerm: nameSearch,
+      regex: new RegExp(escapeRegex(nameMatch), "i"),
+      label: entry.name,
+    });
+  }
+
+  // 2. Normalized primary contact(s): email first (matches form priority), then URL
+  const contacts: string[] = [];
+  const shopHosts: string[] = [];
+  for (const raw of [entry.email, entry.url ?? ""]) {
+    const norm = normalizeManufacturerContact(raw);
+    if (!norm) continue;
+    if (!contacts.includes(norm)) contacts.push(norm);
+    const host = extractUnique1688ShopHost(norm);
+    if (host && host !== norm && !shopHosts.includes(host)) shopHosts.push(host);
+  }
+  for (const c of contacts) {
+    add(`contact:${c}`, {
+      kind: "contact",
+      searchTerm: c,
+      regex: contactMatchRegex(c),
+      label: c,
+    });
+  }
+
+  // 3. Alias names from the local manufacturer list sharing the same contact
+  //    or unique 1688 shop host (covers registries whose Search box only indexes names)
+  if (contacts.length > 0 || shopHosts.length > 0) {
+    const contactSet = new Set(contacts);
+    const hostSet = new Set(shopHosts);
+    for (const c of contacts) {
+      const h = extractUnique1688ShopHost(c);
+      if (h) hostSet.add(h);
+    }
+    const seenNamePrefix = new Set<string>(nameMatch ? [nameMatch.toLowerCase()] : []);
+    for (const other of manufacturers) {
+      const otherMatch = other.name.slice(0, 25).trim();
+      if (!otherMatch || seenNamePrefix.has(otherMatch.toLowerCase())) continue;
+      const otherContacts = [other.email, other.url ?? ""]
+        .map(normalizeManufacturerContact)
+        .filter(Boolean);
+      const sharesContact = otherContacts.some((c) => {
+        if (contactSet.has(c)) return true;
+        const h = extractUnique1688ShopHost(c);
+        return h !== null && hostSet.has(h);
+      });
+      if (sharesContact) {
+        seenNamePrefix.add(otherMatch.toLowerCase());
+        add(`alias:${otherMatch.toLowerCase()}`, {
+          kind: "alias",
+          searchTerm: other.name.slice(0, 30).trim(),
+          regex: new RegExp(escapeRegex(otherMatch), "i"),
+          label: other.name,
+        });
+      }
+    }
+  }
+
+  // 4. Unique 1688 shop host fallback (e.g. saved as root shop URL without /page/contactinfo.htm)
+  for (const host of shopHosts) {
+    add(`shop-host:${host}`, {
+      kind: "shop-host",
+      searchTerm: host,
+      regex: contactMatchRegex(host),
+      label: host,
+    });
+  }
+
+  return queries;
+}
+
+/**
+ * Search the open Manufacturer registry screen for an existing `kat-card`
+ * matching `entry` by name, primary email/URL, spreadsheet aliases with the
+ * same contact, or (as a last resort) an unfiltered contact scan.
+ */
+async function findExistingManufacturerCard(
+  page: Page,
+  entry: ManufacturerEntry,
+  manufacturers: ManufacturerEntry[]
+): Promise<{ card: Locator; matchedBy: string } | null> {
+  const queries = buildManufacturerLookupQueries(entry, manufacturers);
+  const innerSearch = page.locator(
+    `${FLYOUT} kat-input[label="Search"] input:not([hidden]), `
+    + `${FLYOUT} kat-input input:not([hidden]), `
+    + `${FLYOUT} input[placeholder*="Search"]:not([hidden])`
+  ).first();
+  const hasSearch = await innerSearch.isVisible().catch(() => false);
+
+  const describe = (q: MfrLookupQuery): string => {
+    switch (q.kind) {
+      case "name":      return `name "${q.label}"`;
+      case "contact":   return `contact "${q.label}"`;
+      case "alias":     return `alias "${q.label}" (shared contact)`;
+      case "shop-host": return `1688 shop host "${q.label}"`;
+    }
+  };
+
+  for (let i = 0; i < queries.length; i++) {
+    const q = queries[i]!;
+    if (hasSearch) {
+      await innerSearch.fill(q.searchTerm);
+      await page.waitForTimeout(1000);
+    }
+    const card = page.locator(`${FLYOUT} kat-card`).filter({ hasText: q.regex }).first();
+    // Wait up to 5 s on the first query while the registry finishes rendering;
+    // subsequent fallbacks only need a short settle window.
+    const timeout = i === 0 ? 5_000 : (hasSearch ? 1_500 : 250);
+    if (await card.waitFor({ state: "visible", timeout }).then(() => true).catch(() => false)) {
+      return { card, matchedBy: describe(q) };
+    }
+  }
+
+  // Final fallback when a search box is present: if Seller Central's search
+  // input only indexes names (not URLs/emails) and the existing record uses a
+  // name absent from our spreadsheets, clear the filter and scan rendered cards.
+  if (hasSearch) {
+    const contactQueries = queries.filter(
+      (q) => q.kind === "contact" || q.kind === "shop-host"
+    );
+    if (contactQueries.length > 0) {
+      await innerSearch.fill("");
+      await page.waitForTimeout(1000);
+      for (const q of contactQueries) {
+        const card = page.locator(`${FLYOUT} kat-card`).filter({ hasText: q.regex }).first();
+        if (await card.waitFor({ state: "visible", timeout: 1_500 }).then(() => true).catch(() => false)) {
+          return { card, matchedBy: `${describe(q)} (unfiltered list)` };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
 // Fields Amazon's add-new manufacturer form actually requires (see the
 // mfr-form dump): name (guaranteed by the xlsx parser), a primary contact
 // (email or URL) and an address. Missing either is just as much a "fix the
@@ -1165,8 +1377,9 @@ async function processOneMfrRow(
     await btn.scrollIntoViewIfNeeded().catch(() => {});
     await btn.click();
     await page.locator(FLYOUT_PANEL).waitFor({ state: "visible", timeout: 10_000 });
-    await page.locator(`${FLYOUT} .skeleton, ${FLYOUT} [role="status"][aria-label="Loading"]`)
-      .waitFor({ state: "hidden", timeout: 15_000 }).catch(() => {});
+    await page.locator(
+      `${FLYOUT} .skeleton:visible, ${FLYOUT} [role="status"][aria-label="Loading"]:visible, ${FLYOUT} kat-spinner:visible`
+    ).first().waitFor({ state: "hidden", timeout: 15_000 }).catch(() => {});
     await page.waitForTimeout(500);
 
     if (firstPaneRef.value) { // reference dump of this warning type's pane
@@ -1189,7 +1402,7 @@ async function processOneMfrRow(
       hasText: /Manufacturer information|Single product upload/i
     }).first();
     const searchInput = page.locator(
-      `${FLYOUT} kat-input[label="Search"] input, ${FLYOUT} kat-input input, ${FLYOUT} input[placeholder*="Search"]`
+      `${FLYOUT} kat-input[label="Search"] input:not([hidden]), ${FLYOUT} kat-input input:not([hidden]), ${FLYOUT} input[placeholder*="Search"]:not([hidden])`
     ).first();
     const existingCard = page.locator(`${FLYOUT} kat-card`).filter({
       hasText: new RegExp(escapeRegex(entry.name.slice(0, 25)), "i")
@@ -1225,8 +1438,9 @@ async function processOneMfrRow(
       }
       await mfrCard.click();
       await page.waitForTimeout(1000);
-      await page.locator(`${FLYOUT} .skeleton, ${FLYOUT} [role="status"][aria-label="Loading"]`)
-        .waitFor({ state: "hidden", timeout: 15_000 }).catch(() => {});
+      await page.locator(
+        `${FLYOUT} .skeleton:visible, ${FLYOUT} [role="status"][aria-label="Loading"]:visible, ${FLYOUT} kat-spinner:visible`
+      ).first().waitFor({ state: "hidden", timeout: 15_000 }).catch(() => {});
       await page.waitForTimeout(500);
 
       if (await reviewNote.isVisible().catch(() => false)) {
@@ -1238,25 +1452,13 @@ async function processOneMfrRow(
       }
     }
 
-    // Now on inner screen: search for manufacturer name (search input is only rendered when >= 5 records)
-    const innerSearch = page.locator(
-      `${FLYOUT} kat-input[label="Search"] input, ${FLYOUT} kat-input input, ${FLYOUT} input[placeholder*="Search"]`
-    ).first();
-    if (await innerSearch.isVisible().catch(() => false)) {
-      const term = entry.name.slice(0, 30).trim();
-      await innerSearch.fill(term);
-      await page.waitForTimeout(1000);
-    }
-
-    // Look for matching kat-card
-    const card = page.locator(`${FLYOUT} kat-card`).filter({
-      hasText: new RegExp(escapeRegex(entry.name.slice(0, 25)), "i")
-    }).first();
-
-    const isFound = await card.waitFor({ state: "visible", timeout: 5_000 }).then(() => true).catch(() => false);
-    if (isFound) {
-      log(`[gspr:${mp.country}] MFR ${asin}: selecting existing entry "${entry.name}"`);
-      await selectRegistryCard(page, card);
+    // Now on inner screen: match an existing manufacturer card by name,
+    // primary contact (email/URL), spreadsheet aliases sharing that contact,
+    // or unique 1688 shop host before falling back to creating a new record.
+    const match = await findExistingManufacturerCard(page, entry, manufacturers);
+    if (match) {
+      log(`[gspr:${mp.country}] MFR ${asin}: selecting existing entry "${entry.name}" (matched by ${match.matchedBy})`);
+      await selectRegistryCard(page, match.card);
     } else {
       log(`[gspr:${mp.country}] MFR ${asin}: creating entry "${entry.name}"`);
       if (!(await createNew.waitFor({ state: "visible", timeout: 5_000 }).then(() => true).catch(() => false))) {
@@ -1268,10 +1470,12 @@ async function processOneMfrRow(
         return "ok";
       }
 
+      await createNew.scrollIntoViewIfNeeded().catch(() => {});
       await createNew.click();
       await page.waitForTimeout(1000);
-      await page.locator(`${FLYOUT} .skeleton, ${FLYOUT} [role="status"][aria-label="Loading"]`)
-        .waitFor({ state: "hidden", timeout: 15_000 }).catch(() => {});
+      await page.locator(
+        `${FLYOUT} .skeleton:visible, ${FLYOUT} [role="status"][aria-label="Loading"]:visible, ${FLYOUT} kat-spinner:visible`
+      ).first().waitFor({ state: "hidden", timeout: 15_000 }).catch(() => {});
       await page.waitForTimeout(500);
 
       if (firstFormRef.value) { // reference dump of the add-new form
