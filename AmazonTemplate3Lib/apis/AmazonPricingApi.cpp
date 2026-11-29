@@ -71,6 +71,16 @@ AmazonPricingApi::AmazonPricingApi(const QString &lwaClientId,
     , m_sellerIdEu(sellerIdEu)
     , m_sellerIdNa(sellerIdNa)
 {
+    m_rateClock.start();
+}
+
+void AmazonPricingApi::setMinIntervalMsForTests(int ms)
+{
+    m_minIntervalMs = qMax(0, ms);
+    m_spacingMsEu = m_minIntervalMs;
+    m_spacingMsNa = m_minIntervalMs;
+    m_nextReqMsEu = 0;
+    m_nextReqMsNa = 0;
 }
 
 QNetworkAccessManager *AmazonPricingApi::_nam()
@@ -138,20 +148,53 @@ QCoro::Task<void> AmazonPricingApi::_getAccessToken(QString lwaRegion, QString *
 }
 
 // ---------------------------------------------------------------------------
-// Rate limiter (shared between fetch and patch)
+// Per-region adaptive rate limiter (EU and NA have independent SP-API quotas)
 // ---------------------------------------------------------------------------
 
-QCoro::Task<void> AmazonPricingApi::_rateLimit()
+static QByteArray rawHeaderCI(QNetworkReply *reply, const QByteArray &name)
 {
-    const qint64 elapsedMs = m_lastRequestTime.isValid()
-        ? m_lastRequestTime.msecsTo(QDateTime::currentDateTimeUtc()) : 9999;
-    if (elapsedMs < 300) {
-        QTimer timer;
-        timer.setSingleShot(true);
-        timer.start(static_cast<int>(300 - elapsedMs));
-        co_await qCoro(timer).waitForTimeout();
+    const QByteArray lower = name.toLower();
+    for (const QByteArray &h : reply->rawHeaderList()) {
+        if (h.toLower() == lower)
+            return reply->rawHeader(h);
     }
-    m_lastRequestTime = QDateTime::currentDateTimeUtc();
+    return {};
+}
+
+QCoro::Task<void> AmazonPricingApi::_rateLimit(QString lwaRegion, std::shared_ptr<bool> cancelled)
+{
+    const bool isNa = (lwaRegion == QLatin1String("NA"));
+    qint64 *const pNext = isNa ? &m_nextReqMsNa : &m_nextReqMsEu;
+    const int *const pSpacing = isNa ? &m_spacingMsNa : &m_spacingMsEu;
+
+    while (*pNext > m_rateClock.elapsed() && !(cancelled && *cancelled)) {
+        const int waitMs = static_cast<int>(qMin<qint64>(1000, *pNext - m_rateClock.elapsed()));
+        co_await AmazonRead::delay(waitMs, cancelled);
+    }
+    if (cancelled && *cancelled)
+        co_return;
+    *pNext = m_rateClock.elapsed() + *pSpacing;
+}
+
+void AmazonPricingApi::_adaptRateLimit(const QString &lwaRegion, QNetworkReply *reply)
+{
+    const double rate = rawHeaderCI(reply, "x-amzn-RateLimit-Limit").toDouble();
+    if (rate <= 0.0)
+        return;
+    // Target ~87% of whatever rate Amazon reports (e.g. 5.0 req/s -> 230 ms),
+    // bounded below by m_minIntervalMs (default 250 ms = 4 req/s), and able to
+    // recover upward when dynamic usage plans return to normal.
+    const int targetMs = qMax(m_minIntervalMs, static_cast<int>(qBound(220.0, 1150.0 / rate, 60000.0)));
+    if (lwaRegion == QLatin1String("NA"))
+        m_spacingMsNa = targetMs;
+    else
+        m_spacingMsEu = targetMs;
+}
+
+void AmazonPricingApi::_pushCooldown(const QString &lwaRegion, qint64 delayMs)
+{
+    qint64 &next = (lwaRegion == QLatin1String("NA")) ? m_nextReqMsNa : m_nextReqMsEu;
+    next = qMax(next, m_rateClock.elapsed() + delayMs);
 }
 
 // ---------------------------------------------------------------------------
@@ -303,8 +346,6 @@ QCoro::Task<void> AmazonPricingApi::fetchListingPrice(QString marketplaceId, QSt
     if (token.isEmpty())
         co_return;
 
-    co_await _rateLimit();
-
     QUrl url;
     url.setScheme(QStringLiteral("https"));
     url.setHost(endpoint);
@@ -315,22 +356,52 @@ QCoro::Task<void> AmazonPricingApi::fetchListingPrice(QString marketplaceId, QSt
     query.addQueryItem(QStringLiteral("includedData"), QStringLiteral("offers,attributes,summaries"));
     url.setQuery(query);
 
-    QNetworkRequest req(url);
-    req.setRawHeader("x-amz-access-token", token.toUtf8());
-    req.setRawHeader("accept", "application/json");
+    QByteArray body;
+    int status = 0;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (cancelled && *cancelled) {
+            m_lastError = QStringLiteral("Cancelled");
+            co_return;
+        }
+        co_await _rateLimit(region, cancelled);
+        if (cancelled && *cancelled) {
+            m_lastError = QStringLiteral("Cancelled");
+            co_return;
+        }
 
-    QNetworkReply *reply = _nam()->get(req);
-    co_await AmazonRead::wait(reply, cancelled);
-    if ((cancelled && *cancelled) || reply->error() == QNetworkReply::OperationCanceledError) {
-        m_lastError = cancelled && *cancelled ? QStringLiteral("Cancelled")
-                                              : QStringLiteral("Listing request timed out");
+        QNetworkRequest req(url);
+        req.setRawHeader("x-amz-access-token", token.toUtf8());
+        req.setRawHeader("accept", "application/json");
+
+        QNetworkReply *reply = _nam()->get(req);
+        co_await AmazonRead::wait(reply, cancelled);
+        if ((cancelled && *cancelled) || reply->error() == QNetworkReply::OperationCanceledError) {
+            m_lastError = cancelled && *cancelled ? QStringLiteral("Cancelled")
+                                                  : QStringLiteral("Listing request timed out");
+            reply->deleteLater();
+            co_return;
+        }
+
+        body = reply->readAll();
+        status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray retryAfter = rawHeaderCI(reply, "Retry-After");
+        _adaptRateLimit(region, reply);
         reply->deleteLater();
-        co_return;
-    }
 
-    const QByteArray body = reply->readAll();
-    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    reply->deleteLater();
+        if ((status == 429 || status >= 500 || status == 0) && attempt < 4) {
+            qint64 delayMs = (m_minIntervalMs == 0) ? 0 : (1000LL << attempt);
+            bool ok = false;
+            const qint64 retrySec = retryAfter.toLongLong(&ok);
+            if (ok && retrySec > 0 && m_minIntervalMs > 0)
+                delayMs = qMax(delayMs, qMin<qint64>(retrySec, 60) * 1000);
+            delayMs = qMin<qint64>(delayMs, 60000);
+            _pushCooldown(region, delayMs);
+            qWarning() << "AmazonPricingApi: HTTP" << status << "for SKU" << sku << "on" << marketplaceId
+                       << "— retry" << (attempt + 2) << "/5 in" << delayMs << "ms";
+            continue;
+        }
+        break;
+    }
 
     if (status == 404) {
         if (m_dataCache)
@@ -350,8 +421,9 @@ QCoro::Task<void> AmazonPricingApi::fetchListingPrice(QString marketplaceId, QSt
     }
 
     *existsOut = true;
+    const QJsonObject parsedRoot = QJsonDocument::fromJson(body).object();
     if (listingOut)
-        *listingOut = QJsonDocument::fromJson(body).object();
+        *listingOut = parsedRoot;
     *priceOut = parseListingPrice(body, marketplaceId, productTypeOut);
     if (m_dataCache)
         m_dataCache->write("listing", cacheKey,
@@ -359,12 +431,269 @@ QCoro::Task<void> AmazonPricingApi::fetchListingPrice(QString marketplaceId, QSt
                             {"marketplace", marketplaceId},
                             {"exists", true},
                             {"price", *priceOut},
-                            {"body", QJsonDocument::fromJson(body).object()}},
+                            {"body", parsedRoot}},
                            QDateTime::currentSecsSinceEpoch());
     if (minPriceOut)
         *minPriceOut = parsePurchasableSubPrice(body, marketplaceId, "minimum_seller_allowed_price");
     if (maxPriceOut)
         *maxPriceOut = parsePurchasableSubPrice(body, marketplaceId, "maximum_seller_allowed_price");
+}
+
+// ---------------------------------------------------------------------------
+// fetchListingsBatch — searchListingsItems (up to 20 SKUs × multi-marketplace)
+// ---------------------------------------------------------------------------
+
+QJsonObject AmazonPricingApi::filterItemForMarketplace(const QJsonObject &item,
+                                                       const QString &marketplaceId,
+                                                       bool *existsOut)
+{
+    QJsonArray summaries;
+    for (const QJsonValue &v : item.value(QStringLiteral("summaries")).toArray()) {
+        const QJsonObject o = v.toObject();
+        if (o.value(QStringLiteral("marketplaceId")).toString() == marketplaceId)
+            summaries.append(o);
+    }
+
+    QJsonArray offers;
+    for (const QJsonValue &v : item.value(QStringLiteral("offers")).toArray()) {
+        const QJsonObject o = v.toObject();
+        if (o.value(QStringLiteral("marketplaceId")).toString() == marketplaceId)
+            offers.append(o);
+    }
+
+    bool hasMarketplaceAttr = false;
+    QJsonObject filteredAttrs;
+    const QJsonObject attrs = item.value(QStringLiteral("attributes")).toObject();
+    for (auto it = attrs.begin(); it != attrs.end(); ++it) {
+        if (!it.value().isArray()) {
+            filteredAttrs.insert(it.key(), it.value());
+            continue;
+        }
+        QJsonArray kept;
+        for (const QJsonValue &entryVal : it.value().toArray()) {
+            if (!entryVal.isObject()) {
+                kept.append(entryVal);
+                continue;
+            }
+            const QJsonObject entry = entryVal.toObject();
+            const QString mp = entry.value(QStringLiteral("marketplace_id")).toString();
+            if (mp.isEmpty() || mp == marketplaceId) {
+                kept.append(entry);
+                if (mp == marketplaceId)
+                    hasMarketplaceAttr = true;
+            }
+        }
+        if (!kept.isEmpty())
+            filteredAttrs.insert(it.key(), kept);
+    }
+
+    const bool exists = !summaries.isEmpty() || !offers.isEmpty() || hasMarketplaceAttr;
+    if (existsOut)
+        *existsOut = exists;
+    if (!exists)
+        return {};
+
+    QJsonObject result;
+    if (item.contains(QStringLiteral("sku")))
+        result.insert(QStringLiteral("sku"), item.value(QStringLiteral("sku")));
+    result.insert(QStringLiteral("summaries"), summaries);
+    result.insert(QStringLiteral("offers"), offers);
+    result.insert(QStringLiteral("attributes"), filteredAttrs);
+    return result;
+}
+
+QCoro::Task<void> AmazonPricingApi::fetchListingsBatch(
+    QStringList marketplaceIds, QStringList skus,
+    QHash<QString, QHash<QString, BatchListingResult>> *out,
+    std::shared_ptr<bool> cancelled,
+    std::function<void(const QString &)> log)
+{
+    out->clear();
+    m_lastError.clear();
+    if (marketplaceIds.isEmpty() || skus.isEmpty() || (cancelled && *cancelled))
+        co_return;
+
+    const QString primaryMp = marketplaceIds.first();
+    const QString region = lwaRegionForMarketplace(primaryMp);
+    const QString endpoint = endpointForMarketplace(primaryMp);
+    const QString sellerId = sellerIdForMarketplace(primaryMp);
+    if (sellerId.isEmpty()) {
+        m_lastError = QStringLiteral("No seller ID for marketplace %1").arg(primaryMp);
+        co_return;
+    }
+
+    // Separate SKUs that cannot safely be passed in comma-delimited `identifiers`.
+    QStringList singleOnly;
+    QList<QStringList> chunks;
+    QStringList currentChunk;
+    int currentEncodedLen = 0;
+    for (const QString &sku : skus) {
+        if (sku.isEmpty())
+            continue;
+        if (sku.contains(QLatin1Char(','))) {
+            singleOnly.append(sku);
+            continue;
+        }
+        const int encodedLen = QUrl::toPercentEncoding(sku).size() + 1;
+        if (!currentChunk.isEmpty() && (currentChunk.size() >= 20 || currentEncodedLen + encodedLen > 1600)) {
+            chunks.append(currentChunk);
+            currentChunk.clear();
+            currentEncodedLen = 0;
+        }
+        currentChunk.append(sku);
+        currentEncodedLen += encodedLen;
+    }
+    if (!currentChunk.isEmpty())
+        chunks.append(currentChunk);
+
+    const QString mpParam = marketplaceIds.join(QLatin1Char(','));
+
+    for (const QStringList &chunk : chunks) {
+        if (cancelled && *cancelled)
+            co_return;
+
+        QString token;
+        co_await _getAccessToken(region, &token);
+        if (token.isEmpty())
+            co_return;
+
+        QString nextToken;
+        bool batchOk = true;
+        QHash<QString, QJsonObject> itemsBySku;
+        int pageGuard = 0;
+
+        do {
+            if (cancelled && *cancelled)
+                co_return;
+            if (++pageGuard > 10)
+                break;
+
+            QUrl url;
+            url.setScheme(QStringLiteral("https"));
+            url.setHost(endpoint);
+            url.setPath(QStringLiteral("/listings/2021-08-01/items/%1").arg(sellerId));
+
+            QUrlQuery query;
+            query.addQueryItem(QStringLiteral("marketplaceIds"), mpParam);
+            query.addQueryItem(QStringLiteral("identifiers"), chunk.join(QLatin1Char(',')));
+            query.addQueryItem(QStringLiteral("identifiersType"), QStringLiteral("SKU"));
+            query.addQueryItem(QStringLiteral("pageSize"), QStringLiteral("20"));
+            query.addQueryItem(QStringLiteral("includedData"), QStringLiteral("offers,attributes,summaries"));
+            if (!nextToken.isEmpty())
+                query.addQueryItem(QStringLiteral("pageToken"), nextToken);
+            url.setQuery(query);
+
+            QByteArray body;
+            int status = 0;
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                if (cancelled && *cancelled)
+                    co_return;
+                co_await _rateLimit(region, cancelled);
+                if (cancelled && *cancelled)
+                    co_return;
+
+                QNetworkRequest req(url);
+                req.setRawHeader("x-amz-access-token", token.toUtf8());
+                req.setRawHeader("accept", "application/json");
+
+                QNetworkReply *reply = _nam()->get(req);
+                co_await AmazonRead::wait(reply, cancelled);
+                if ((cancelled && *cancelled) || reply->error() == QNetworkReply::OperationCanceledError) {
+                    m_lastError = cancelled && *cancelled ? QStringLiteral("Cancelled")
+                                                          : QStringLiteral("Listing batch request timed out");
+                    reply->deleteLater();
+                    if (cancelled && *cancelled)
+                        co_return;
+                    status = 0;
+                    break;
+                }
+
+                body = reply->readAll();
+                status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                const QByteArray retryAfter = rawHeaderCI(reply, "Retry-After");
+                _adaptRateLimit(region, reply);
+                reply->deleteLater();
+
+                if ((status == 429 || status >= 500 || status == 0) && attempt < 4) {
+                    qint64 delayMs = (m_minIntervalMs == 0) ? 0 : (1000LL << attempt);
+                    bool ok = false;
+                    const qint64 retrySec = retryAfter.toLongLong(&ok);
+                    if (ok && retrySec > 0 && m_minIntervalMs > 0)
+                        delayMs = qMax(delayMs, qMin<qint64>(retrySec, 60) * 1000);
+                    delayMs = qMin<qint64>(delayMs, 60000);
+                    _pushCooldown(region, delayMs);
+                    if (log)
+                        log(QStringLiteral("Listings batch throttled (HTTP %1); retry %2/5 in %3s")
+                                .arg(status).arg(attempt + 2).arg((delayMs + 999) / 1000));
+                    continue;
+                }
+                break;
+            }
+
+            if (status != 200) {
+                batchOk = false;
+                m_lastError = QStringLiteral("Listings batch HTTP %1; falling back to single-SKU reads").arg(status);
+                if (log)
+                    log(m_lastError);
+                break;
+            }
+
+            const QJsonObject root = QJsonDocument::fromJson(body).object();
+            for (const QJsonValue &iv : root.value(QStringLiteral("items")).toArray()) {
+                const QJsonObject item = iv.toObject();
+                const QString itemSku = item.value(QStringLiteral("sku")).toString();
+                if (!itemSku.isEmpty())
+                    itemsBySku.insert(itemSku, item);
+            }
+            nextToken = root.value(QStringLiteral("pagination")).toObject()
+                            .value(QStringLiteral("nextToken")).toString();
+        } while (!nextToken.isEmpty());
+
+        if (!batchOk) {
+            // Safe fallback: query every SKU in this chunk individually so no price is dropped.
+            for (const QString &sku : chunk)
+                singleOnly.append(sku);
+            continue;
+        }
+
+        m_lastError.clear();
+        for (const QString &sku : chunk) {
+            const auto itemIt = itemsBySku.constFind(sku);
+            for (const QString &mpId : marketplaceIds) {
+                BatchListingResult res;
+                if (itemIt != itemsBySku.constEnd()) {
+                    bool exists = false;
+                    res.body = filterItemForMarketplace(itemIt.value(), mpId, &exists);
+                    res.exists = exists;
+                    if (exists) {
+                        const QByteArray bytes = QJsonDocument(res.body).toJson(QJsonDocument::Compact);
+                        res.price = parseListingPrice(bytes, mpId);
+                    }
+                }
+                (*out)[sku][mpId] = std::move(res);
+            }
+        }
+    }
+
+    // Fallback for comma-containing SKUs and any chunk that failed batch lookup.
+    for (const QString &sku : singleOnly) {
+        for (const QString &mpId : marketplaceIds) {
+            if (cancelled && *cancelled)
+                co_return;
+            double price = -1.0;
+            bool exists = false;
+            QJsonObject body;
+            co_await fetchListingPrice(mpId, sku, &price, &exists, nullptr, nullptr, nullptr, &body, cancelled);
+            if (cancelled && *cancelled)
+                co_return;
+            if (!m_lastError.isEmpty()) {
+                if (log)
+                    log(m_lastError);
+                continue;
+            }
+            (*out)[sku][mpId] = BatchListingResult{exists, price, std::move(body)};
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -441,7 +770,7 @@ QCoro::Task<void> AmazonPricingApi::patchListingPrice(
     co_await _getAccessToken(region, &token);
     if (token.isEmpty()) co_return;
 
-    co_await _rateLimit();
+    co_await _rateLimit(region, cancelled);
 
     const QJsonArray updatedOffers = priceOffers(marketplaceId,currency,newPrice,existingOffers,&m_lastError);
     if (updatedOffers.isEmpty()) co_return;
@@ -553,7 +882,7 @@ QCoro::Task<void> AmazonPricingApi::patchListingDiscount(
     co_await _getAccessToken(region, &token);
     if (token.isEmpty()) co_return;
 
-    co_await _rateLimit();
+    co_await _rateLimit(region);
 
     const double roundedList = qRound(listPrice * 100.0) / 100.0;
     const double roundedDisc = qRound(discountedPrice * 100.0) / 100.0;

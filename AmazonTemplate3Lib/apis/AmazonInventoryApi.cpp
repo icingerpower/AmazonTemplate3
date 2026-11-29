@@ -1009,19 +1009,54 @@ int AmazonInventoryApi::parseOrderCount(const QByteArray &body)
 }
 
 namespace {
-// Shared by all sales API instances, including retries and subsequent
-// refreshes. Accessed on the Qt GUI/network thread. Use monotonic time.
+// Shared by all sales API instances in the same SP-API region (EU / NA / FE),
+// including retries and subsequent refreshes. Accessed on the Qt GUI/network
+// thread. Use monotonic time.
 struct SalesRequestGate {
     QElapsedTimer clock;
     qint64 nextRequest = 0;
+    int baseSpacingMs = 2100;
     int spacingMs = 2100;
     int consecutiveFailures = 0;
     SalesRequestGate() { clock.start(); }
 };
-SalesRequestGate &salesRequestGate()
+QHash<QString, SalesRequestGate> &salesRequestGates()
 {
-    static SalesRequestGate gate;
-    return gate;
+    static QHash<QString, SalesRequestGate> gates;
+    return gates;
+}
+SalesRequestGate &salesRequestGate(const QString &marketplaceId = {})
+{
+    const QString endpoint = marketplaceId.isEmpty()
+        ? QStringLiteral("sellingpartnerapi-eu.amazon.com")
+        : AmazonInventoryApi::endpointForMarketplace(marketplaceId);
+    auto &gates = salesRequestGates();
+    if (!gates.contains(endpoint)) {
+        SalesRequestGate g;
+        if (!gates.isEmpty()) {
+            // Inherit configured test spacing if resetSalesRequestGateForTests was called.
+            const int base = gates.cbegin().value().baseSpacingMs;
+            g.baseSpacingMs = base;
+            g.spacingMs = base;
+        }
+        gates.insert(endpoint, g);
+    }
+    return gates[endpoint];
+}
+
+void adaptSalesGateRate(SalesRequestGate &gate, double rate)
+{
+    if (rate <= 0)
+        return;
+    // Adapt in BOTH directions so a transient dynamic usage-plan dip does not
+    // permanently lock spacingMs for the rest of the process lifetime.
+    const int prevSpacing = gate.spacingMs;
+    const int targetMs = qMax(gate.baseSpacingMs, int(qMin(3600000.0, 1050.0 / rate)));
+    gate.spacingMs = targetMs;
+    if (rate < 0.5 || targetMs > prevSpacing)
+        gate.nextRequest = qMax(gate.nextRequest, gate.clock.elapsed() + gate.spacingMs);
+    else if (targetMs < prevSpacing && gate.consecutiveFailures == 0)
+        gate.nextRequest = qMin(gate.nextRequest, gate.clock.elapsed() + gate.spacingMs);
 }
 
 qint64 calculateThrottleDelay(SalesRequestGate &gate, int attempt, const QByteArray &retryAfter, qint64 baseMs = 3000)
@@ -1048,11 +1083,16 @@ qint64 calculateThrottleDelay(SalesRequestGate &gate, int attempt, const QByteAr
 
 void AmazonInventoryApi::resetSalesRequestGateForTests(int spacingMs)
 {
-    auto &gate = salesRequestGate();
-    gate.clock.restart();
-    gate.nextRequest = 0;
-    gate.spacingMs = spacingMs;
-    gate.consecutiveFailures = 0;
+    auto &gates = salesRequestGates();
+    gates.clear();
+    for (const QString &ep : {QStringLiteral("sellingpartnerapi-eu.amazon.com"),
+                              QStringLiteral("sellingpartnerapi-na.amazon.com"),
+                              QStringLiteral("sellingpartnerapi-fe.amazon.com")}) {
+        SalesRequestGate g;
+        g.baseSpacingMs = spacingMs;
+        g.spacingMs = spacingMs;
+        gates.insert(ep, g);
+    }
 }
 
 QList<int> AmazonInventoryApi::parseMonthlyOrderCounts(const QByteArray &body,
@@ -1141,7 +1181,7 @@ QCoro::Task<void> AmazonInventoryApi::_fetchOrderMetrics(QDateTime from, QDateTi
         m_lastError = QStringLiteral("Invalid order-count interval");
         co_return;
     }
-    auto &gate = salesRequestGate();
+    auto &gate = salesRequestGate(m_marketplaceId);
     for (int attempt = 0; attempt < 5; ++attempt) {
         if (readCancelled()) { m_lastError = QStringLiteral("Cancelled"); co_return; }
         QString token;
@@ -1177,10 +1217,7 @@ QCoro::Task<void> AmazonInventoryApi::_fetchOrderMetrics(QDateTime from, QDateTi
         const auto retryAfter = reply->rawHeader("Retry-After");
         const auto requestId = reply->rawHeader("x-amzn-RequestId");
         const double rate = reply->rawHeader("x-amzn-RateLimit-Limit").toDouble();
-        if (rate > 0 && rate < 0.5) {
-            gate.spacingMs = int(qMin(3600000.0, 1050.0 / rate));
-            gate.nextRequest = qMax(gate.nextRequest, gate.clock.elapsed() + gate.spacingMs);
-        }
+        adaptSalesGateRate(gate, rate);
         reply->deleteLater();
         if (readCancelled()) { m_lastError = QStringLiteral("Cancelled"); co_return; }
         if (status == 429 || status >= 500 || status == 0) {
@@ -1260,7 +1297,7 @@ QCoro::Task<void> AmazonInventoryApi::fetchSalesUnits(QString sku, int days, QSt
 
     int total = 0;
     bool anyOk = false;
-    auto &gate = salesRequestGate();
+    auto &gate = salesRequestGate(m_marketplaceId);
 
     for (const QString &mpId : marketplaceIds) {
         if (readCancelled())
@@ -1320,10 +1357,7 @@ QCoro::Task<void> AmazonInventoryApi::fetchSalesUnits(QString sku, int days, QSt
             data = reply->readAll();
             const auto retryAfter = reply->rawHeader("Retry-After");
             const double rate = reply->rawHeader("x-amzn-RateLimit-Limit").toDouble();
-            if (rate > 0 && rate < 0.5) {
-                gate.spacingMs = int(qMin(3600000.0, 1050.0 / rate));
-                gate.nextRequest = qMax(gate.nextRequest, gate.clock.elapsed() + gate.spacingMs);
-            }
+            adaptSalesGateRate(gate, rate);
             reply->deleteLater();
 
             if (readCancelled()) {

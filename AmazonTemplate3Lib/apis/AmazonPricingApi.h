@@ -2,25 +2,42 @@
 #define AMAZONPRICINGAPI_H
 
 #include <QDateTime>
-#include <QJsonObject>
+#include <QElapsedTimer>
+#include <QHash>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QObject>
-#include <memory>
 #include <QString>
+#include <QStringList>
+#include <functional>
+#include <memory>
 
 #include <QCoro/QCoroTask>
 
 class QNetworkAccessManager;
+class QNetworkReply;
 class AmazonDataCache;
 
 class AmazonPricingApi : public QObject
 {
     Q_OBJECT
 public:
+    struct BatchListingResult {
+        bool exists = false;
+        double price = -1.0;
+        QJsonObject body;
+    };
+
     // Borrowed transport; caller keeps it alive through all pending requests.
     void setNetworkAccessManager(QNetworkAccessManager *network) { m_nam = network; }
     // Optional shared observation cache. Omit for mandatory live revalidation.
     void setDataCache(AmazonDataCache *cache) { m_dataCache = cache; }
+    // Test hook to override per-region minimum spacing (default 250 ms = 4 req/s).
+    void setMinIntervalMsForTests(int ms);
+    // Filter a multi-marketplace Listings Items response object down to a single marketplaceId.
+    static QJsonObject filterItemForMarketplace(const QJsonObject &item,
+                                                const QString &marketplaceId,
+                                                bool *existsOut = nullptr);
     // Parse only an offer/current seller price. Reference attributes.list_price
     // is never a fallback. Returns -1 when no current price is present.
     // Pure parser, also usable for cached responses and offline fixture tests.
@@ -52,6 +69,16 @@ public:
                                         double *minPriceOut = nullptr,
                                         double *maxPriceOut = nullptr,
                                         QJsonObject *listingOut = nullptr, std::shared_ptr<bool> cancelled = {});
+
+    // Fetch up to 20 SKUs per call across one or more same-region marketplaces via
+    // searchListingsItems (GET /listings/2021-08-01/items/{sellerId}).
+    // Automatically falls back to fetchListingPrice for comma-containing SKUs or
+    // failed batches so no listing is silently dropped.
+    // Populates (*out)[sku][marketplaceId] for every requested SKU and marketplaceId.
+    QCoro::Task<void> fetchListingsBatch(QStringList marketplaceIds, QStringList skus,
+                                         QHash<QString, QHash<QString, BatchListingResult>> *out,
+                                         std::shared_ptr<bool> cancelled = {},
+                                         std::function<void(const QString &)> log = {});
 
     // PATCH the purchasable_offer attribute to set a new B2C price.
     // currency: the marketplace currency code (e.g. "EUR", "GBP").
@@ -90,7 +117,9 @@ private:
     QString        sellerIdForMarketplace (const QString &marketplaceId) const;
 
     QCoro::Task<void>     _getAccessToken(QString lwaRegion, QString *out);
-    QCoro::Task<void>     _rateLimit();
+    QCoro::Task<void>     _rateLimit(QString lwaRegion, std::shared_ptr<bool> cancelled = {});
+    void                  _adaptRateLimit(const QString &lwaRegion, QNetworkReply *reply);
+    void                  _pushCooldown(const QString &lwaRegion, qint64 delayMs);
     QNetworkAccessManager *_nam();
 
     QString m_lwaClientId;
@@ -104,7 +133,12 @@ private:
     QString   m_accessTokenNa;   QDateTime m_accessTokenExpiryNa;
 
     QNetworkAccessManager *m_nam = nullptr;
-    QDateTime              m_lastRequestTime;
+    QElapsedTimer          m_rateClock;
+    qint64                 m_nextReqMsEu = 0;
+    qint64                 m_nextReqMsNa = 0;
+    int                    m_minIntervalMs = 250;
+    int                    m_spacingMsEu = 250;
+    int                    m_spacingMsNa = 250;
     QString                m_lastError;
     AmazonDataCache       *m_dataCache = nullptr; // borrowed; caller owns lifetime
 };

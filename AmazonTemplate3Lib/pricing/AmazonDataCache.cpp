@@ -54,10 +54,14 @@ bool AmazonDataCache::fresh(const QJsonObject &o, qint64 ttl, qint64 now) {
 bool AmazonDataCache::write(const QString &kind, const QString &key, const QJsonObject &payload, qint64 at,
                             QString *error) const {
     const QString filePath = path(kind, key);
-    if (!QDir().mkpath(QFileInfo(filePath).absolutePath())) {
-        if (error)
-            *error = "Cannot create cache directory";
-        return false;
+    const QString dirPath = QFileInfo(filePath).absolutePath();
+    if (!m_createdDirs.contains(dirPath)) {
+        if (!QDir().mkpath(dirPath)) {
+            if (error)
+                *error = "Cannot create cache directory";
+            return false;
+        }
+        m_createdDirs.insert(dirPath);
     }
     QLockFile lock(filePath + ".lock");
     if (!lock.tryLock(1000)) {
@@ -65,9 +69,11 @@ bool AmazonDataCache::write(const QString &kind, const QString &key, const QJson
             *error = "Cache record is in use";
         return false;
     }
-    const auto previous = read(kind, key);
-    if (previous.value("fetchedUtc").toInteger() > at)
-        return true; // don't overwrite newer observations
+    if (QFile::exists(filePath)) {
+        const auto previous = read(kind, key);
+        if (previous.value("fetchedUtc").toInteger() > at)
+            return true; // don't overwrite newer observations
+    }
     const auto bytes =
         QJsonDocument(
             QJsonObject{

@@ -156,6 +156,12 @@ QNetworkAccessManager* AmazonCatalogApi::_nam()
     return m_nam;
 }
 
+void AmazonCatalogApi::setBorrowedNetworkAccessManager(QNetworkAccessManager *manager, bool immediatePoll)
+{
+    m_nam = manager;
+    m_immediateReportPoll = immediatePoll;
+}
+
 #ifdef AMAZONCATALOGAPI_UNIT_TESTS
 void AmazonCatalogApi::setMockForTests(MockFn mock)
 {
@@ -167,7 +173,7 @@ void AmazonCatalogApi::setNetworkAccessManagerForTests(QNetworkAccessManager* ma
     if (m_nam && m_nam != manager) m_nam->deleteLater();
     m_nam = manager;
     manager->setParent(this);
-    m_immediateReportPollForTests = true;
+    m_immediateReportPoll = true;
 }
 
 void AmazonCatalogApi::resetForTests()
@@ -4108,18 +4114,32 @@ QCoro::Task<void> AmazonCatalogApi::fetchAllSkusViaReport(QString marketplaceId,
         req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
 
         qDebug() << "AmazonCatalogApi: requesting GET_MERCHANT_LISTINGS_ALL_DATA report for" << marketplaceId;
-        QNetworkReply *reply = _nam()->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
-        co_await AmazonRead::wait(reply, cancelled);
-        if ((cancelled && *cancelled) || reply->error() == QNetworkReply::OperationCanceledError) {
-            m_lastError = cancelled && *cancelled ? QStringLiteral("Cancelled")
-                                                  : QStringLiteral("Report request timed out");
+        QByteArray data;
+        int status = 0;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            QNetworkReply *reply = _nam()->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+            co_await AmazonRead::wait(reply, cancelled);
+            if ((cancelled && *cancelled) || reply->error() == QNetworkReply::OperationCanceledError) {
+                m_lastError = cancelled && *cancelled ? QStringLiteral("Cancelled")
+                                                      : QStringLiteral("Report request timed out");
+                reply->deleteLater();
+                co_return;
+            }
+            data = reply->readAll();
+            status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const int retryAfter = reply->rawHeader("Retry-After").toInt();
             reply->deleteLater();
-            co_return;
+            if (status != 429 || attempt == 2)
+                break;
+            int delayMs = m_immediateReportPoll ? 0 : qMax(60 * (attempt + 1), retryAfter) * 1000;
+            qWarning() << "AmazonCatalogApi: GET_MERCHANT_LISTINGS_ALL_DATA create HTTP" << status
+                       << "for" << marketplaceId << "— retrying in" << (delayMs / 1000) << "s";
+            co_await AmazonRead::delay(delayMs, cancelled);
+            if (cancelled && *cancelled) {
+                m_lastError = QStringLiteral("Cancelled");
+                co_return;
+            }
         }
-
-        const QByteArray data = reply->readAll();
-        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        reply->deleteLater();
 
         if (status != 202) {
             m_lastError = QStringLiteral("Report creation failed: HTTP %1 — %2")
@@ -4142,10 +4162,7 @@ QCoro::Task<void> AmazonCatalogApi::fetchAllSkusViaReport(QString marketplaceId,
 
         // --- Step 2: Poll until DONE (max 3 minutes, 5-second intervals) ---
         static const int kMaxPolls = 36; // 36 × 5 s = 3 min
-        int kPollMs = 5000;
-#ifdef AMAZONCATALOGAPI_UNIT_TESTS
-        if (m_immediateReportPollForTests) kPollMs = 0;
-#endif
+        const int kPollMs = m_immediateReportPoll ? 0 : 5000;
         QString reportDocumentId;
 
         for (int poll = 0; poll < kMaxPolls; ++poll) {
@@ -4836,11 +4853,11 @@ QCoro::Task<void> AmazonCatalogApi::_fetchListingAttributesFull(
 
 // ---------------------------------------------------------------------------
 // fetchSalesReport — Reports API GET_FLAT_FILE_ALL_ORDERS_DATA_BY_ORDER_DATE_GENERAL
-// Aggregates non-canceled units ordered by ASIN, across every seller SKU.
+// Aggregates non-canceled units ordered by ASIN (or by SKU), across every seller SKU.
 // ---------------------------------------------------------------------------
-bool AmazonCatalogApi::parseSalesReport(const QByteArray &tsv, const QStringList &marketplaceIds,
-                                        QDateTime from, QDateTime to,
-                                        QHash<QString, QHash<QString,int>> *out, QString *error)
+static bool parseSalesReportImpl(const QByteArray &tsv, const QStringList &marketplaceIds,
+                                 QDateTime from, QDateTime to, bool bySku,
+                                 QHash<QString, QHash<QString,int>> *out, QString *error)
 {
     out->clear();
     error->clear();
@@ -4861,6 +4878,15 @@ bool AmazonCatalogApi::parseSalesReport(const QByteArray &tsv, const QStringList
         if (!headers.contains(name)) return fail(QStringLiteral("Sales report missing column: %1").arg(name));
         maxColumn = qMax(maxColumn, headers.indexOf(name));
     }
+    const int orderCol = headers.indexOf("amazon-order-id");
+    const int dateCol = headers.indexOf("purchase-date");
+    const int statusCol = headers.indexOf("order-status");
+    const int itemStatusCol = headers.indexOf("item-status");
+    const int channelCol = headers.indexOf("sales-channel");
+    const int skuCol = headers.indexOf("sku");
+    const int asinCol = headers.indexOf("asin");
+    const int qtyCol = headers.indexOf("quantity");
+    const int lineIdCol = headers.indexOf("order-item-id");
     QHash<QString, QString> channels;
     for (const auto &id : marketplaceIds) {
         const auto *mp = AmazonMarketplace::forMarketplaceId(id);
@@ -4873,30 +4899,29 @@ bool AmazonCatalogApi::parseSalesReport(const QByteArray &tsv, const QStringList
         if (lines[i].trimmed().isEmpty()) continue;
         const auto cols = lines[i].split('\t');
         if (cols.size() <= maxColumn) return fail(QStringLiteral("Incomplete sales report row %1").arg(i + 1));
-        const auto value = [&](const QString &name) {
-            const int col = headers.indexOf(name);
+        const auto colVal = [&](int col) {
             return col >= 0 && col < cols.size() ? cols[col].trimmed() : QString();
         };
-        const QString channel = value("sales-channel").toLower();
+        const QString channel = colVal(channelCol).toLower();
         const QString mp = channels.value(channel);
         // Regional reports can contain other storefronts (e.g. Amazon.com.tr).
         // Count only requested channels; unrelated orders must not invalidate
         // the whole period. This also excludes non-Amazon/MCF orders.
         if (mp.isEmpty()) continue;
-        const auto purchased = QDateTime::fromString(value("purchase-date"), Qt::ISODate);
+        const auto purchased = QDateTime::fromString(colVal(dateCol), Qt::ISODate);
         if (!purchased.isValid()) return fail(QStringLiteral("Invalid sales report purchase date"));
         // Explicit half-open boundaries prevent duplicate orders at period edges.
         if (purchased < from || purchased >= to) continue;
-        const QString orderStatus = value("order-status").toLower();
-        const QString itemStatus = value("item-status").toLower();
+        const QString orderStatus = colVal(statusCol).toLower();
+        const QString itemStatus = colVal(itemStatusCol).toLower();
         if (orderStatus == "canceled" || orderStatus == "cancelled"
             || itemStatus == "canceled" || itemStatus == "cancelled") continue;
         bool ok = false;
-        const int qty = value("quantity").toInt(&ok);
-        const QString asin = value("asin"), order = value("amazon-order-id"), sku = value("sku");
+        const int qty = colVal(qtyCol).toInt(&ok);
+        const QString asin = colVal(asinCol), order = colVal(orderCol), sku = colVal(skuCol);
         if (!ok || qty < 0 || asin.isEmpty() || order.isEmpty() || sku.isEmpty())
             return fail(QStringLiteral("Invalid sales report order item at row %1").arg(i + 1));
-        const QString lineId = value("order-item-id");
+        const QString lineId = colVal(lineIdCol);
         const QString key = mp + '\x1f' + order + '\x1f' +
             (lineId.isEmpty() ? sku + '\x1f' + asin : lineId);
         if (seen.contains(key)) {
@@ -4904,11 +4929,26 @@ bool AmazonCatalogApi::parseSalesReport(const QByteArray &tsv, const QStringList
             continue;
         }
         seen.insert(key, qty);
-        const qint64 sum = qint64((*out)[mp].value(asin)) + qty;
+        const QString &bucket = bySku ? sku : asin;
+        const qint64 sum = qint64((*out)[mp].value(bucket)) + qty;
         if (sum > std::numeric_limits<int>::max()) return fail(QStringLiteral("Sales total exceeds supported range"));
-        (*out)[mp][asin] = int(sum);
+        (*out)[mp][bucket] = int(sum);
     }
     return true;
+}
+
+bool AmazonCatalogApi::parseSalesReport(const QByteArray &tsv, const QStringList &marketplaceIds,
+                                        QDateTime from, QDateTime to,
+                                        QHash<QString, QHash<QString,int>> *out, QString *error)
+{
+    return parseSalesReportImpl(tsv, marketplaceIds, from, to, false, out, error);
+}
+
+bool AmazonCatalogApi::parseSalesReportBySku(const QByteArray &tsv, const QStringList &marketplaceIds,
+                                             QDateTime from, QDateTime to,
+                                             QHash<QString, QHash<QString,int>> *out, QString *error)
+{
+    return parseSalesReportImpl(tsv, marketplaceIds, from, to, true, out, error);
 }
 
 QCoro::Task<void> AmazonCatalogApi::fetchSalesReport(
@@ -4980,10 +5020,7 @@ QCoro::Task<void> AmazonCatalogApi::fetchSalesReport(
             if (cancelled && *cancelled) { m_lastError = QStringLiteral("Canceled"); co_return; }
             if ((status != 429 && status < 500) || attempt == 2) break;
             // Reports have their own quota; allow a token to refill before retry.
-            int delayMs = qMax(60 * (attempt + 1), retryAfter) * 1000;
-#ifdef AMAZONCATALOGAPI_UNIT_TESTS
-            if (m_immediateReportPollForTests) delayMs = 0;
-#endif
+            const int delayMs = m_immediateReportPoll ? 0 : qMax(60 * (attempt + 1), retryAfter) * 1000;
             if (onProgress) onProgress(QStringLiteral("Amazon is busy (HTTP %1); retrying in %2 seconds…").arg(status).arg(delayMs / 1000));
             co_await AmazonRead::delay(delayMs, cancelled);
             if (cancelled && *cancelled) { m_lastError = QStringLiteral("Canceled"); co_return; }
@@ -5006,10 +5043,7 @@ QCoro::Task<void> AmazonCatalogApi::fetchSalesReport(
 
         // --- Step 2: Poll until DONE ---
         static const int kMaxPolls = 36;
-        int kPollMs = 5000;
-#ifdef AMAZONCATALOGAPI_UNIT_TESTS
-        if (m_immediateReportPollForTests) kPollMs = 0;
-#endif
+        const int kPollMs = m_immediateReportPoll ? 0 : 5000;
         QString reportDocumentId;
         if (onProgress) onProgress(QStringLiteral("Waiting for Amazon to prepare the report…"));
 
@@ -5156,5 +5190,215 @@ QCoro::Task<void> AmazonCatalogApi::fetchSalesReport(
         parseSalesReport(tsvData, marketplaceIds, dataStartTime, dataEndTime,
                          mpToAsinUnits, &m_lastError);
     }
+    co_return;
+}
+
+QCoro::Task<void> AmazonCatalogApi::fetchSalesReportBySku(
+    QStringList marketplaceIds,
+    QDateTime dataStartTime,
+    QDateTime dataEndTime,
+    QHash<QString, QHash<QString,int>>* mpToSkuUnits,
+    std::shared_ptr<bool> cancelled,
+    std::function<void(const QString &)> onProgress)
+{
+    mpToSkuUnits->clear();
+    m_lastError.clear();
+    if (marketplaceIds.isEmpty() || !dataStartTime.isValid() || !dataEndTime.isValid()
+        || dataStartTime >= dataEndTime || dataStartTime.secsTo(dataEndTime) > 30 * 86400) {
+        m_lastError = QStringLiteral("Invalid sales report interval (maximum 30 days)");
+        co_return;
+    }
+    for (const auto &id : marketplaceIds) {
+        if (lwaRegionForMarketplace(id) != lwaRegionForMarketplace(marketplaceIds.first())) {
+            m_lastError = QStringLiteral("Sales report marketplaces must belong to one region");
+            co_return;
+        }
+    }
+    if (cancelled && *cancelled) { m_lastError = QStringLiteral("Canceled"); co_return; }
+
+    const QString primaryId = marketplaceIds.first();
+    const QString endpoint  = endpointForMarketplace(primaryId);
+    const QString lwaReg    = lwaRegionForMarketplace(primaryId);
+
+    if (onProgress) onProgress(QStringLiteral("Requesting sales report…"));
+    QString token;
+    co_await _getAccessToken(lwaReg, &token);
+    if (token.isEmpty()) {
+        if (m_lastError.isEmpty()) m_lastError = QStringLiteral("No regional access token available");
+        co_return;
+    }
+
+    QUrl url;
+    url.setScheme(QStringLiteral("https"));
+    url.setHost(endpoint);
+    url.setPath(QStringLiteral("/reports/2021-06-30/reports"));
+
+    QJsonArray mpArray;
+    for (const QString &mpId : marketplaceIds)
+        mpArray.append(mpId);
+
+    QJsonObject body;
+    body[QStringLiteral("reportType")]     = QStringLiteral("GET_FLAT_FILE_ALL_ORDERS_DATA_BY_ORDER_DATE_GENERAL");
+    body[QStringLiteral("marketplaceIds")] = mpArray;
+    body[QStringLiteral("dataStartTime")]  = dataStartTime.toString(Qt::ISODate);
+    body[QStringLiteral("dataEndTime")]    = dataEndTime.toString(Qt::ISODate);
+
+    QNetworkRequest req(url);
+    req.setRawHeader("x-amz-access-token", token.toUtf8());
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+
+    QByteArray data;
+    int status = 0;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        QNetworkReply *reply = _nam()->post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+        co_await AmazonRead::wait(reply, cancelled);
+        data = reply->readAll();
+        status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const int retryAfter = reply->rawHeader("Retry-After").toInt();
+        reply->deleteLater();
+        if (cancelled && *cancelled) { m_lastError = QStringLiteral("Canceled"); co_return; }
+        if ((status != 429 && status < 500) || attempt == 2) break;
+        const int delayMs = m_immediateReportPoll ? 0 : qMax(60 * (attempt + 1), retryAfter) * 1000;
+        if (onProgress) onProgress(QStringLiteral("Amazon is busy (HTTP %1); retrying in %2 seconds…").arg(status).arg(delayMs / 1000));
+        co_await AmazonRead::delay(delayMs, cancelled);
+        if (cancelled && *cancelled) { m_lastError = QStringLiteral("Canceled"); co_return; }
+    }
+
+    if (status != 202) {
+        m_lastError = QStringLiteral("Sales report creation failed: HTTP %1 — %2")
+                      .arg(status).arg(QString::fromUtf8(data.left(400)));
+        co_return;
+    }
+
+    const QString reportId = QJsonDocument::fromJson(data).object()
+                                 .value(QStringLiteral("reportId")).toString();
+    if (reportId.isEmpty()) {
+        m_lastError = QStringLiteral("Sales report: no reportId — ") + QString::fromUtf8(data.left(300));
+        co_return;
+    }
+
+    static const int kMaxPolls = 36;
+    const int kPollMs = m_immediateReportPoll ? 0 : 5000;
+    QString reportDocumentId;
+    if (onProgress) onProgress(QStringLiteral("Waiting for Amazon to prepare the report…"));
+
+    for (int poll = 0; poll < kMaxPolls; ++poll) {
+        co_await AmazonRead::delay(kPollMs, cancelled);
+        if (cancelled && *cancelled) { m_lastError = QStringLiteral("Canceled"); co_return; }
+
+        co_await _getAccessToken(lwaReg, &token);
+        if (token.isEmpty()) {
+            if (m_lastError.isEmpty()) m_lastError = QStringLiteral("No regional access token available");
+            co_return;
+        }
+
+        QUrl pollUrl;
+        pollUrl.setScheme(QStringLiteral("https"));
+        pollUrl.setHost(endpoint);
+        pollUrl.setPath(QStringLiteral("/reports/2021-06-30/reports/") + reportId);
+
+        QNetworkRequest pollReq(pollUrl);
+        pollReq.setRawHeader("x-amz-access-token", token.toUtf8());
+        pollReq.setRawHeader("accept", "application/json");
+
+        QNetworkReply *pollReply = _nam()->get(pollReq);
+        co_await AmazonRead::wait(pollReply, cancelled);
+        if (cancelled && *cancelled) {
+            pollReply->deleteLater();
+            m_lastError = QStringLiteral("Canceled");
+            co_return;
+        }
+
+        const QByteArray pollData = pollReply->readAll();
+        const int pollStatus = pollReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        pollReply->deleteLater();
+        if (pollStatus != 200) continue;
+
+        const QJsonObject pollObj = QJsonDocument::fromJson(pollData).object();
+        const QString procStat = pollObj.value(QStringLiteral("processingStatus")).toString();
+        if (onProgress)
+            onProgress(QStringLiteral("Sales report %1 (check %2/%3)").arg(procStat).arg(poll + 1).arg(kMaxPolls));
+        if (procStat == QStringLiteral("DONE")) {
+            reportDocumentId = pollObj.value(QStringLiteral("reportDocumentId")).toString();
+            break;
+        }
+        if (procStat == QStringLiteral("FATAL") || procStat == QStringLiteral("CANCELLED")) {
+            m_lastError = QStringLiteral("Sales report failed: ") + procStat;
+            co_return;
+        }
+    }
+
+    if (reportDocumentId.isEmpty()) {
+        m_lastError = QStringLiteral("Sales report did not complete within 3 minutes");
+        co_return;
+    }
+
+    if (onProgress) onProgress(QStringLiteral("Downloading sales report…"));
+    co_await _getAccessToken(lwaReg, &token);
+    if (token.isEmpty()) {
+        if (m_lastError.isEmpty()) m_lastError = QStringLiteral("No regional access token available");
+        co_return;
+    }
+
+    QUrl docUrl;
+    docUrl.setScheme(QStringLiteral("https"));
+    docUrl.setHost(endpoint);
+    docUrl.setPath(QStringLiteral("/reports/2021-06-30/documents/") + reportDocumentId);
+    QNetworkRequest docReq(docUrl);
+    docReq.setRawHeader("x-amz-access-token", token.toUtf8());
+    docReq.setRawHeader("accept", "application/json");
+
+    QNetworkReply *docReply = _nam()->get(docReq);
+    co_await AmazonRead::wait(docReply, cancelled);
+    if (cancelled && *cancelled) {
+        docReply->deleteLater();
+        m_lastError = QStringLiteral("Canceled");
+        co_return;
+    }
+
+    const QByteArray docData = docReply->readAll();
+    const int docStatus = docReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    docReply->deleteLater();
+    if (docStatus != 200) {
+        m_lastError = QStringLiteral("Sales report document fetch failed: HTTP %1").arg(docStatus);
+        co_return;
+    }
+
+    const QJsonObject docObj = QJsonDocument::fromJson(docData).object();
+    const QString downloadUrl = docObj.value(QStringLiteral("url")).toString();
+    const QString compression = docObj.value(QStringLiteral("compressionAlgorithm")).toString();
+    if (downloadUrl.isEmpty()) {
+        m_lastError = QStringLiteral("Sales report: no download URL");
+        co_return;
+    }
+
+    QNetworkReply *dlReply = _nam()->get(QNetworkRequest{QUrl(downloadUrl)});
+    co_await AmazonRead::wait(dlReply, cancelled);
+    if (cancelled && *cancelled) {
+        dlReply->deleteLater();
+        m_lastError = QStringLiteral("Canceled");
+        co_return;
+    }
+
+    QByteArray tsvData = dlReply->readAll();
+    const int dlStatus = dlReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    dlReply->deleteLater();
+    if (dlStatus != 200) {
+        m_lastError = QStringLiteral("Sales report download failed: HTTP %1").arg(dlStatus);
+        co_return;
+    }
+
+    if (compression == QStringLiteral("GZIP")) {
+        const QByteArray decompressed = gunzip(tsvData);
+        if (decompressed.isEmpty()) {
+            m_lastError = QStringLiteral("Sales report decompression failed");
+            co_return;
+        }
+        tsvData = decompressed;
+    }
+
+    if (onProgress) onProgress(QStringLiteral("Counting SKU sales in the report…"));
+    parseSalesReportBySku(tsvData, marketplaceIds, dataStartTime, dataEndTime,
+                          mpToSkuUnits, &m_lastError);
     co_return;
 }

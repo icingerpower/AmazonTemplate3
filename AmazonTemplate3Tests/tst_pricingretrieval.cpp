@@ -1,3 +1,5 @@
+#pragma GCC optimize("O1")
+#include "apis/AmazonCatalogApi.h"
 #include "apis/AmazonInventoryApi.h"
 #include "apis/AmazonPricingApi.h"
 #include "apis/ReadRequestControl.h"
@@ -7,6 +9,7 @@
 #include <QJsonDocument>
 #include <QNetworkAccessManager>
 #include <QTemporaryDir>
+#include <QTimeZone>
 #include <QUrlQuery>
 #include <QtTest>
 
@@ -135,6 +138,9 @@ class PricingRetrievalTests : public QObject {
     void updateCancellation();
     void updateDialogRetainsCancellationLog();
     void reusesAuthenticationAndReportsSalesProgress();
+    void batchedListingsAndBulkSalesReportsForLargeCatalog();
+    void bulkSalesReportFailureLeavesSalesUnknown();
+    void salesGateRecoversRateLimitAndIsolatesRegions();
     void cancelAbortsSalesAndKeepsUnknown();
     void readHasHardDeadline();
     void dialogKeepsLogUntilCancellationCompletes();
@@ -201,6 +207,363 @@ void PricingRetrievalTests::reusesAuthenticationAndReportsSalesProgress() {
     QCOMPARE(network.tokens, 1);
     QCOMPARE(network.sales, 2);
     QCOMPARE(network.inventory, 1);
+}
+
+class BulkRetrievalNetwork : public QNetworkAccessManager {
+  public:
+    int batchListingCalls = 0;
+    int singleListingCalls = 0;
+    int reportCreates = 0;
+    int orderMetricCalls = 0;
+    QStringList inventoryHostsAndSkus;
+    bool failSecondReport = false;
+    QByteArray euSalesTsv;
+    QByteArray naSalesTsv;
+
+  protected:
+    QNetworkReply *createRequest(Operation op, const QNetworkRequest &request, QIODevice *outgoing) override {
+        const QString path = request.url().path();
+        const QString host = request.url().host();
+        const QUrlQuery q(request.url());
+        if (path.contains("token"))
+            return new FakeReply(request, R"({"access_token":"tok","expires_in":3600})", false, this);
+
+        if (path.contains("orderMetrics")) {
+            ++orderMetricCalls;
+            return new FakeReply(request, R"({"payload":[{"unitCount":99}]})", false, this);
+        }
+
+        if (path.contains("/fba/inventory/v1/summaries")) {
+            const QString skus = q.queryItemValue("sellerSkus");
+            inventoryHostsAndSkus << (host + "|" + skus);
+            QJsonArray rows;
+            for (const QString &sku : skus.split(',', Qt::SkipEmptyParts))
+                rows.append(QJsonObject{{"sellerSku", sku},
+                                        {"inventoryDetails", QJsonObject{{"fulfillableQuantity", 10}}}});
+            return new FakeReply(
+                request,
+                QJsonDocument(QJsonObject{{"payload", QJsonObject{{"inventorySummaries", rows}}}}).toJson(),
+                false, this);
+        }
+
+        if (path.endsWith("/reports/2021-06-30/reports") && op == PostOperation) {
+            ++reportCreates;
+            Q_UNUSED(outgoing);
+            const QString tag = host.contains("-na.") ? "NA" : "EU";
+            const QString id = QString("%1-R%2").arg(tag).arg(reportCreates);
+            class StatusReply : public QNetworkReply {
+              public:
+                StatusReply(const QNetworkRequest &req, int st, QByteArray b, QObject *p)
+                    : QNetworkReply(p), m_body(std::move(b)) {
+                    setRequest(req);
+                    setUrl(req.url());
+                    open(QIODevice::ReadOnly);
+                    QTimer::singleShot(0, this, [this, st] {
+                        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, st);
+                        setFinished(true);
+                        emit readyRead();
+                        emit finished();
+                    });
+                }
+                void abort() override {}
+                qint64 bytesAvailable() const override { return m_body.size() - m_offset + QNetworkReply::bytesAvailable(); }
+              protected:
+                qint64 readData(char *data, qint64 size) override {
+                    const auto n = qMin(size, qint64(m_body.size() - m_offset));
+                    if (n <= 0) return -1;
+                    memcpy(data, m_body.constData() + m_offset, n);
+                    m_offset += n;
+                    return n;
+                }
+              private:
+                QByteArray m_body;
+                qint64 m_offset = 0;
+            };
+            return new StatusReply(request, 202, QJsonDocument(QJsonObject{{"reportId", id}}).toJson(), this);
+        }
+
+        if (path.contains("/reports/2021-06-30/reports/")) {
+            const QString id = path.section('/', -1);
+            if (failSecondReport && id.endsWith("R2"))
+                return new FakeReply(request, R"({"processingStatus":"FATAL"})", false, this);
+            const QString docId = id + "-DOC";
+            return new FakeReply(
+                request,
+                QJsonDocument(QJsonObject{{"processingStatus", "DONE"}, {"reportDocumentId", docId}}).toJson(),
+                false, this);
+        }
+
+        if (path.contains("/reports/2021-06-30/documents/")) {
+            const QString docId = path.section('/', -1);
+            const QString dl = QString("https://s3.offline.invalid/download/%1").arg(docId);
+            return new FakeReply(request, QJsonDocument(QJsonObject{{"url", dl}}).toJson(), false, this);
+        }
+
+        if (path.startsWith("/download/")) {
+            const bool isNa = path.contains("NA-");
+            return new FakeReply(request, isNa ? naSalesTsv : euSalesTsv, false, this);
+        }
+
+        if (path.endsWith("/items/seller-eu") || path.endsWith("/items/seller-na")) {
+            ++batchListingCalls;
+            const bool isNa = path.endsWith("/items/seller-na");
+            const QStringList ids = q.queryItemValue("identifiers", QUrl::FullyDecoded).split(',', Qt::SkipEmptyParts);
+            QJsonArray items;
+            for (const QString &sku : ids) {
+                if (isNa && sku == "EU-ONLY")
+                    continue;
+                if (!isNa && sku == "NA-ONLY")
+                    continue;
+                QJsonArray summaries, offers;
+                if (!isNa) {
+                    summaries.append(QJsonObject{{"marketplaceId", "A13V1IB3VIYZZH"}, {"itemName", "FR " + sku}, {"productType", "SHOES"}});
+                    offers.append(QJsonObject{{"marketplaceId", "A13V1IB3VIYZZH"}, {"price", QJsonObject{{"amount", "20.00"}}}});
+                    summaries.append(QJsonObject{{"marketplaceId", "A1PA6795UKMFR9"}, {"itemName", "DE " + sku}, {"productType", "SHOES"}});
+                    offers.append(QJsonObject{{"marketplaceId", "A1PA6795UKMFR9"}, {"price", QJsonObject{{"amount", "22.00"}}}});
+                } else {
+                    summaries.append(QJsonObject{{"marketplaceId", "ATVPDKIKX0DER"}, {"itemName", "US " + sku}, {"productType", "SHOES"}});
+                    offers.append(QJsonObject{{"marketplaceId", "ATVPDKIKX0DER"}, {"price", QJsonObject{{"amount", "30.00"}}}});
+                }
+                items.append(QJsonObject{{"sku", sku}, {"summaries", summaries}, {"offers", offers}});
+            }
+            return new FakeReply(request, QJsonDocument(QJsonObject{{"items", items}}).toJson(), false, this);
+        }
+
+        if (path.contains("/listings/2021-08-01/items/")) {
+            ++singleListingCalls;
+            return new FakeReply(request, "{}", false, this);
+        }
+
+        qFatal("Unexpected URL in BulkRetrievalNetwork: %s", qPrintable(request.url().toString()));
+        return nullptr;
+    }
+};
+
+void PricingRetrievalTests::batchedListingsAndBulkSalesReportsForLargeCatalog() {
+    QTemporaryDir dir;
+    BulkRetrievalNetwork net;
+    const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+    const QString d1 = nowUtc.addDays(-10).toString(Qt::ISODate);
+    const QString d2 = nowUtc.addDays(-45).toString(Qt::ISODate);
+    const QString d3 = nowUtc.addDays(-75).toString(Qt::ISODate);
+    // Two SKUs sharing the same ASIN must stay separated by SKU; canceled orders must be excluded.
+    net.euSalesTsv = QString(
+        "amazon-order-id\tpurchase-date\torder-status\tsales-channel\tsku\tasin\tquantity\n"
+        "O1\t%1\tShipped\tAmazon.fr\tSHARED-1\tB000000001\t2\n"
+        "O2\t%2\tShipped\tAmazon.de\tSHARED-1\tB000000001\t3\n"
+        "O3\t%3\tShipped\tAmazon.fr\tSHARED-2\tB000000001\t4\n"
+        "O4\t%1\tCancelled\tAmazon.fr\tSHARED-2\tB000000001\t9\n"
+        "O5\t%2\tShipped\tAmazon.fr\tEU-ONLY\tB000000002\t1\n")
+                         .arg(d1, d2, d3)
+                         .toUtf8();
+    net.naSalesTsv = QString(
+        "amazon-order-id\tpurchase-date\torder-status\tsales-channel\tsku\tasin\tquantity\n"
+        "O6\t%1\tShipped\tAmazon.com\tSHARED-1\tB000000001\t5\n"
+        "O7\t%2\tShipped\tAmazon.com\tNA-ONLY\tB000000003\t6\n")
+                         .arg(d1, d2)
+                         .toUtf8();
+
+    AmazonPricingRepository repo(
+        QDir(dir.path()), {"client", "secret", "eu-tok", "na-tok", "seller-eu", "seller-na"},
+        [&](const Pricing::Market &m) {
+            auto api = std::make_shared<AmazonInventoryApi>(
+                "client", "secret", m.continent == "Europe" ? "eu-tok" : "na-tok",
+                m.continent == "Europe" ? "seller-eu" : "seller-na", m.id);
+            api->setNetworkAccessManager(&net);
+            return api;
+        },
+        [&] {
+            auto api = std::make_shared<AmazonPricingApi>("client", "secret", "eu-tok", "na-tok", "seller-eu", "seller-na");
+            api->setNetworkAccessManager(&net);
+            api->setMinIntervalMsForTests(0);
+            return api;
+        },
+        [&] {
+            auto api = std::make_shared<AmazonCatalogApi>("client", "secret", "eu-tok", "na-tok", QString(),
+                                                          "seller-eu", "seller-na");
+            api->setBorrowedNetworkAccessManager(&net, true);
+            return api;
+        });
+    repo.setBulkSalesReportThreshold(2);
+
+    const QString fr = "A13V1IB3VIYZZH", de = "A1PA6795UKMFR9", us = "ATVPDKIKX0DER";
+    const auto now = QDateTime::currentSecsSinceEpoch();
+    QJsonArray euDisc, naDisc;
+    for (const QString &sku : {QString("SHARED-1"), QString("SHARED-2"), QString("EU-ONLY")})
+        euDisc.append(QJsonObject{{"sku", sku}, {"asin", "B000000001"}});
+    for (const QString &sku : {QString("SHARED-1"), QString("SHARED-2"), QString("NA-ONLY")})
+        naDisc.append(QJsonObject{{"sku", sku}, {"asin", "B000000001"}});
+    QVERIFY(repo.cache().write("discovery", fr, {{"listings", euDisc}}, now));
+    QVERIFY(repo.cache().write("discovery", de, {{"listings", euDisc}}, now));
+    QVERIFY(repo.cache().write("discovery", us, {{"listings", naDisc}}, now));
+
+    const QList<Pricing::Market> markets{
+        {fr, "FR", "EUR", "Europe", 1, true},
+        {de, "DE", "EUR", "Europe", 1, true},
+        {us, "US", "USD", "Americas", 1.1, true},
+    };
+    QHash<QString, Pricing::Row> finalRows;
+    auto cancelled = std::make_shared<bool>(false);
+    bool done = false;
+    auto task = repo.retrieve(
+                        markets, {}, cancelled, [](const QString &) {},
+                        [&](const auto &row) { finalRows[row.sku] = row; })
+                    .then([&] { done = true; });
+    QTRY_VERIFY_WITH_TIMEOUT(done, 4000);
+
+    // Listings fetched in 1 batched call per region (2 total instead of 4 SKUs × 3 markets = 12).
+    QCOMPARE(net.batchListingCalls, 2);
+    QCOMPARE(net.singleListingCalls, 0);
+    // Sales fetched via 3×30-day reports per region (6 total) and 0 per-SKU orderMetrics calls.
+    QCOMPARE(net.reportCreates, 6);
+    QCOMPARE(net.orderMetricCalls, 0);
+    // Inventory skipped NA-ONLY on EU pool and skipped EU-ONLY on NA pool.
+    for (const QString &inv : net.inventoryHostsAndSkus) {
+        if (inv.contains("-eu."))
+            QVERIFY(!inv.contains("NA-ONLY"));
+        if (inv.contains("-na."))
+            QVERIFY(!inv.contains("EU-ONLY"));
+    }
+    // Verify exact prices and per-SKU sales totals across both regions.
+    QCOMPARE(finalRows["SHARED-1"].listings[fr].price, 20.0);
+    QCOMPARE(finalRows["SHARED-1"].listings[de].price, 22.0);
+    QCOMPARE(finalRows["SHARED-1"].listings[us].price, 30.0);
+    QCOMPARE(finalRows["SHARED-1"].sales90, 2 + 3 + 5); // FR(2) + DE(3) + US(5)
+    QCOMPARE(finalRows["SHARED-2"].sales90, 4);         // FR(4), canceled 9 ignored, US(0)
+    QCOMPARE(finalRows["EU-ONLY"].sales90, 1);
+    QCOMPARE(finalRows["NA-ONLY"].sales90, 6);
+    QCOMPARE(finalRows["SHARED-1"].available, 20);      // 10 EU + 10 US
+    QCOMPARE(finalRows["EU-ONLY"].available, 10);       // EU only
+    QCOMPARE(finalRows["NA-ONLY"].available, 10);       // US only
+
+    // Second run must reuse cached listings, inventory, and regional sales90Report with 0 new calls.
+    const int prevBatch = net.batchListingCalls, prevReports = net.reportCreates;
+    done = false;
+    auto second = repo.retrieve(markets, {}, cancelled, [](const QString &) {}, [](const auto &) {})
+                      .then([&] { done = true; });
+    QTRY_VERIFY_WITH_TIMEOUT(done, 4000);
+    QCOMPARE(net.batchListingCalls, prevBatch);
+    QCOMPARE(net.reportCreates, prevReports);
+    QCOMPARE(net.orderMetricCalls, 0);
+}
+
+void PricingRetrievalTests::bulkSalesReportFailureLeavesSalesUnknown() {
+    QTemporaryDir dir;
+    BulkRetrievalNetwork net;
+    net.failSecondReport = true;
+    net.euSalesTsv = "amazon-order-id\tpurchase-date\torder-status\tsales-channel\tsku\tasin\tquantity\n";
+    AmazonPricingRepository repo(
+        QDir(dir.path()), {"client", "secret", "eu-tok", {}, "seller-eu", {}},
+        [&](const Pricing::Market &m) {
+            auto api = std::make_shared<AmazonInventoryApi>("client", "secret", "eu-tok", "seller-eu", m.id);
+            api->setNetworkAccessManager(&net);
+            return api;
+        },
+        [&] {
+            auto api = std::make_shared<AmazonPricingApi>("client", "secret", "eu-tok", QString(), "seller-eu", QString());
+            api->setNetworkAccessManager(&net);
+            api->setMinIntervalMsForTests(0);
+            return api;
+        },
+        [&] {
+            auto api = std::make_shared<AmazonCatalogApi>("client", "secret", "eu-tok", QString(), QString(), "seller-eu", QString());
+            api->setBorrowedNetworkAccessManager(&net, true);
+            return api;
+        });
+    repo.setBulkSalesReportThreshold(1);
+
+    const QString fr = "A13V1IB3VIYZZH";
+    const auto now = QDateTime::currentSecsSinceEpoch();
+    QJsonArray disc;
+    for (const QString &sku : {QString("A"), QString("B")})
+        disc.append(QJsonObject{{"sku", sku}, {"asin", "B000000001"}});
+    QVERIFY(repo.cache().write("discovery", fr, {{"listings", disc}}, now));
+
+    const QList<Pricing::Market> markets{{fr, "FR", "EUR", "Europe", 1, true}};
+    QHash<QString, Pricing::Row> finalRows;
+    bool done = false;
+    auto task = repo.retrieve(
+                        markets, {}, std::make_shared<bool>(false), [](const QString &) {},
+                        [&](const auto &row) { finalRows[row.sku] = row; })
+                    .then([&] { done = true; });
+    QTRY_VERIFY_WITH_TIMEOUT(done, 3000);
+    QCOMPARE(finalRows["A"].sales90, -1);
+    QCOMPARE(finalRows["B"].sales90, -1);
+}
+
+void PricingRetrievalTests::salesGateRecoversRateLimitAndIsolatesRegions() {
+    class RateHeaderNetwork : public QNetworkAccessManager {
+      public:
+        QList<QByteArray> rateHeaders;
+        QList<qint64> times;
+        QNetworkReply *createRequest(Operation, const QNetworkRequest &req, QIODevice *) override {
+            if (req.url().path().contains("token"))
+                return new FakeReply(req, R"({"access_token":"tok","expires_in":3600})", false, this);
+            times.append(QDateTime::currentMSecsSinceEpoch());
+            const QByteArray rate = rateHeaders.isEmpty() ? QByteArray() : rateHeaders.takeFirst();
+            class HeaderReply : public QNetworkReply {
+              public:
+                HeaderReply(const QNetworkRequest &r, QByteArray body, QByteArray rateHdr, QObject *p)
+                    : QNetworkReply(p), m_body(std::move(body)) {
+                    setRequest(r);
+                    setUrl(r.url());
+                    if (!rateHdr.isEmpty())
+                        setRawHeader("x-amzn-RateLimit-Limit", rateHdr);
+                    open(QIODevice::ReadOnly);
+                    QTimer::singleShot(0, this, [this] {
+                        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 200);
+                        setFinished(true);
+                        emit readyRead();
+                        emit finished();
+                    });
+                }
+                void abort() override {}
+                qint64 bytesAvailable() const override { return m_body.size() - m_offset + QNetworkReply::bytesAvailable(); }
+              protected:
+                qint64 readData(char *data, qint64 size) override {
+                    const auto n = qMin(size, qint64(m_body.size() - m_offset));
+                    if (n <= 0) return -1;
+                    memcpy(data, m_body.constData() + m_offset, n);
+                    m_offset += n;
+                    return n;
+                }
+              private:
+                QByteArray m_body;
+                qint64 m_offset = 0;
+            };
+            return new HeaderReply(req, R"({"payload":[{"unitCount":1}]})", rate, this);
+        }
+    };
+
+    // Start with fast 20 ms base spacing; drop rate limit transiently, then verify it recovers back down
+    // and that EU cooldown does not block an NA request.
+    AmazonInventoryApi::resetSalesRequestGateForTests(20);
+    RateHeaderNetwork net;
+    // Call 1 (EU): reports 3.0 -> spacing stays 350 ms; Call 2 (NA): runs immediately (independent gate!)
+    // Call 3 (EU): reports 50.0 -> spacing recovers to base (20 ms); Call 4 (EU): runs fast!
+    net.rateHeaders = {"3.0", "50.0", "50.0", "50.0"};
+    AmazonInventoryApi eu("c", "s", "t", "sel", "A13V1IB3VIYZZH");
+    AmazonInventoryApi na("c", "s", "t", "sel", "ATVPDKIKX0DER");
+    eu.setNetworkAccessManager(&net);
+    na.setNetworkAccessManager(&net);
+
+    const QStringList euMp{"A13V1IB3VIYZZH"}, naMp{"ATVPDKIKX0DER"};
+    auto runOne = [](AmazonInventoryApi &api, const QString &sku, const QStringList &mp) {
+        int u = -1;
+        bool done = false;
+        auto t = api.fetchSalesUnits(sku, 90, mp, &u).then([&] { done = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(done, 4000);
+        QCOMPARE(u, 1);
+    };
+    runOne(eu, "S1", euMp);
+    runOne(na, "S1", naMp);
+    runOne(eu, "S2", euMp);
+    runOne(eu, "S3", euMp);
+    QCOMPARE(net.times.size(), 4);
+    // NA (index 1) did NOT wait for EU's 350 ms spacing from index 0:
+    QVERIFY2(net.times[1] - net.times[0] < 200, "NA gate should be independent from EU gate");
+    // EU call 4 (index 3) recovered back to fast spacing after call 3 reported 50.0:
+    QVERIFY2(net.times[3] - net.times[2] < 200, "EU gate should recover when RateLimit-Limit recovers");
 }
 void PricingRetrievalTests::cancelAbortsSalesAndKeepsUnknown() {
     FakeNetwork network;

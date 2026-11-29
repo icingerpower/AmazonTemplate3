@@ -466,6 +466,21 @@ public:
                                  QDateTime from, QDateTime to,
                                  QHash<QString, QHash<QString,int>> *out, QString *error);
 
+    // Key: marketplaceId → { sellerSku → non-canceled units ordered }.
+    // Preserves per-SKU counts even when multiple SKUs share an ASIN.
+    QCoro::Task<void> fetchSalesReportBySku(QStringList marketplaceIds,
+                                             QDateTime dataStartTime,
+                                             QDateTime dataEndTime,
+                                             QHash<QString, QHash<QString,int>>* mpToSkuUnits,
+                                             std::shared_ptr<bool> cancelled = {},
+                                             std::function<void(const QString &)> onProgress = {});
+    static bool parseSalesReportBySku(const QByteArray &tsv, const QStringList &marketplaceIds,
+                                      QDateTime from, QDateTime to,
+                                      QHash<QString, QHash<QString,int>> *out, QString *error);
+
+    // Borrowed transport for offline tests; caller keeps it alive through all pending requests.
+    void setBorrowedNetworkAccessManager(QNetworkAccessManager *manager, bool immediatePoll = false);
+
 #ifdef AMAZONCATALOGAPI_UNIT_TESTS
     // Mock is called instead of real HTTP. Receives the path
     // (e.g. "/catalog/2022-04-01/items/B0XXX") and query params map,
@@ -549,10 +564,10 @@ private:
     QDateTime m_lastRequestTime;
 
     QString m_lastError;
+    bool m_immediateReportPoll = false;
 
 #ifdef AMAZONCATALOGAPI_UNIT_TESTS
     MockFn m_mock;
-    bool m_immediateReportPollForTests = false;
 #endif
 };
 

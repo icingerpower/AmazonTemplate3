@@ -245,3 +245,45 @@ still need a live account smoke test; no live price changes were made.
 - `PanePricing::retrieve()` now shows a Yes/No confirmation dialog before
   starting retrieval, summarizing the active filter so it is explicit that
   prices/data will only be synced for products matching the current filter.
+
+## 2026-11-28 — Fast retrieval: batched `searchListingsItems`, bulk 90-day sales reports, and regional concurrency
+
+- Root cause of 2–3 day retrieval on ~12,500 SKUs × 12 marketplaces:
+  1. Phase 4 (`fetchSalesUnits`) issued ~100k+ sequential `/sales/v1/orderMetrics`
+     calls at 2.1 s/req (~63+ hours), compounded by a one-way `x-amzn-RateLimit-Limit`
+     ratchet in `SalesRequestGate` that never recovered after a dynamic rate dip,
+     plus a single gate shared across EU and NA.
+  2. Phase 2 (`fetchListingPrice`) issued ~150k sequential single-SKU/single-MP
+     `getListingsItem` calls at ~400–600 ms/req (~16 hours) with no 429 retry.
+  3. Cache/UI overhead: redundant disk re-reads after writes, $O(N)$ `updateRow`,
+     and full `Preview all prices` model copies on every row update.
+- Read-only live SP-API probe on EU (9 markets) and NA (3 markets) confirmed:
+  - `searchListingsItems` (`GET /listings/2021-08-01/items/{sellerId}`) with
+    `identifiersType=SKU`, `pageSize=20`, comma-separated same-region `marketplaceIds`,
+    and `includedData=offers,attributes,summaries` returns HTTP 200 (`RateLimit=5.0`),
+    exact price parity with `getListingsItem` (0 mismatches), and returns non-primary
+    marketplace SKUs (e.g. CA-only SKUs when `marketplaceIds=US,CA`).
+- Implemented optimizations:
+  - `AmazonPricingApi::fetchListingsBatch`: 20-SKU × multi-marketplace
+    `searchListingsItems` with `pageSize=20` + `pagination.nextToken`, per-marketplace
+    `filterItemForMarketplace`, automatic single-SKU fallback for comma-containing
+    SKUs or failed batches, per-region (EU/NA) adaptive rate limiter (default 4 req/s,
+    two-way `x-amzn-RateLimit-Limit` adaptation), and bounded 429/5xx retry with
+    `Retry-After` on both `fetchListingsBatch` and `fetchListingPrice`.
+  - `AmazonCatalogApi::fetchSalesReportBySku` / `parseSalesReportBySku`: per-SKU
+    aggregation of `GET_FLAT_FILE_ALL_ORDERS_DATA_BY_ORDER_DATE_GENERAL` (preserving
+    multiple SKUs per ASIN) plus 429 retry on `fetchAllSkusViaReport` report creation.
+  - `AmazonInventoryApi`: split `SalesRequestGate` per SP-API region (EU/NA/FE) and
+    fixed `adaptSalesGateRate` to adapt in both directions (no permanent ratchet).
+  - `AmazonPricingRepository::retrieve`: EU + NA run concurrently across discovery,
+    batched listings, inventory (skipping confirmed-absent SKUs per pool), and sales;
+    Phase 4 uses 3 × 30-day regional bulk sales reports cached in a single
+    `sales90Report` record per region when missing checks exceed threshold (default 40),
+    falling back to `fetchSalesUnits` for small filtered sets; thumbnail downloads run
+    with 6 concurrent workers; eliminated redundant post-write disk reads/re-parsing.
+  - `TableAmazonPricing` maintains `m_rowIndex` for $O(1)$ row updates; `PanePricing`
+    defers `Preview all prices` refreshes while `m_busy` (refreshes once on completion);
+    `AmazonDataCache::write` caches created directory paths and skips reading
+    nonexistent files.
+  - Live `Update` verification via single `fetchListingPrice` before every `PATCH` is
+    unchanged.

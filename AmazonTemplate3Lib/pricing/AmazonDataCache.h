@@ -21,5 +21,6 @@ class AmazonDataCache {
 
   private:
     QDir m_working, m_root;
+    mutable QSet<QString> m_createdDirs;
     QString path(const QString &kind, const QString &key) const;
 };

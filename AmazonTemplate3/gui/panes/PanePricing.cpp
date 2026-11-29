@@ -647,6 +647,8 @@ void PanePricing::viewAllPrices() {
     proxy->setSourceModel(model);
     proxy->setFilter(filter());
     auto refreshPreview = [this, model, proxy] {
+        if (m_busy)
+            return; // Retrieval emits previewChanged() once complete via changed().
         model->setMarkets(marketsForRegion());
         model->setRows(m_model->rows(), false);
         model->setRules(m_default, m_overrides, m_direction);

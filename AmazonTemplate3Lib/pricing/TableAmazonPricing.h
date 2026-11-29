@@ -57,6 +57,7 @@ class TableAmazonPricing : public QAbstractTableModel {
 
     QList<Pricing::Market> m_markets;
     QList<Pricing::Row> m_rows;
+    QHash<QString, int> m_rowIndex;
     QList<Group> m_groups;
     Mode m_mode = OnePrice;
     double m_defaultEur = -1;

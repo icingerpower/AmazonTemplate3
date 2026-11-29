@@ -44,31 +44,38 @@ void TableAmazonPricing::rebuildGroups() {
     }
 }
 void TableAmazonPricing::setRows(QList<Pricing::Row> rows, bool preserveEdits) {
-    QHash<QString, int> previous;
-    for (int i = 0; i < m_rows.size(); ++i)
-        previous[m_rows[i].sku] = i;
     for (auto &row : rows)
-        if (preserveEdits && previous.contains(row.sku)) {
-            const auto &old = m_rows[previous.value(row.sku)];
-            row.manualPrices = old.manualPrices;
-            row.resetMarkets = old.resetMarkets;
+        if (preserveEdits) {
+            const auto it = m_rowIndex.constFind(row.sku);
+            if (it != m_rowIndex.constEnd()) {
+                const auto &old = m_rows[it.value()];
+                row.manualPrices = old.manualPrices;
+                row.resetMarkets = old.resetMarkets;
+            }
         }
     beginResetModel();
     m_rows = std::move(rows);
+    m_rowIndex.clear();
+    m_rowIndex.reserve(m_rows.size());
+    for (int i = 0; i < m_rows.size(); ++i)
+        m_rowIndex.insert(m_rows[i].sku, i);
     endResetModel();
 }
 void TableAmazonPricing::updateRow(const Pricing::Row &row) {
-    for (int i = 0; i < m_rows.size(); ++i)
-        if (m_rows[i].sku == row.sku) {
-            auto replacement = row;
-            replacement.manualPrices = m_rows[i].manualPrices;
-            replacement.resetMarkets = m_rows[i].resetMarkets;
-            m_rows[i] = replacement;
-            emit dataChanged(index(i, 0), index(i, columnCount() - 1));
-            return;
-        }
-    beginInsertRows({}, m_rows.size(), m_rows.size());
+    const auto it = m_rowIndex.constFind(row.sku);
+    if (it != m_rowIndex.constEnd()) {
+        const int i = it.value();
+        auto replacement = row;
+        replacement.manualPrices = m_rows[i].manualPrices;
+        replacement.resetMarkets = m_rows[i].resetMarkets;
+        m_rows[i] = std::move(replacement);
+        emit dataChanged(index(i, 0), index(i, columnCount() - 1));
+        return;
+    }
+    const int idx = m_rows.size();
+    beginInsertRows({}, idx, idx);
     m_rows << row;
+    m_rowIndex.insert(row.sku, idx);
     endInsertRows();
 }
 void TableAmazonPricing::setRules(double defaultEur, QHash<QString, double> overrides,
@@ -104,29 +111,29 @@ void TableAmazonPricing::resetRows(const QSet<QString> &skus) {
         emit dataChanged(index(0, 0), index(m_rows.size() - 1, columnCount() - 1));
 }
 void TableAmazonPricing::resetMarket(const QString &sku, const QString &mp) {
-    for (int i = 0; i < m_rows.size(); ++i)
-        if (m_rows[i].sku == sku) {
-            m_rows[i].manualPrices.remove(mp);
-            m_rows[i].resetMarkets.insert(mp);
-            emit dataChanged(index(i, 0), index(i, columnCount() - 1));
-            break;
-        }
+    const auto it = m_rowIndex.constFind(sku);
+    if (it != m_rowIndex.constEnd()) {
+        const int i = it.value();
+        m_rows[i].manualPrices.remove(mp);
+        m_rows[i].resetMarkets.insert(mp);
+        emit dataChanged(index(i, 0), index(i, columnCount() - 1));
+    }
 }
 void TableAmazonPricing::applySubmittedPrice(const QString &sku, const QString &mp, double price) {
     if (!Pricing::validPrice(price))
         return;
-    for (int i = 0; i < m_rows.size(); ++i)
-        if (m_rows[i].sku == sku) {
-            auto &listing = m_rows[i].listings[mp];
-            listing.exists = true;
-            listing.price = Pricing::rounded(price);
-            if (m_rows[i].manualPrices.remove(mp) > 0)
-                m_rows[i].resetMarkets.insert(mp);
-            else
-                m_rows[i].resetMarkets.remove(mp);
-            emit dataChanged(index(i, 0), index(i, columnCount() - 1));
-            break;
-        }
+    const auto it = m_rowIndex.constFind(sku);
+    if (it != m_rowIndex.constEnd()) {
+        const int i = it.value();
+        auto &listing = m_rows[i].listings[mp];
+        listing.exists = true;
+        listing.price = Pricing::rounded(price);
+        if (m_rows[i].manualPrices.remove(mp) > 0)
+            m_rows[i].resetMarkets.insert(mp);
+        else
+            m_rows[i].resetMarkets.remove(mp);
+        emit dataChanged(index(i, 0), index(i, columnCount() - 1));
+    }
 }
 int TableAmazonPricing::rowCount(const QModelIndex &p) const {
     return p.isValid() ? 0 : m_rows.size();
