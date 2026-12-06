@@ -23,8 +23,31 @@ public:
         QObject *parent = nullptr);
     ~AmazonAplusApi() override;
 
-    QString lastError() const { return m_lastError; }
-    void    clearLastError()  { m_lastError.clear(); }
+    enum class ErrorKind {
+        None,
+        ThrottledOrBlocked, // HTTP 429/503/502/504, QuotaExceeded, unexpected 403
+        ContentRejected,    // HTTP 400 validation or 403 community-guidelines keywords
+        AuthFailed,         // HTTP 401 or LWA token failure
+        NetworkError,       // Transport error / timeout (HTTP 0)
+        Other
+    };
+
+    QString   lastError() const { return m_lastError; }
+    int       lastHttpStatus() const { return m_lastHttpStatus; }
+    QString   lastErrorCode() const { return m_lastErrorCode; }
+    int       lastRetryAfterSecs() const { return m_lastRetryAfterSecs; }
+    QString   lastRateLimit() const { return m_lastRateLimit; }
+    QString   lastRequestId() const { return m_lastRequestId; }
+    ErrorKind lastErrorKind() const { return m_lastErrorKind; }
+    void      clearLastError();
+
+    static ErrorKind classifyResponse(int httpStatus,
+                                      const QString &errorCode,
+                                      const QByteArray &responseBody,
+                                      bool isValidateEndpoint = false,
+                                      bool hasBlockedKeywords = false);
+    static int parseRetryAfterSeconds(const QString &headerValue);
+    static QString extractFirstErrorCode(const QByteArray &responseBody);
 
     // Step 1: Upload one image to the SP-API Uploads endpoint for A+ content.
     // Writes uploadDestinationId into *out on success, empty string on failure.
@@ -91,5 +114,11 @@ private:
     QString   m_tokenJp; QDateTime m_expiryJp;
 
     QNetworkAccessManager *m_nam = nullptr;
-    QString m_lastError;
+    QString   m_lastError;
+    int       m_lastHttpStatus     = 0;
+    QString   m_lastErrorCode;
+    int       m_lastRetryAfterSecs = 0;
+    QString   m_lastRateLimit;
+    QString   m_lastRequestId;
+    ErrorKind m_lastErrorKind      = ErrorKind::None;
 };

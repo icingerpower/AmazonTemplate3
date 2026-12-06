@@ -93,6 +93,8 @@ add_library(AmazonTemplate3Lib STATIC
   CaseWorkerRunner.cpp
   aplus/APlusContent.h
   aplus/APlusContent.cpp
+  aplus/APlusBatchRefresher.h
+  aplus/APlusBatchRefresher.cpp
   aplus/APlusTreeModel.h
   aplus/APlusTreeModel.cpp
   aplus/APlusUploadDialog.h
@@ -233,6 +235,8 @@ add_library(AmazonTemplate3Lib_Tests STATIC
   CaseWorkerRunner.cpp
   aplus/APlusContent.h
   aplus/APlusContent.cpp
+  aplus/APlusBatchRefresher.h
+  aplus/APlusBatchRefresher.cpp
   aplus/APlusTreeModel.h
   aplus/APlusTreeModel.cpp
   aplus/APlusUploadDialog.h

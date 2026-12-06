@@ -70,3 +70,22 @@ install(TARGETS AmazonTemplate3
 if(QT_VERSION_MAJOR EQUAL 6)
     qt_finalize_executable(AmazonTemplate3)
 endif()
+
+add_executable(aplus-women-shoes-refresh
+    tools/aplus_women_shoes_refresh.cpp
+    SettingsTable.h
+    SettingsTable.cpp
+    ../../common/workingdirectory/WorkingDirectoryManager.h
+    ../../common/workingdirectory/WorkingDirectoryManager.cpp
+)
+set_target_properties(aplus-women-shoes-refresh PROPERTIES AUTOUIC OFF)
+target_link_libraries(aplus-women-shoes-refresh PRIVATE
+    Qt${QT_VERSION_MAJOR}::Widgets
+    Qt${QT_VERSION_MAJOR}::Network
+    AmazonTemplate3Lib
+)
+target_include_directories(aplus-women-shoes-refresh PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ../AmazonTemplate3Lib
+    ../../common
+)

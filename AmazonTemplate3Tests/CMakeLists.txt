@@ -205,3 +205,9 @@ target_link_libraries(GsprManufacturerStoreTests PRIVATE AmazonTemplate3Lib_Test
 add_test(NAME GsprManufacturerStoreTests COMMAND GsprManufacturerStoreTests)
 set_tests_properties(GsprManufacturerStoreTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 10)
 
+add_executable(APlusBatchRefresherTests tst_aplusbatchrefresher.cpp)
+target_include_directories(APlusBatchRefresherTests PRIVATE ../AmazonTemplate3Lib)
+target_link_libraries(APlusBatchRefresherTests PRIVATE AmazonTemplate3Lib_Tests Qt6::Test Qt6::Widgets Qt6::Network QCoro6::Core)
+add_test(NAME APlusBatchRefresherTests COMMAND APlusBatchRefresherTests)
+set_tests_properties(APlusBatchRefresherTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
+

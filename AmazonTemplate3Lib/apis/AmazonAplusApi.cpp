@@ -122,6 +122,86 @@ AmazonAplusApi::AmazonAplusApi(const QString &clientId,
 
 AmazonAplusApi::~AmazonAplusApi() = default;
 
+void AmazonAplusApi::clearLastError()
+{
+    m_lastError.clear();
+    m_lastHttpStatus = 0;
+    m_lastErrorCode.clear();
+    m_lastRetryAfterSecs = 0;
+    m_lastRateLimit.clear();
+    m_lastRequestId.clear();
+    m_lastErrorKind = ErrorKind::None;
+}
+
+int AmazonAplusApi::parseRetryAfterSeconds(const QString &headerValue)
+{
+    const QString trimmed = headerValue.trimmed();
+    if (trimmed.isEmpty())
+        return 0;
+    bool ok = false;
+    const int secs = trimmed.toInt(&ok);
+    if (ok && secs >= 0)
+        return secs;
+    const QDateTime dt = QDateTime::fromString(trimmed, Qt::RFC2822Date);
+    if (dt.isValid()) {
+        const qint64 diff = QDateTime::currentDateTimeUtc().secsTo(dt.toUTC());
+        return diff > 0 ? static_cast<int>(diff) : 0;
+    }
+    return 0;
+}
+
+QString AmazonAplusApi::extractFirstErrorCode(const QByteArray &responseBody)
+{
+    QJsonParseError pe;
+    const QJsonDocument doc = QJsonDocument::fromJson(responseBody, &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject())
+        return {};
+    const QJsonArray errs = doc.object().value(QStringLiteral("errors")).toArray();
+    if (errs.isEmpty())
+        return {};
+    return errs.first().toObject().value(QStringLiteral("code")).toString();
+}
+
+AmazonAplusApi::ErrorKind AmazonAplusApi::classifyResponse(int httpStatus,
+                                                           const QString &errorCode,
+                                                           const QByteArray &responseBody,
+                                                           bool isValidateEndpoint,
+                                                           bool hasBlockedKeywords)
+{
+    if (httpStatus == 200 || httpStatus == 201 || httpStatus == 204)
+        return ErrorKind::None;
+    if (httpStatus == 0)
+        return ErrorKind::NetworkError;
+
+    const QString codeLower = errorCode.trimmed().toLower();
+    if (httpStatus == 429 || httpStatus == 502 || httpStatus == 503 || httpStatus == 504
+        || codeLower == QLatin1String("quotaexceeded")
+        || codeLower == QLatin1String("toomanyrequests")
+        || codeLower == QLatin1String("ratelimitexceeded")
+        || codeLower == QLatin1String("throttled")) {
+        return ErrorKind::ThrottledOrBlocked;
+    }
+    if (httpStatus == 401)
+        return ErrorKind::AuthFailed;
+    if (httpStatus == 403) {
+        if (isValidateEndpoint)
+            return ErrorKind::None; // Brand Registry 403 on validate is a non-fatal warning
+        if (hasBlockedKeywords
+            || responseBody.contains("These keywords violate our community guidelines:")
+            || responseBody.contains("A different language has been detected")
+            || responseBody.contains("violate our community guidelines")
+            || responseBody.contains("content policy")) {
+            return ErrorKind::ContentRejected;
+        }
+        return ErrorKind::ThrottledOrBlocked;
+    }
+    if (httpStatus == 400 || httpStatus == 422)
+        return ErrorKind::ContentRejected;
+    if (httpStatus >= 500)
+        return ErrorKind::ThrottledOrBlocked;
+    return ErrorKind::Other;
+}
+
 QNetworkAccessManager *AmazonAplusApi::_nam()
 {
     if (!m_nam) {
@@ -242,6 +322,7 @@ QCoro::Task<void> AmazonAplusApi::uploadImage(QString marketplaceId,
                                                QString contentType,
                                                QString *out)
 {
+    clearLastError();
     out->clear();
 
     // Step 1 — POST /uploads/2020-11-01/uploadDestinations/{resource}
@@ -272,7 +353,9 @@ QCoro::Task<void> AmazonAplusApi::uploadImage(QString marketplaceId,
     QString token;
     co_await _getAccessToken(QStringLiteral("NA"), &token);
     if (token.isEmpty()) {
-        m_lastError = QStringLiteral("No access token for marketplace %1").arg(marketplaceId);
+        if (m_lastError.isEmpty())
+            m_lastError = QStringLiteral("No access token for marketplace %1").arg(marketplaceId);
+        m_lastErrorKind = ErrorKind::AuthFailed;
         co_return;
     }
 
@@ -292,13 +375,22 @@ QCoro::Task<void> AmazonAplusApi::uploadImage(QString marketplaceId,
     const QByteArray uploadsData = uploadsReply->readAll();
     const int uploadsStatus = uploadsReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QString uploadsRequestId = rawHeaderCI(uploadsReply, "x-amzn-RequestId");
+    const QString uploadsRetryAfter = rawHeaderCI(uploadsReply, "Retry-After");
+    const QString uploadsRateLimit = rawHeaderCI(uploadsReply, "x-amzn-RateLimit-Limit");
     uploadsReply->deleteLater();
+
+    m_lastHttpStatus = uploadsStatus;
+    m_lastRequestId = uploadsRequestId;
+    m_lastRetryAfterSecs = parseRetryAfterSeconds(uploadsRetryAfter);
+    m_lastRateLimit = uploadsRateLimit;
 
     qDebug() << "AmazonAplusApi: upload destination HTTP" << uploadsStatus
              << "RequestId:" << uploadsRequestId
              << "response:" << QString::fromUtf8(uploadsData.left(300));
 
     if (uploadsStatus != 201 && uploadsStatus != 200) {
+        m_lastErrorCode = extractFirstErrorCode(uploadsData);
+        m_lastErrorKind = classifyResponse(uploadsStatus, m_lastErrorCode, uploadsData);
         m_lastError = QStringLiteral("Upload destination HTTP %1: %2")
                           .arg(uploadsStatus).arg(QString::fromUtf8(uploadsData.left(300)));
         writeAplusDiagnostic(QStringLiteral("upload"),
@@ -381,6 +473,8 @@ QCoro::Task<void> AmazonAplusApi::uploadImage(QString marketplaceId,
 
     // S3 pre-signed POST returns 204 No Content on success (no body).
     if (putStatus != 200 && putStatus != 204 && putError != QNetworkReply::NoError) {
+        m_lastHttpStatus = putStatus;
+        m_lastErrorKind = classifyResponse(putStatus, QString{}, putData);
         m_lastError = QStringLiteral("S3 POST image HTTP %1: %2")
                           .arg(putStatus).arg(QString::fromUtf8(putData.left(300)));
         writeAplusDiagnostic(QStringLiteral("upload-s3post"),
@@ -400,6 +494,7 @@ QCoro::Task<void> AmazonAplusApi::uploadImage(QString marketplaceId,
 QCoro::Task<void> AmazonAplusApi::probeContentDocumentAccess(QString marketplaceId,
                                                                int *httpStatus)
 {
+    clearLastError();
     *httpStatus = 0;
     const QString endpoint = endpointForMarketplace(marketplaceId);
 
@@ -414,7 +509,10 @@ QCoro::Task<void> AmazonAplusApi::probeContentDocumentAccess(QString marketplace
 
     QString token;
     co_await _getAccessToken(lwaRegionForMarketplace(marketplaceId), &token);
-    if (token.isEmpty()) { co_return; }
+    if (token.isEmpty()) {
+        m_lastErrorKind = ErrorKind::AuthFailed;
+        co_return;
+    }
 
     QNetworkRequest req(url);
     req.setRawHeader("x-amz-access-token", token.toUtf8());
@@ -426,7 +524,18 @@ QCoro::Task<void> AmazonAplusApi::probeContentDocumentAccess(QString marketplace
 
     *httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QByteArray data = reply->readAll();
+    m_lastHttpStatus = *httpStatus;
+    m_lastRequestId = rawHeaderCI(reply, "x-amzn-RequestId");
+    m_lastRetryAfterSecs = parseRetryAfterSeconds(rawHeaderCI(reply, "Retry-After"));
+    m_lastRateLimit = rawHeaderCI(reply, "x-amzn-RateLimit-Limit");
     reply->deleteLater();
+
+    if (*httpStatus != 200) {
+        m_lastErrorCode = extractFirstErrorCode(data);
+        m_lastErrorKind = classifyResponse(*httpStatus, m_lastErrorCode, data);
+        m_lastError = QStringLiteral("probeContentDocumentAccess HTTP %1: %2")
+                          .arg(*httpStatus).arg(QString::fromUtf8(data.left(200)));
+    }
 
     qDebug() << "AmazonAplusApi: probeContentDocumentAccess HTTP" << *httpStatus
              << QString::fromUtf8(data.left(200));
@@ -440,6 +549,7 @@ QCoro::Task<void> AmazonAplusApi::createContentDocument(QString marketplaceId,
                                                           QJsonObject contentDocument,
                                                           QString *out)
 {
+    clearLastError();
     out->clear();
 
     const QString endpoint = endpointForMarketplace(marketplaceId);
@@ -455,7 +565,9 @@ QCoro::Task<void> AmazonAplusApi::createContentDocument(QString marketplaceId,
     QString token;
     co_await _getAccessToken(lwaRegionForMarketplace(marketplaceId), &token);
     if (token.isEmpty()) {
-        m_lastError = QStringLiteral("No access token for marketplace %1").arg(marketplaceId);
+        if (m_lastError.isEmpty())
+            m_lastError = QStringLiteral("No access token for marketplace %1").arg(marketplaceId);
+        m_lastErrorKind = ErrorKind::AuthFailed;
         co_return;
     }
 
@@ -477,13 +589,22 @@ QCoro::Task<void> AmazonAplusApi::createContentDocument(QString marketplaceId,
     const QByteArray data = reply->readAll();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QString requestId = rawHeaderCI(reply, "x-amzn-RequestId");
+    const QString retryAfter = rawHeaderCI(reply, "Retry-After");
+    const QString rateLimit = rawHeaderCI(reply, "x-amzn-RateLimit-Limit");
     reply->deleteLater();
+
+    m_lastHttpStatus = status;
+    m_lastRequestId = requestId;
+    m_lastRetryAfterSecs = parseRetryAfterSeconds(retryAfter);
+    m_lastRateLimit = rateLimit;
 
     qDebug() << "AmazonAplusApi: createContentDocument HTTP" << status
              << "RequestId:" << requestId
              << "response:" << QString::fromUtf8(data.left(300));
 
     if (status != 200 && status != 201) {
+        m_lastErrorCode = extractFirstErrorCode(data);
+        m_lastErrorKind = classifyResponse(status, m_lastErrorCode, data);
         m_lastError = QStringLiteral("createContentDocument HTTP %1: %2")
                           .arg(status).arg(QString::fromUtf8(data.left(400)));
         writeAplusDiagnostic(QStringLiteral("create"),
@@ -513,6 +634,7 @@ QCoro::Task<void> AmazonAplusApi::postAsinRelations(QString contentReferenceKey,
                                                      QStringList asins,
                                                      bool *success)
 {
+    clearLastError();
     *success = false;
 
     const QString endpoint = endpointForMarketplace(marketplaceId);
@@ -529,7 +651,9 @@ QCoro::Task<void> AmazonAplusApi::postAsinRelations(QString contentReferenceKey,
     QString token;
     co_await _getAccessToken(lwaRegionForMarketplace(marketplaceId), &token);
     if (token.isEmpty()) {
-        m_lastError = QStringLiteral("No access token for marketplace %1").arg(marketplaceId);
+        if (m_lastError.isEmpty())
+            m_lastError = QStringLiteral("No access token for marketplace %1").arg(marketplaceId);
+        m_lastErrorKind = ErrorKind::AuthFailed;
         co_return;
     }
 
@@ -554,13 +678,22 @@ QCoro::Task<void> AmazonAplusApi::postAsinRelations(QString contentReferenceKey,
     const QByteArray data = reply->readAll();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QString requestId = rawHeaderCI(reply, "x-amzn-RequestId");
+    const QString retryAfter = rawHeaderCI(reply, "Retry-After");
+    const QString rateLimit = rawHeaderCI(reply, "x-amzn-RateLimit-Limit");
     reply->deleteLater();
+
+    m_lastHttpStatus = status;
+    m_lastRequestId = requestId;
+    m_lastRetryAfterSecs = parseRetryAfterSeconds(retryAfter);
+    m_lastRateLimit = rateLimit;
 
     qDebug() << "AmazonAplusApi: postAsinRelations HTTP" << status
              << "RequestId:" << requestId
              << "response:" << QString::fromUtf8(data.left(300));
 
     if (status != 200 && status != 201) {
+        m_lastErrorCode = extractFirstErrorCode(data);
+        m_lastErrorKind = classifyResponse(status, m_lastErrorCode, data);
         m_lastError = QStringLiteral("postAsinRelations HTTP %1: %2")
                           .arg(status).arg(QString::fromUtf8(data.left(400)));
         writeAplusDiagnostic(QStringLiteral("asin"),
@@ -588,6 +721,7 @@ QCoro::Task<void> AmazonAplusApi::validateContentDocumentAsinRelations(
     QStringList *errors,
     QStringList *warnings)
 {
+    clearLastError();
     errors->clear();
     warnings->clear();
 
@@ -607,6 +741,7 @@ QCoro::Task<void> AmazonAplusApi::validateContentDocumentAsinRelations(
     QString token;
     co_await _getAccessToken(lwaRegionForMarketplace(marketplaceId), &token);
     if (token.isEmpty()) {
+        m_lastErrorKind = ErrorKind::AuthFailed;
         errors->append(QStringLiteral("No access token for marketplace %1").arg(marketplaceId));
         co_return;
     }
@@ -629,18 +764,29 @@ QCoro::Task<void> AmazonAplusApi::validateContentDocumentAsinRelations(
     const QByteArray data = reply->readAll();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QString requestId = rawHeaderCI(reply, "x-amzn-RequestId");
+    const QString retryAfter = rawHeaderCI(reply, "Retry-After");
+    const QString rateLimit = rawHeaderCI(reply, "x-amzn-RateLimit-Limit");
     reply->deleteLater();
+
+    m_lastHttpStatus = status;
+    m_lastRequestId = requestId;
+    m_lastRetryAfterSecs = parseRetryAfterSeconds(retryAfter);
+    m_lastRateLimit = rateLimit;
 
     qDebug() << "AmazonAplusApi: validateContentDocumentAsinRelations HTTP" << status
              << "RequestId:" << requestId
              << "response:" << QString::fromUtf8(data.left(500));
 
     if (status != 200) {
+        m_lastErrorCode = extractFirstErrorCode(data);
+        m_lastErrorKind = classifyResponse(status, m_lastErrorCode, data, /*isValidateEndpoint=*/true);
         // 403 means the account lacks permission for this endpoint (e.g. no Brand Registry).
         // That is not a content error — treat it as a warning so callers can still submit.
         if (status == 403) {
             warnings->append(QStringLiteral("Validation skipped (HTTP 403 — endpoint may require Brand Registry)."));
         } else {
+            m_lastError = QStringLiteral("validate HTTP %1: %2")
+                              .arg(status).arg(QString::fromUtf8(data.left(400)));
             errors->append(QStringLiteral("HTTP %1: %2")
                                .arg(status).arg(QString::fromUtf8(data.left(400))));
         }
@@ -684,6 +830,7 @@ QCoro::Task<void> AmazonAplusApi::submitForApproval(QString contentReferenceKey,
                                                      bool *success,
                                                      QStringList *blockedKeywords)
 {
+    clearLastError();
     *success = false;
     if (blockedKeywords) blockedKeywords->clear();
 
@@ -701,7 +848,9 @@ QCoro::Task<void> AmazonAplusApi::submitForApproval(QString contentReferenceKey,
     QString token;
     co_await _getAccessToken(lwaRegionForMarketplace(marketplaceId), &token);
     if (token.isEmpty()) {
-        m_lastError = QStringLiteral("No access token for marketplace %1").arg(marketplaceId);
+        if (m_lastError.isEmpty())
+            m_lastError = QStringLiteral("No access token for marketplace %1").arg(marketplaceId);
+        m_lastErrorKind = ErrorKind::AuthFailed;
         co_return;
     }
 
@@ -719,15 +868,23 @@ QCoro::Task<void> AmazonAplusApi::submitForApproval(QString contentReferenceKey,
     const QByteArray data = reply->readAll();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QString requestId = rawHeaderCI(reply, "x-amzn-RequestId");
+    const QString retryAfter = rawHeaderCI(reply, "Retry-After");
+    const QString rateLimit = rawHeaderCI(reply, "x-amzn-RateLimit-Limit");
     reply->deleteLater();
+
+    m_lastHttpStatus = status;
+    m_lastRequestId = requestId;
+    m_lastRetryAfterSecs = parseRetryAfterSeconds(retryAfter);
+    m_lastRateLimit = rateLimit;
 
     qDebug() << "AmazonAplusApi: submitForApproval HTTP" << status
              << "RequestId:" << requestId
              << "response:" << QString::fromUtf8(data.left(300));
 
     if (status != 200 && status != 201) {
+        QStringList extractedBlocked;
         // Extract blocked keywords from full response before truncating for display.
-        if (blockedKeywords) {
+        {
             QJsonParseError pe;
             const QJsonDocument doc = QJsonDocument::fromJson(data, &pe);
             if (pe.error == QJsonParseError::NoError && doc.isObject()) {
@@ -740,10 +897,16 @@ QCoro::Task<void> AmazonAplusApi::submitForApproval(QString contentReferenceKey,
                     if (!msg.startsWith(kPrefix)) continue;
                     msg = msg.mid(kPrefix.size());
                     if (msg.endsWith(QLatin1Char('.'))) msg.chop(1);
-                    if (!msg.trimmed().isEmpty()) blockedKeywords->append(msg.trimmed());
+                    if (!msg.trimmed().isEmpty()) extractedBlocked.append(msg.trimmed());
                 }
             }
         }
+        if (blockedKeywords)
+            *blockedKeywords = extractedBlocked;
+        m_lastErrorCode = extractFirstErrorCode(data);
+        m_lastErrorKind = classifyResponse(status, m_lastErrorCode, data,
+                                           /*isValidateEndpoint=*/false,
+                                           !extractedBlocked.isEmpty());
         m_lastError = QStringLiteral("submitForApproval HTTP %1: %2")
                           .arg(status).arg(QString::fromUtf8(data.left(400)));
         writeAplusDiagnostic(QStringLiteral("approval"),
