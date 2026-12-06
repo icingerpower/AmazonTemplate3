@@ -8,7 +8,7 @@
 class AmazonMarketplace
 {
 public:
-    enum class Region { Europe, NorthAmerica, Japan };
+    enum class Region { Europe, MiddleEast, NorthAmerica, Japan };
 
     // Lookup by country code (ISO 3166-1 alpha-2, e.g. "FR", "DE", "US")
     static const AmazonMarketplace *forCountryCode(const QString &countryCode);
@@ -29,15 +29,32 @@ public:
     QString endpoint()      const { return m_endpoint; }
     // AWS signing region (e.g. "eu-west-1")
     QString awsRegion()     const { return m_awsRegion; }
+    // LWA account credential group ("eu", "na", "jp"): Middle East (AE, SA)
+    // operates directly under the unified European Merchant Token / LWA token.
+    QString lwaRegionKey()  const {
+        switch (m_region) {
+        case Region::Europe:
+        case Region::MiddleEast:   return QStringLiteral("eu");
+        case Region::NorthAmerica: return QStringLiteral("na");
+        case Region::Japan:        return QStringLiteral("jp");
+        }
+        return QStringLiteral("eu");
+    }
+    // True only for mainland EU marketplaces that share the single Pan-EU FBA pool.
+    // GB, AE, SA, US, CA, MX, JP each maintain isolated FBA inventory pools.
+    bool sharesMainlandEuFbaPool() const {
+        return m_region == Region::Europe && m_countryCode != QLatin1String("GB");
+    }
 
     // Language spoken on this marketplace's Amazon storefront (for CLI
     // translation instructions) — not the same as the country name; several
-    // English-speaking marketplaces (GB, US, CA, IE) share "English", and
+    // English-speaking marketplaces (GB, US, CA, IE, AE) share "English", and
     // Belgium's marketplace serves French only (fr_BE, no nl_BE listings).
     QString languageName() const {
         static const QHash<QString,QString> s_map = {
             {"GB", QStringLiteral("English")}, {"US", QStringLiteral("English")},
             {"CA", QStringLiteral("English")}, {"IE", QStringLiteral("English")},
+            {"AE", QStringLiteral("English")}, {"SA", QStringLiteral("Arabic")},
             {"DE", QStringLiteral("German")},  {"FR", QStringLiteral("French")},
             {"BE", QStringLiteral("French")},  {"ES", QStringLiteral("Spanish")},
             {"MX", QStringLiteral("Spanish")}, {"IT", QStringLiteral("Italian")},
@@ -47,12 +64,13 @@ public:
         return s_map.value(m_countryCode, m_countryCode);
     }
 
-    // ISO 639-1 code for languageName() (e.g. "EN", "DE") — short label for
+    // ISO 639-1 code for languageName() (e.g. "EN", "DE", "AR") — short label for
     // CLI translation instructions, paired with the country codes that share it.
     QString languageCode() const {
         static const QHash<QString,QString> s_map = {
             {"GB", QStringLiteral("EN")}, {"US", QStringLiteral("EN")},
             {"CA", QStringLiteral("EN")}, {"IE", QStringLiteral("EN")},
+            {"AE", QStringLiteral("EN")}, {"SA", QStringLiteral("AR")},
             {"DE", QStringLiteral("DE")}, {"FR", QStringLiteral("FR")},
             {"BE", QStringLiteral("FR")}, {"ES", QStringLiteral("ES")},
             {"MX", QStringLiteral("ES")}, {"IT", QStringLiteral("IT")},

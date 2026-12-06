@@ -1,6 +1,7 @@
 #pragma GCC optimize("O1")
 #include "gui/panes/PaneSales.h"
 #include "marketplaces/AbstractTargetMarketplaceFactory.h"
+#include "marketplaces/AmazonSalesChannel.h"
 #include "apis/AmazonInventoryApi.h"
 #include "apis/TemuInventoryApi.h"
 #include <QCoro/QCoroTimer>
@@ -468,6 +469,26 @@ private slots:
         pane.findChild<QPushButton *>("buttonCountOrder")->click();
         QVERIFY(pane.findChild<QLabel *>("labelSalesStatus")->text().contains("Settings"));
         QVERIFY(pane.findChild<QPushButton *>("buttonCountOrder")->isEnabled());
+    }
+    void amazonFactoryIncludesMiddleEastUnderEuToken()
+    {
+        QTemporaryDir dir;
+        QSettings settings(dir.filePath("settings.ini"), QSettings::IniFormat);
+        settings.setValue("AmazonApi/lwaClientId", "offline-client");
+        settings.setValue("AmazonApi/lwaClientSecret", "offline-secret");
+        settings.setValue("AmazonApi/eu/lwaRefreshToken", "offline-eu-refresh");
+        settings.setValue("AmazonApi/eu/sellerId", "offline-eu-seller");
+
+        AmazonSalesChannelFactory factory;
+        const QList<AbstractSalesChannel *> channels = factory.createSalesChannels(&settings);
+        QStringList names;
+        for (AbstractSalesChannel *ch : channels)
+            names << ch->displayName();
+        qDeleteAll(channels);
+
+        QVERIFY(names.contains(QStringLiteral("Amazon.ae")));
+        QVERIFY(names.contains(QStringLiteral("Amazon.sa")));
+        QVERIFY(names.contains(QStringLiteral("Amazon.fr")));
     }
 };
 

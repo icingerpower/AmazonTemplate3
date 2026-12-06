@@ -54,6 +54,8 @@ QString countryCodeToMarketplaceId(const QString &codeLower)
         {QStringLiteral("ca"), QStringLiteral("A2EUQ1WTGCTBG2")},
         {QStringLiteral("mx"), QStringLiteral("A1AM78C64UM0Y8")},
         {QStringLiteral("jp"), QStringLiteral("A1VC38T7YXB528")},
+        {QStringLiteral("ae"), QStringLiteral("A2VIGQ35RCS4UG")},
+        {QStringLiteral("sa"), QStringLiteral("A17E79C6D8DWNP")},
     };
     return kMap.value(codeLower);
 }
@@ -102,7 +104,7 @@ QByteArray imageToPngBytes(const QImage &img)
 
 QString stripQaPrefix(const QString &line)
 {
-    static const QRegularExpression re(QStringLiteral("^[QqAa]\\s*:\\s*"));
+    static const QRegularExpression re(QStringLiteral("^(?:[QqAa]|[سج])\\s*:\\s*"));
     return QString(line).remove(re).trimmed();
 }
 
@@ -675,10 +677,15 @@ QString APlusBatchRefresher::sizeChartTitle(const QString &locale)
         {QStringLiteral("ja-JP"), QStringLiteral("サイズ表")},
         {QStringLiteral("en-GB"), QStringLiteral("Size guide")},
         {QStringLiteral("en-IE"), QStringLiteral("Size guide")},
+        {QStringLiteral("en-AE"), QStringLiteral("Size guide")},
+        {QStringLiteral("en-SA"), QStringLiteral("Size guide")},
         {QStringLiteral("en-US"), QStringLiteral("Size chart")},
         {QStringLiteral("en-CA"), QStringLiteral("Size chart")},
+        {QStringLiteral("ar-SA"), QStringLiteral("جدول المقاسات")},
+        {QStringLiteral("ar-AE"), QStringLiteral("جدول المقاسات")},
     };
-    return t.value(locale, QStringLiteral("Size chart")).toUpper();
+    const QString val = t.value(locale, QStringLiteral("Size chart"));
+    return locale.startsWith(QLatin1String("ar"), Qt::CaseInsensitive) ? val : val.toUpper();
 }
 
 QString APlusBatchRefresher::apparelSlogan(const QString &locale)
@@ -697,10 +704,15 @@ QString APlusBatchRefresher::apparelSlogan(const QString &locale)
         {QStringLiteral("ja-JP"), QStringLiteral("オーラを高める")},
         {QStringLiteral("en-GB"), QStringLiteral("Raise your aura")},
         {QStringLiteral("en-IE"), QStringLiteral("Raise your aura")},
+        {QStringLiteral("en-AE"), QStringLiteral("Raise your aura")},
+        {QStringLiteral("en-SA"), QStringLiteral("Raise your aura")},
         {QStringLiteral("en-US"), QStringLiteral("Raise your aura")},
         {QStringLiteral("en-CA"), QStringLiteral("Raise your aura")},
+        {QStringLiteral("ar-SA"), QStringLiteral("ارتقِ بحضورك")},
+        {QStringLiteral("ar-AE"), QStringLiteral("ارتقِ بحضورك")},
     };
-    return t.value(locale, QStringLiteral("Raise your aura")).toUpper();
+    const QString val = t.value(locale, QStringLiteral("Raise your aura"));
+    return locale.startsWith(QLatin1String("ar"), Qt::CaseInsensitive) ? val : val.toUpper();
 }
 
 QJsonObject APlusBatchRefresher::buildImageModule(const QString &uploadId,
@@ -746,7 +758,7 @@ QJsonObject APlusBatchRefresher::buildImageModule(const QString &uploadId,
     };
 }
 
-QJsonObject APlusBatchRefresher::buildFaqModule(const QString &text)
+QJsonObject APlusBatchRefresher::buildFaqModule(const QString &text, const QString &locale)
 {
     QJsonArray textList;
     const QStringList pairs = text.split(QStringLiteral("\n\n"), Qt::SkipEmptyParts);
@@ -774,11 +786,14 @@ QJsonObject APlusBatchRefresher::buildFaqModule(const QString &text)
             {QStringLiteral("decoratorSet"), QJsonArray{}}
         });
     }
+    const QString headline = locale.startsWith(QLatin1String("ar"), Qt::CaseInsensitive)
+        ? QStringLiteral("الأسئلة الشائعة")
+        : QStringLiteral("FAQ");
     return QJsonObject{
         {QStringLiteral("contentModuleType"), QStringLiteral("STANDARD_TEXT")},
         {QStringLiteral("standardText"), QJsonObject{
             {QStringLiteral("headline"), QJsonObject{
-                {QStringLiteral("value"), QStringLiteral("FAQ")},
+                {QStringLiteral("value"), headline},
                 {QStringLiteral("decoratorSet"), QJsonArray{}}
             }},
             {QStringLiteral("body"), QJsonObject{
@@ -1048,13 +1063,14 @@ bool APlusBatchRefresher::_regenerateWomenShoeCharts(const QDir &productDir,
         return true;
     };
 
-    // Exact 5 size chart elements produced by PaneSizing for Shoes – Women
+    // Exact 6 size chart elements produced by PaneSizing for Shoes – Women
     // (allGroupsAlwaysVisible == true), with deterministic row-label translations.
-    if (!renderAndSaveOne(QStringLiteral("size_chart"),     QStringLiteral("Size Chart"),          {},                                    true))  return false;
+    if (!renderAndSaveOne(QStringLiteral("size_chart"),     QStringLiteral("Size Chart"),           {},                                    true))  return false;
     if (!renderAndSaveOne(QStringLiteral("size_chart_com"), QStringLiteral("Size Chart (English)"), {},                                    true))  return false;
     if (!renderAndSaveOne(QStringLiteral("size_chart_uk"),  QStringLiteral("Size Chart (English)"), {},                                    true))  return false;
     if (!renderAndSaveOne(QStringLiteral("size_chart_fr"),  QStringLiteral("Size Chart (French)"),  QStringLiteral("Longueur du pied (cm)"), false)) return false;
     if (!renderAndSaveOne(QStringLiteral("size_chart_jp"),  QStringLiteral("Size Chart (Japanese)"), QStringLiteral("足の長さ (cm)"),       false)) return false;
+    if (!renderAndSaveOne(QStringLiteral("size_chart_sa"),  QStringLiteral("Size Chart (Arabic)"),  QStringLiteral("طول القدم (سم)"),      false)) return false;
 
     if (outRegenTs)
         *outRegenTs = regenTs;
@@ -1866,9 +1882,10 @@ QCoro::Task<void> APlusBatchRefresher::runUpload(IAPlusUploadGateway *uploader,
             if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
                 const QString faqText = QString::fromUtf8(f.readAll()).trimmed();
                 const bool placeholderFaq = faqText.compare(QStringLiteral("Nothing to format."), Qt::CaseInsensitive) == 0
-                                         || (faqText.size() < 25 && !faqText.contains(QLatin1Char('?')));
+                                         || (faqText.size() < 25 && !faqText.contains(QLatin1Char('?'))
+                                             && !faqText.contains(QChar(0x061F)));
                 if (!faqText.isEmpty() && !placeholderFaq)
-                    moduleList.append(buildFaqModule(faqText));
+                    moduleList.append(buildFaqModule(faqText, u.locale));
                 else if (placeholderFaq)
                     _log(QStringLiteral("  ⚠ Skipping placeholder FAQ on %1: \"%2\"").arg(u.unitId, faqText));
             }

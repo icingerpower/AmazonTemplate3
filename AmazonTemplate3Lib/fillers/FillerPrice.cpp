@@ -50,6 +50,7 @@ QCoro::Task<void> FillerPrice::fill(
             {"JP", "JPY"},
             {"AU", "AUD"},
             {"AE", "AED"},
+            {"SA", "SAR"},
         };
         const auto &currency = country_currency[countryCodeTo];
         for (auto it = sku_fieldId_fromValues.cbegin();
@@ -82,6 +83,7 @@ QCoro::Task<void> FillerPrice::fill(
             , {"JP", 170.96}
             , {"AU", 1.7775}
             , {"AE", 4.2333}     // via USD peg: 1.1527 * 3.6725
+            , {"SA", 4.3226}     // via USD peg: 1.1527 * 3.75
         };
         Q_ASSERT(country_rate.contains(countryCodeFrom));
         Q_ASSERT(country_rate.contains(countryCodeTo));

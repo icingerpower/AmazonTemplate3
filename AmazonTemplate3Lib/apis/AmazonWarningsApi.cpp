@@ -7,6 +7,7 @@
 // form of the same GCC 13 bug).
 #pragma GCC optimize("O1")
 #include "AmazonWarningsApi.h"
+#include "AmazonAplusApi.h"
 
 #include "../TableProductWarnings.h"
 
@@ -70,7 +71,9 @@ QString AmazonWarningsApi::endpointForMarketplace(const QString& marketplaceId)
         "A2NODRKZP88ZB9", // SE
         "A1C3SOZRARQ6R3", // PL
         "AMEN7PMS3EDWL",  // BE
-        "A28R8C7NBKEWEA"  // IE
+        "A28R8C7NBKEWEA", // IE
+        "A2VIGQ35RCS4UG", // AE
+        "A17E79C6D8DWNP"  // SA
     };
     static const QStringList naIds = {
         "ATVPDKIKX0DER",  // US
@@ -1611,26 +1614,39 @@ QCoro::Task<void> AmazonWarningsApi::patchListingAttribute(QString marketplaceId
     // bullet_point is multi-valued: the AI stores bullets newline-separated,
     // and Amazon expects one array entry per bullet (each ≤ 700 chars).
     // All other attributes are single-valued.
+    QString langTag = AmazonAplusApi::localeForMarketplace(marketplaceId);
+    langTag.replace(QLatin1Char('-'), QLatin1Char('_'));
+    const bool needsLangTag = (attributeId == QLatin1String("bullet_point")
+                               || attributeId == QLatin1String("generic_keyword")
+                               || attributeId == QLatin1String("item_name")
+                               || attributeId == QLatin1String("product_description"));
+
     QJsonArray attrValues;
     if (attributeId == QStringLiteral("bullet_point")) {
         const QStringList bullets = value.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
         for (const QString &bullet : bullets) {
             const QString trimmed = bullet.trimmed();
             if (trimmed.isEmpty()) continue;
-            attrValues.append(QJsonObject{
+            QJsonObject entry{
                 {QStringLiteral("value"),          trimmed},
                 {QStringLiteral("marketplace_id"), marketplaceId}
-            });
+            };
+            if (needsLangTag && !langTag.isEmpty())
+                entry.insert(QStringLiteral("language_tag"), langTag);
+            attrValues.append(entry);
         }
         if (attrValues.isEmpty()) {
             m_lastError = QStringLiteral("No bullet points found in value for SKU %1").arg(sku);
             co_return;
         }
     } else {
-        attrValues.append(QJsonObject{
+        QJsonObject entry{
             {QStringLiteral("value"),          value},
             {QStringLiteral("marketplace_id"), marketplaceId}
-        });
+        };
+        if (needsLangTag && !langTag.isEmpty())
+            entry.insert(QStringLiteral("language_tag"), langTag);
+        attrValues.append(entry);
     }
 
     const QJsonObject patch{

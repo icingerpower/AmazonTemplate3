@@ -43,6 +43,10 @@ LANG_TAG_TO_BULLET_LANG = {
     "en_GB": "EN",
     "en_IE": "EN",
     "en_CA": "EN",
+    "en_AE": "EN",
+    "en_SA": "EN",
+    "ar_SA": "AR",
+    "ar_AE": "AR",
     "de_DE": "DE",
     "es_ES": "ES",
     "es_MX": "ES",
@@ -69,6 +73,7 @@ BULLET_LANG_TO_INI_COUNTRY = {
     "PL": ("PL", "PL"),
     "SE": ("SE", "SE"),
     "TR": ("TR", "TR"),
+    "AR": ("SA", "AR"),
 }
 
 
@@ -328,7 +333,7 @@ def patch_excel_file_surgically(
             row5 = root.find(f".//{{{NS_MAIN}}}sheetData/{{{NS_MAIN}}}row[@r='5']")
             if row5 is None:
                 continue
-            found_bp: List[Tuple[int, int, str]] = []
+            found_bp_by_lang: Dict[str, List[Tuple[int, int, str]]] = {}
             for c in row5.findall(f"{{{NS_MAIN}}}c"):
                 ctype = c.attrib.get("t", "")
                 v_el = c.find(f"{{{NS_MAIN}}}v")
@@ -338,13 +343,27 @@ def patch_excel_file_surgically(
                     continue
                 m = re.search(r"bullet_point\[.*?language_tag=([a-z]{2}_[A-Z]{2})\].*?#(\d+)\.value", hval)
                 if m:
-                    lang_tag = m.group(1)
+                    lt = m.group(1)
                     bnum = int(m.group(2))
                     cidx = _col_idx_from_ref(c.attrib["r"])
-                    found_bp.append((bnum, cidx, hval))
-            if len(found_bp) >= 5:
+                    found_bp_by_lang.setdefault(lt, []).append((bnum, cidx, hval))
+            # Pick a single language_tag that has >= 5 bullet columns so bilingual
+            # sheets (e.g. en_AE + ar_AE, ar_SA + en_SA) never interleave #1..#5.
+            chosen_lt = None
+            for pref in ("en_AE", "ar_SA"):
+                if len(found_bp_by_lang.get(pref, [])) >= 5:
+                    chosen_lt = pref
+                    break
+            if not chosen_lt:
+                for lt, cols_for_lt in found_bp_by_lang.items():
+                    if len(cols_for_lt) >= 5:
+                        chosen_lt = lt
+                        break
+            if chosen_lt:
+                found_bp = found_bp_by_lang[chosen_lt]
                 found_bp.sort(key=lambda x: x[0])
                 bp_cols = [(cidx, hval) for _, cidx, hval in found_bp[:5]]
+                lang_tag = chosen_lt
                 chosen_sheet_member = member
                 chosen_sheet_name = sname
                 chosen_sheet_bytes = sheet_bytes
@@ -515,11 +534,17 @@ def verify_all(job: dict, sample_marketplaces: Optional[List[str]] = None) -> bo
                 ini_map[k] = v.strip()
 
     ini_ok = 0
+    ini_expected = 0
     for lang, (cc, lcode) in BULLET_LANG_TO_INI_COUNTRY.items():
+        if lang not in job["child_bullets"] and lang not in job["parent_bullets"]:
+            continue
         for suffix, expected in (
-            (f"{parent_sku}_{var_label}", job["child_bullets"][lang]),
-            (f"{parent_sku}_", job["parent_bullets"][lang]),
+            (f"{parent_sku}_{var_label}", job["child_bullets"].get(lang)),
+            (f"{parent_sku}_", job["parent_bullets"].get(lang)),
         ):
+            if expected is None:
+                continue
+            ini_expected += 1
             key = f"all_Amazon%20V02_{cc}_{lcode}_{suffix}_bullet_point%23%251.value"
             raw = ini_map.get(key)
             if not raw:
@@ -532,7 +557,7 @@ def verify_all(job: dict, sample_marketplaces: Optional[List[str]] = None) -> bo
                 all_ok = False
             else:
                 ini_ok += 1
-    print(f"[VERIFY] bulletPoints.ini: {ini_ok}/20 keys exact match")
+    print(f"[VERIFY] bulletPoints.ini: {ini_ok}/{ini_expected} keys exact match")
 
     # 2. Verify Excel templates via independent parser (openpyxl)
     files = sorted(
@@ -551,16 +576,24 @@ def verify_all(job: dict, sample_marketplaces: Optional[List[str]] = None) -> bo
         for sname in wb.sheetnames:
             ws = wb[sname]
             r5 = [ws.cell(5, c).value for c in range(1, 80)]
-            bp_cols = []
-            lang_tag = None
+            bp_cols_by_lang: Dict[str, List[Tuple[int, int]]] = {}
             for c, val in enumerate(r5, 1):
                 if isinstance(val, str):
                     m = re.search(r"bullet_point\[.*?language_tag=([a-z]{2}_[A-Z]{2})\].*?#(\d+)\.value", val)
                     if m:
-                        lang_tag = m.group(1)
-                        bp_cols.append((int(m.group(2)), c))
-            if len(bp_cols) >= 5 and lang_tag:
-                bp_cols.sort()
+                        bp_cols_by_lang.setdefault(m.group(1), []).append((int(m.group(2)), c))
+            lang_tag = None
+            for pref in ("en_AE", "ar_SA"):
+                if len(bp_cols_by_lang.get(pref, [])) >= 5:
+                    lang_tag = pref
+                    break
+            if not lang_tag:
+                for lt, cols_for_lt in bp_cols_by_lang.items():
+                    if len(cols_for_lt) >= 5:
+                        lang_tag = lt
+                        break
+            if lang_tag:
+                bp_cols = sorted(bp_cols_by_lang[lang_tag])
                 cols = [c for _, c in bp_cols[:5]]
                 blang = LANG_TAG_TO_BULLET_LANG[lang_tag]
                 # Check parent row + first & last child row

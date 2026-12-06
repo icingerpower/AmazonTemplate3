@@ -1956,11 +1956,17 @@ void PaneStore::_onSortBySales()
 QList<QStringList> PaneStore::_salesRegions()
 {
     QList<QStringList> result;
-    for (const auto region : {AmazonMarketplace::Region::Europe,
-                             AmazonMarketplace::Region::NorthAmerica, AmazonMarketplace::Region::Japan}) {
+    const QList<QList<AmazonMarketplace::Region>> regionGroups = {
+        {AmazonMarketplace::Region::Europe, AmazonMarketplace::Region::MiddleEast},
+        {AmazonMarketplace::Region::NorthAmerica},
+        {AmazonMarketplace::Region::Japan},
+    };
+    for (const auto &group : regionGroups) {
         QStringList ids;
-        for (const auto *mp : AmazonMarketplace::forRegion(region))
-            if (_catalogApi()->isConfiguredForMarketplace(mp->marketplaceId())) ids.append(mp->marketplaceId());
+        for (const auto region : group) {
+            for (const auto *mp : AmazonMarketplace::forRegion(region))
+                if (_catalogApi()->isConfiguredForMarketplace(mp->marketplaceId())) ids.append(mp->marketplaceId());
+        }
         if (!ids.isEmpty()) result.append(ids);
     }
     return result;
@@ -2000,7 +2006,7 @@ QCoro::Task<void> PaneStore::_refreshSales(bool sortAfterwards)
     dialog->setWindowTitle(tr("Counting Amazon sales — all configured countries"));
     dialog->resize(650, 400);
     auto *layout = new QVBoxLayout(dialog);
-    auto *label = new QLabel(tr("Counting the last 365 days, including Canada, US and Japan when configured…"), dialog);
+    auto *label = new QLabel(tr("Counting the last 365 days, including Middle East, Canada, US and Japan when configured…"), dialog);
     label->setWordWrap(true);
     layout->addWidget(label);
     auto *progressBar = new QProgressBar(dialog);

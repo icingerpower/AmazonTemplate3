@@ -405,7 +405,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(pane.isEnabled(), 10000);
         QCOMPARE(network->salesReports.size(), 27); // 13 EU + 13 NA + failed JP
         QVERIFY(!pane.m_sales.total({tennis.asin}).complete);
-        const int expectedPartial = 13 * (10 + 2 + 10 + 2); // EU10 + NA(US1,MX1,CA10), plus second size2
+        const int expectedPartial = 13 * (12 + 2 + 10 + 2); // EU10 + AE + SA + NA(US1,MX1,CA10), plus second size2
         QCOMPARE(pane.m_storeModel->rows().first().salesYear, expectedPartial);
         QVERIFY(!pane.m_storeModel->rows().first().salesComplete);
         QVERIFY(pane.m_storeModel->data(pane.m_storeModel->index(0, TableStoreAsin::ColSalesYear)).toString().endsWith('*'));
@@ -415,7 +415,7 @@ private slots:
         QCOMPARE(network->salesReports.size(), 40); // Only the 13 missing JP slices retried
         QCOMPARE(pane.m_storeModel->rows().first().salesYear, expectedPartial + 13);
         QVERIFY(pane.m_storeModel->rows().first().salesComplete);
-        QCOMPARE(pane.m_sales.total({tennis.asin, tennis.asin}).units, 13 * 23);
+        QCOMPARE(pane.m_sales.total({tennis.asin, tennis.asin}).units, 13 * 25);
         pane._onSortBySales();
         QCOMPARE(network->salesReports.size(), 40); // fresh cache, no requests
         roundTrip(pane);
@@ -424,7 +424,7 @@ private slots:
         StoreSales reloaded;
         reloaded.load(QDir(m_dir->path()), pane._salesScope());
         QVERIFY(reloaded.total({tennis.asin}).complete);
-        QCOMPARE(reloaded.total({tennis.asin}).units, 13 * 23);
+        QCOMPARE(reloaded.total({tennis.asin}).units, 13 * 25);
         reloaded.load(QDir(m_dir->path()), "different-account");
         QCOMPARE(reloaded.total({tennis.asin}).units, -1);
         for (const auto &request : network->salesReports) {
@@ -1951,6 +1951,40 @@ private slots:
         QStringList reloadedAsins;
         for (const auto &r : pane.m_storeModel->rows()) reloadedAsins.append(r.asin);
         QCOMPARE(reloadedAsins, (QStringList{"B01", "C01", "D01", "F01", "A01", "E01"}));
+    }
+
+    void middleEastRegistryExcludesEuAndMainlandPool()
+    {
+        const AmazonMarketplace *ae = AmazonMarketplace::forCountryCode(QStringLiteral("AE"));
+        const AmazonMarketplace *sa = AmazonMarketplace::forCountryCode(QStringLiteral("SA"));
+        const AmazonMarketplace *fr = AmazonMarketplace::forCountryCode(QStringLiteral("FR"));
+        const AmazonMarketplace *gb = AmazonMarketplace::forCountryCode(QStringLiteral("GB"));
+        QVERIFY(ae && sa && fr && gb);
+
+        QCOMPARE(ae->marketplaceId(), QStringLiteral("A2VIGQ35RCS4UG"));
+        QCOMPARE(ae->salesChannelName(), QStringLiteral("Amazon.ae"));
+        QCOMPARE(ae->region(), AmazonMarketplace::Region::MiddleEast);
+        QCOMPARE(ae->lwaRegionKey(), QStringLiteral("eu"));
+        QCOMPARE(ae->endpoint(), QStringLiteral("sellingpartnerapi-eu.amazon.com"));
+        QCOMPARE(ae->languageCode(), QStringLiteral("EN"));
+        QVERIFY(!ae->sharesMainlandEuFbaPool());
+
+        QCOMPARE(sa->marketplaceId(), QStringLiteral("A17E79C6D8DWNP"));
+        QCOMPARE(sa->salesChannelName(), QStringLiteral("Amazon.sa"));
+        QCOMPARE(sa->region(), AmazonMarketplace::Region::MiddleEast);
+        QCOMPARE(sa->lwaRegionKey(), QStringLiteral("eu"));
+        QCOMPARE(sa->endpoint(), QStringLiteral("sellingpartnerapi-eu.amazon.com"));
+        QCOMPARE(sa->languageCode(), QStringLiteral("AR"));
+        QVERIFY(!sa->sharesMainlandEuFbaPool());
+
+        QVERIFY(fr->sharesMainlandEuFbaPool());
+        QVERIFY(!gb->sharesMainlandEuFbaPool());
+
+        // GSPR / European Union helper must strictly exclude AE and SA.
+        for (const AmazonMarketplace *eu : AmazonMarketplace::europeanUnion()) {
+            QVERIFY(eu->countryCode() != QLatin1String("AE"));
+            QVERIFY(eu->countryCode() != QLatin1String("SA"));
+        }
     }
 };
 

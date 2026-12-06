@@ -1,4 +1,4 @@
-export type Region = "eu" | "na" | "jp";
+export type Region = "eu" | "na" | "jp" | "ae" | "sa";
 
 export interface Selectors {
   loggedInMarker: string;

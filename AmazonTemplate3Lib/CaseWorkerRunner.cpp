@@ -99,29 +99,29 @@ QJsonObject ReviewItem::toJson() const
 static int monthNameToNumber(const QString &monthStr)
 {
     const QString m = monthStr.toLower();
-    if (m.startsWith(QLatin1String("janv")) || m.startsWith(QLatin1String("janu")) || m.startsWith(QLatin1String("jan")) || m.startsWith(QLatin1String("ene")) || m.startsWith(QLatin1String("genn")))
+    if (m.startsWith(QLatin1String("janv")) || m.startsWith(QLatin1String("janu")) || m.startsWith(QLatin1String("jan")) || m.startsWith(QLatin1String("ene")) || m.startsWith(QLatin1String("genn")) || m.startsWith(QStringLiteral("يناير")))
         return 1;
-    if (m.startsWith(QLatin1String("fév")) || m.startsWith(QLatin1String("fev")) || m.startsWith(QLatin1String("feb")))
+    if (m.startsWith(QLatin1String("fév")) || m.startsWith(QLatin1String("fev")) || m.startsWith(QLatin1String("feb")) || m.startsWith(QStringLiteral("فبراير")))
         return 2;
-    if (m.startsWith(QLatin1String("mar")) || m.startsWith(QLatin1String("mrt")) || m.startsWith(QLatin1String("mär")))
+    if (m.startsWith(QLatin1String("mar")) || m.startsWith(QLatin1String("mrt")) || m.startsWith(QLatin1String("mär")) || m.startsWith(QStringLiteral("مارس")))
         return 3;
-    if (m.startsWith(QLatin1String("avr")) || m.startsWith(QLatin1String("apr")) || m.startsWith(QLatin1String("abr")))
+    if (m.startsWith(QLatin1String("avr")) || m.startsWith(QLatin1String("apr")) || m.startsWith(QLatin1String("abr")) || m.startsWith(QStringLiteral("أبريل")) || m.startsWith(QStringLiteral("ابريل")))
         return 4;
-    if (m.startsWith(QLatin1String("mai")) || m.startsWith(QLatin1String("may")) || m.startsWith(QLatin1String("mag")) || m.startsWith(QLatin1String("mei")))
+    if (m.startsWith(QLatin1String("mai")) || m.startsWith(QLatin1String("may")) || m.startsWith(QLatin1String("mag")) || m.startsWith(QLatin1String("mei")) || m.startsWith(QStringLiteral("مايو")))
         return 5;
-    if (m.startsWith(QLatin1String("juin")) || m.startsWith(QLatin1String("jun")) || m.startsWith(QLatin1String("giu")))
+    if (m.startsWith(QLatin1String("juin")) || m.startsWith(QLatin1String("jun")) || m.startsWith(QLatin1String("giu")) || m.startsWith(QStringLiteral("يونيو")))
         return 6;
-    if (m.startsWith(QLatin1String("juil")) || m.startsWith(QLatin1String("jul")) || m.startsWith(QLatin1String("lug")))
+    if (m.startsWith(QLatin1String("juil")) || m.startsWith(QLatin1String("jul")) || m.startsWith(QLatin1String("lug")) || m.startsWith(QStringLiteral("يوليو")))
         return 7;
-    if (m.startsWith(QLatin1String("ao")) || m.startsWith(QLatin1String("au")) || m.startsWith(QLatin1String("ag")))
+    if (m.startsWith(QLatin1String("ao")) || m.startsWith(QLatin1String("au")) || m.startsWith(QLatin1String("ag")) || m.startsWith(QStringLiteral("أغسطس")) || m.startsWith(QStringLiteral("اغسطس")))
         return 8;
-    if (m.startsWith(QLatin1String("sep")) || m.startsWith(QLatin1String("set")))
+    if (m.startsWith(QLatin1String("sep")) || m.startsWith(QLatin1String("set")) || m.startsWith(QStringLiteral("سبتمبر")))
         return 9;
-    if (m.startsWith(QLatin1String("oct")) || m.startsWith(QLatin1String("okt")) || m.startsWith(QLatin1String("ott")))
+    if (m.startsWith(QLatin1String("oct")) || m.startsWith(QLatin1String("okt")) || m.startsWith(QLatin1String("ott")) || m.startsWith(QStringLiteral("أكتوبر")) || m.startsWith(QStringLiteral("اكتوبر")))
         return 10;
-    if (m.startsWith(QLatin1String("nov")))
+    if (m.startsWith(QLatin1String("nov")) || m.startsWith(QStringLiteral("نوفمبر")))
         return 11;
-    if (m.startsWith(QLatin1String("déc")) || m.startsWith(QLatin1String("dec")) || m.startsWith(QLatin1String("dez")) || m.startsWith(QLatin1String("dic")))
+    if (m.startsWith(QLatin1String("déc")) || m.startsWith(QLatin1String("dec")) || m.startsWith(QLatin1String("dez")) || m.startsWith(QLatin1String("dic")) || m.startsWith(QStringLiteral("ديسمبر")))
         return 12;
     return 0;
 }
@@ -152,8 +152,8 @@ QDate ReviewItem::parsedDate() const
         if (res.isValid()) return res;
     }
 
-    // 3. Day Month Year: e.g. "6 September 2026", "6. September 2026", "28 July 2026", "15 août 2026", "6 de septiembre de 2026"
-    static const QRegularExpression reDmy(QStringLiteral("(\\b\\d{1,2})\\.?\\s+(?:de\\s+)?([A-Za-zÀ-ÿ]+)\\s+(?:de\\s+)?(\\d{4}\\b)"));
+    // 3. Day Month Year: e.g. "6 September 2026", "6. September 2026", "28 July 2026", "15 août 2026", "6 de septiembre de 2026", "6 سبتمبر 2026"
+    static const QRegularExpression reDmy(QStringLiteral("(\\b\\d{1,2})\\.?\\s+(?:de\\s+)?([A-Za-zÀ-ÿ\\x{0600}-\\x{06FF}]+)\\s+(?:de\\s+)?(\\d{4}\\b)"));
     auto mDmy = reDmy.match(date);
     if (mDmy.hasMatch()) {
         int d = mDmy.captured(1).toInt();

@@ -29,6 +29,13 @@ QHash<QString, double> parseEuroRates(const QByteArray &bytes, QDate *date) {
     if (xml.hasError() || !date->isValid() || rates.isEmpty())
         return {};
     rates["EUR"] = 1;
+    // ECB eurofxref-daily.xml omits USD-pegged GCC currencies; derive from official central-bank pegs when absent.
+    if (rates.contains("USD")) {
+        if (!rates.contains("AED"))
+            rates["AED"] = rates["USD"] * 3.6725;
+        if (!rates.contains("SAR"))
+            rates["SAR"] = rates["USD"] * 3.75;
+    }
     return rates;
 }
 double sizeOrder(const QString &size, bool *letters) {
@@ -185,7 +192,8 @@ void applyListing(Row &row, const Market &market, const Listing &listing) {
         row.asin = listing.asin;
     if (market.country == "FR" && !listing.title.isEmpty())
         row.titleFr = listing.title;
-    if ((market.country == "UK" || market.country == "GB" || market.country == "US") &&
+    if ((market.country == "UK" || market.country == "GB" || market.country == "US"
+         || (market.country == "AE" && row.titleEn.isEmpty())) &&
         !listing.title.isEmpty())
         row.titleEn = listing.title;
     if (row.fallbackTitle.isEmpty())

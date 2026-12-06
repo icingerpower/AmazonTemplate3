@@ -43,7 +43,9 @@ QString AmazonAplusApi::endpointForMarketplace(const QString &marketplaceId)
         QStringLiteral("A1C3SOZRARQ6R3"), // PL
         QStringLiteral("AMEN7PMS3EDWL"),  // BE
         QStringLiteral("A28R8C7NBKEWEA"), // IE
-        QStringLiteral("A33AVAJ2PDY3EV")  // TR
+        QStringLiteral("A33AVAJ2PDY3EV"), // TR
+        QStringLiteral("A2VIGQ35RCS4UG"), // AE
+        QStringLiteral("A17E79C6D8DWNP")  // SA
     };
     static const QStringList naIds = {
         QStringLiteral("ATVPDKIKX0DER"),  // US
@@ -93,6 +95,8 @@ QString AmazonAplusApi::localeForMarketplace(const QString &marketplaceId)
         {QStringLiteral("AMEN7PMS3EDWL"),  QStringLiteral("fr-BE")},
         {QStringLiteral("A28R8C7NBKEWEA"), QStringLiteral("en-IE")},
         {QStringLiteral("A33AVAJ2PDY3EV"), QStringLiteral("tr-TR")},
+        {QStringLiteral("A2VIGQ35RCS4UG"), QStringLiteral("en-AE")},
+        {QStringLiteral("A17E79C6D8DWNP"), QStringLiteral("ar-SA")},
         {QStringLiteral("ATVPDKIKX0DER"),  QStringLiteral("en-US")},
         {QStringLiteral("A2EUQ1WTGCTBG2"), QStringLiteral("en-CA")},
         {QStringLiteral("A1AM78C64UM0Y8"), QStringLiteral("es-MX")},

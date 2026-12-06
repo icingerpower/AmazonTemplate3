@@ -125,6 +125,7 @@ private slots:
     void test_fetch_child_health_not_found_error_body();
     void test_aplus_active_faq_paths_excludes_old_versions();
     void test_aplus_parse_assessment_and_delete_failed_items();
+    void test_middle_east_marketplaces_probed_independently();
 
 #ifdef DO_REAL_AMAZON_TESTS
     void test_real_b0dftx45y9_eu();
@@ -656,6 +657,48 @@ void Test_Tree_Sizing_Asins::test_aplus_parse_assessment_and_delete_failed_items
     QVERIFY(!QFileInfo::exists(aplusDir.filePath(QStringLiteral("image_detail_black/v_new_desktop.png"))));
     QVERIFY(QFileInfo::exists(aplusDir.filePath(QStringLiteral("image_detail_black/v_new_mobile.png"))));
     QVERIFY(!QFileInfo::exists(aplusDir.filePath(QStringLiteral("image_detail_black/v_old_desktop.png"))));
+}
+
+void Test_Tree_Sizing_Asins::test_middle_east_marketplaces_probed_independently()
+{
+#ifdef AMAZONCATALOGAPI_UNIT_TESTS
+    QTemporaryDir local;
+    QVERIFY(local.isValid());
+    QDir workDir(local.path());
+
+    AmazonCatalogApi api("clientId", "clientSecret", "euRefresh", "naRefresh", "jpRefresh");
+    QSet<QString> probedMps;
+    api.setMockForTests([&probedMps](const QString &path, const QMap<QString, QString> &qp) -> QByteArray {
+        const QString mp = qp.value(QStringLiteral("marketplaceIds"));
+        probedMps.insert(mp);
+        if (path.endsWith("/B0MENA1234")) {
+            // Present on FR and AE, absent on SA (and other non-probed)
+            if (mp == QLatin1String("A13V1IB3VIYZZH"))
+                return makeChildJson("B0MENA1234", "B0MENAPAR1", "Black", "37", false);
+            if (mp == QLatin1String("A2VIGQ35RCS4UG"))
+                return QByteArray(R"({"asin":"B0MENA1234","summaries":[{"marketplaceId":"A2VIGQ35RCS4UG"}]})");
+            return QByteArray(R"({"errors":[{"code":"NOT_FOUND","message":"not found"}]})");
+        }
+        if (path.endsWith("/B0MENAPAR1"))
+            return makeParentJson("B0MENAPAR1", {"B0MENA1234"});
+        return {};
+    });
+
+    TreeSizingAsins model(workDir);
+    model.setApiClient(&api);
+    QSignalSpy spy(&model, &TreeSizingAsins::marketplacesChecked);
+    model.load(QStringLiteral("B0MENA1234"), QStringLiteral("A13V1IB3VIYZZH"));
+    QVERIFY(spy.count() > 0 || spy.wait(5000));
+
+    QVERIFY(probedMps.contains(QStringLiteral("A2VIGQ35RCS4UG")));
+    QVERIFY(probedMps.contains(QStringLiteral("A17E79C6D8DWNP")));
+
+    const QStringList codes = spy.first().first().toStringList();
+    QVERIFY(codes.contains(QStringLiteral("ae")));
+    QVERIFY(codes.contains(QStringLiteral("sa (missing)")));
+#else
+    QSKIP("AMAZONCATALOGAPI_UNIT_TESTS not defined for this build");
+#endif
 }
 
 #ifdef DO_REAL_AMAZON_TESTS

@@ -137,7 +137,9 @@ const QStringList kRegionMarketplaces = QStringList()
     << QStringLiteral("A1RKKUPIHCS9HS")   // ES  (EU)
     << QStringLiteral("ATVPDKIKX0DER")    // US  (NA)
     << QStringLiteral("A2EUQ1WTGCTBG2")   // CA  (NA)
-    << QStringLiteral("A1VC38T7YXB528");  // JP  (FE)
+    << QStringLiteral("A1VC38T7YXB528")   // JP  (FE)
+    << QStringLiteral("A2VIGQ35RCS4UG")   // AE  (MENA)
+    << QStringLiteral("A17E79C6D8DWNP");  // SA  (MENA)
 } // namespace
 
 TreeSizingAsins::TreeSizingAsins(const QDir& workingDir, QObject* parent)
@@ -330,21 +332,26 @@ QCoro::Task<void> TreeSizingAsins::load(const QString& asinOrXlsxPath,
     static const QMap<QString,QString> kMktName = {
         {"A13V1IB3VIYZZH","FR"}, {"A1PA6795UKMFR9","DE"}, {"A1F83G8C2ARO7P","UK"},
         {"APJ6JRA9NG5V4","IT"},  {"A1RKKUPIHCS9HS","ES"}, {"ATVPDKIKX0DER","US"},
-        {"A2EUQ1WTGCTBG2","CA"}, {"A1VC38T7YXB528","JP"}
+        {"A2EUQ1WTGCTBG2","CA"}, {"A1VC38T7YXB528","JP"},
+        {"A2VIGQ35RCS4UG","AE"}, {"A17E79C6D8DWNP","SA"}
     };
 
     // Region classification — independent of the probe order in kRegionMarketplaces.
-    enum Region { EU, NA, JP };
+    enum Region { EU, NA, JP, AE_MKT, SA_MKT };
     static const QHash<QString,Region> kMktRegion = {
         {"A13V1IB3VIYZZH", EU}, {"A1PA6795UKMFR9", EU}, {"A1F83G8C2ARO7P", EU},
         {"APJ6JRA9NG5V4",  EU}, {"A1RKKUPIHCS9HS", EU},
         {"ATVPDKIKX0DER",  NA}, {"A2EUQ1WTGCTBG2", NA},
-        {"A1VC38T7YXB528", JP}
+        {"A1VC38T7YXB528", JP},
+        {"A2VIGQ35RCS4UG", AE_MKT},
+        {"A17E79C6D8DWNP", SA_MKT}
     };
     // Fixed representatives for the per-region existence check (order-independent).
     static const QString kEuRep = QStringLiteral("A1PA6795UKMFR9"); // DE
     static const QString kNaRep = QStringLiteral("ATVPDKIKX0DER");  // US
-    static const QString kJpRep = QStringLiteral("A1VC38T7YXB528");  // JP
+    static const QString kJpRep = QStringLiteral("A1VC38T7YXB528"); // JP
+    static const QString kAeRep = QStringLiteral("A2VIGQ35RCS4UG"); // AE
+    static const QString kSaRep = QStringLiteral("A17E79C6D8DWNP"); // SA
 
     QList<ParentItem> newFamilies;
     QSet<QString> seenParents;
@@ -599,10 +606,14 @@ QCoro::Task<void> TreeSizingAsins::load(const QString& asinOrXlsxPath,
         const bool euConfirmed = (succeededRegion == EU);
         const bool naConfirmed = (succeededRegion == NA);
         const bool jpConfirmed = (succeededRegion == JP);
+        const bool aeConfirmed = (succeededRegion == AE_MKT);
+        const bool saConfirmed = (succeededRegion == SA_MKT);
 
         bool euExists = euConfirmed;
         bool naExists = naConfirmed;
         bool jpExists = jpConfirmed;
+        bool aeExists = aeConfirmed;
+        bool saExists = saConfirmed;
 
         if (!euConfirmed)
             co_await m_api->checkAsinExists(probeChildAsin, kEuRep, &euExists);
@@ -610,6 +621,10 @@ QCoro::Task<void> TreeSizingAsins::load(const QString& asinOrXlsxPath,
             co_await m_api->checkAsinExists(probeChildAsin, kNaRep, &naExists);
         if (!jpConfirmed)
             co_await m_api->checkAsinExists(probeChildAsin, kJpRep, &jpExists);
+        if (!aeConfirmed)
+            co_await m_api->checkAsinExists(probeChildAsin, kAeRep, &aeExists);
+        if (!saConfirmed)
+            co_await m_api->checkAsinExists(probeChildAsin, kSaRep, &saExists);
 
 
         // EU country codes (same LWA region, so if one works they all do)
@@ -628,6 +643,10 @@ QCoro::Task<void> TreeSizingAsins::load(const QString& asinOrXlsxPath,
             if (euExists) available.append(c);
             else          missing.append(c + QStringLiteral(" (missing)"));
         }
+        if (aeExists) available.append(QStringLiteral("ae"));
+        else          missing.append(QStringLiteral("ae (missing)"));
+        if (saExists) available.append(QStringLiteral("sa"));
+        else          missing.append(QStringLiteral("sa (missing)"));
         for (const QString &c : kNaCodes) {
             if (naExists) available.append(c);
             else          missing.append(c + QStringLiteral(" (missing)"));

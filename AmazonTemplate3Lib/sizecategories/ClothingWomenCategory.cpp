@@ -20,12 +20,19 @@ QList<MeasurementField> ClothingWomenCategory::measurementFields() const
 QList<CountryGroup> ClothingWomenCategory::countryGroups() const
 {
     return {
-        {QStringLiteral("FR/BE/ES/TR"), QStringLiteral("FR"),  false, false},
-        {QStringLiteral("IT"),          QStringLiteral("IT"),  false, false},
-        {QStringLiteral("DE/NL/SE/PL"), QStringLiteral("DE"),  false, false},
-        {QStringLiteral("UK/IE/AU"),    QStringLiteral("UK"),  false, false, true},
-        {QStringLiteral("US/CA"),       QStringLiteral("COM"), false, false, true},
-        {QStringLiteral("JP"),          QStringLiteral("JP"),  false, false},
+        {QStringLiteral("FR/BE/ES/TR"), QStringLiteral("FR"),  false, false, false,
+         {QStringLiteral("fr"), QStringLiteral("be"), QStringLiteral("es"), QStringLiteral("tr")}},
+        {QStringLiteral("IT"),          QStringLiteral("IT"),  false, false, false,
+         {QStringLiteral("it")}},
+        {QStringLiteral("DE/NL/SE/PL"), QStringLiteral("DE"),  false, false, false,
+         {QStringLiteral("de"), QStringLiteral("nl"), QStringLiteral("se"), QStringLiteral("pl"),
+          QStringLiteral("ae"), QStringLiteral("sa")}},
+        {QStringLiteral("UK/IE/AU"),    QStringLiteral("UK"),  false, false, true,
+         {QStringLiteral("uk"), QStringLiteral("ie"), QStringLiteral("au")}},
+        {QStringLiteral("US/CA"),       QStringLiteral("COM"), false, false, true,
+         {QStringLiteral("us"), QStringLiteral("ca"), QStringLiteral("mx")}},
+        {QStringLiteral("JP"),          QStringLiteral("JP"),  false, false, false,
+         {QStringLiteral("jp")}},
     };
 }
 

@@ -71,8 +71,20 @@ export async function openCase(page: Page, cfg: Config, region: Region, caseId: 
 
 function classifyAuthor(author: string): ThreadMessage["from"] {
   const a = author.toLowerCase();
-  if (a.includes("amazon") || a.includes("seller support") || a.includes("support")) return "amazon";
-  if (a.includes("you") || a.includes("vous") || a.includes("seller")) return "seller";
+  if (
+    a.includes("amazon") ||
+    a.includes("seller support") ||
+    a.includes("support") ||
+    a.includes("أمازون") ||
+    a.includes("دعم البائعين")
+  ) return "amazon";
+  if (
+    a.includes("you") ||
+    a.includes("vous") ||
+    a.includes("seller") ||
+    a.includes("أنت") ||
+    a.includes("البائع")
+  ) return "seller";
   return "unknown";
 }
 

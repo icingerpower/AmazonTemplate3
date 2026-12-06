@@ -54,10 +54,14 @@ QList<AbstractSalesChannel *> AmazonSalesChannelFactory::createSalesChannels(QSe
         if (token.isEmpty())
             continue;
         const auto seller = settings->value(prefix + "sellerId").toString();
-        const auto marketRegion = region == "eu" ? AmazonMarketplace::Region::Europe
-            : region == "na" ? AmazonMarketplace::Region::NorthAmerica : AmazonMarketplace::Region::Japan;
-        for (const auto *market : AmazonMarketplace::forRegion(marketRegion))
-            channels.append(new AmazonSalesChannel(*market, client, clientSecret, token, seller));
+        const QList<AmazonMarketplace::Region> marketRegions = region == "eu"
+            ? QList<AmazonMarketplace::Region>{AmazonMarketplace::Region::Europe, AmazonMarketplace::Region::MiddleEast}
+            : region == "na"
+                ? QList<AmazonMarketplace::Region>{AmazonMarketplace::Region::NorthAmerica}
+                : QList<AmazonMarketplace::Region>{AmazonMarketplace::Region::Japan};
+        for (const auto marketRegion : marketRegions)
+            for (const auto *market : AmazonMarketplace::forRegion(marketRegion))
+                channels.append(new AmazonSalesChannel(*market, client, clientSecret, token, seller));
     }
     return channels;
 }

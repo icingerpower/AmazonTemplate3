@@ -31,6 +31,20 @@ export function loadConfig(): Config {
   };
 
   const cfg = strip(raw) as unknown as Config;
+
+  // Backfill any newly-added default regions (e.g. ae, sa) from config.example.json
+  // when an existing user config.json predates them.
+  const examplePath = resolve(root, "config.example.json");
+  if (chosen !== examplePath && existsSync(examplePath)) {
+    const exampleRaw = JSON.parse(readFileSync(examplePath, "utf8")) as Record<string, unknown>;
+    const exampleCfg = strip(exampleRaw) as unknown as Config;
+    for (const [k, v] of Object.entries(exampleCfg.regions ?? {})) {
+      if (!cfg.regions[k as Region]) {
+        cfg.regions[k as Region] = { ...v };
+      }
+    }
+  }
+
   cfg.screenshotDir = resolve(root, cfg.screenshotDir);
   for (const rc of Object.values(cfg.regions))
     rc.userDataDir = resolve(root, rc.userDataDir);

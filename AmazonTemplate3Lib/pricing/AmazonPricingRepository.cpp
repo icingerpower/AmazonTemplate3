@@ -125,11 +125,14 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
     PricingFilterProxy filtering;
     filtering.setFilter(filter);
 
+    auto isEuAccount = [](const Pricing::Market &m) {
+        return m.continent == "Europe" || m.continent == "Middle East";
+    };
     QList<Pricing::Market> enabled;
     bool completeCredentials = true;
     for (const auto &m : markets)
         if (m.enabled) {
-            const bool eu = m.continent == "Europe";
+            const bool eu = isEuAccount(m);
             if ((eu ? c.tokenEu.isEmpty() || c.sellerEu.isEmpty()
                     : c.tokenNa.isEmpty() || c.sellerNa.isEmpty())) {
                 completeCredentials = false;
@@ -170,7 +173,7 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
     auto clientFor = [&](const Pricing::Market &m) -> AmazonInventoryApi & {
         auto &client = inventoryClients[m.id];
         if (!client) {
-            const bool eu = m.continent == "Europe";
+            const bool eu = isEuAccount(m);
             client =
                 m_inventoryFactory
                     ? m_inventoryFactory(m)
@@ -189,7 +192,7 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
     log("Discovering marketplace listings");
     QList<Pricing::Market> euDiscovery, naDiscovery;
     for (const auto &m : enabled)
-        (m.continent == "Europe" ? euDiscovery : naDiscovery) << m;
+        (isEuAccount(m) ? euDiscovery : naDiscovery) << m;
 
     auto runDiscoveryRegion = [&](QList<Pricing::Market> regionMarkets) -> QCoro::Task<void> {
         if (regionMarkets.isEmpty())
@@ -261,7 +264,7 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
 
     QList<Pricing::Market> euOrdered, naOrdered;
     for (const auto &m : ordered)
-        (m.continent == "Europe" ? euOrdered : naOrdered) << m;
+        (isEuAccount(m) ? euOrdered : naOrdered) << m;
 
     auto isListingFresh = [now](const Pricing::Row &row, const QString &mpId) {
         const auto it = row.listings.constFind(mpId);
@@ -417,7 +420,7 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
 
     QStringList euPools, naPools;
     for (auto it = pools.cbegin(); it != pools.cend(); ++it)
-        (it.value().continent == "Europe" ? euPools : naPools) << it.key();
+        (isEuAccount(it.value()) ? euPools : naPools) << it.key();
 
     auto runInventoryPools = [&](QStringList poolKeys) -> QCoro::Task<void> {
         for (const QString &poolKey : poolKeys) {
@@ -498,9 +501,15 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
     QHash<QString, QHash<QString, int>> salesByMpSku;
     QSet<QString> mpCompleteFromReport;
 
+    // Group Europe and Middle East under one EU-account sales report key so they
+    // share a single 3×30-day bulk orders report pass against the EU SP-API quota.
+    auto salesRegionKey = [&](const Pricing::Market &m) {
+        return isEuAccount(m) ? QStringLiteral("Europe") : m.continent;
+    };
+
     QHash<QString, QList<Pricing::Market>> regionEnabled;
     for (const auto &m : enabled)
-        regionEnabled[m.continent].append(m);
+        regionEnabled[salesRegionKey(m)].append(m);
 
     // Check fresh bulk regional sales report caches first.
     for (auto it = regionEnabled.cbegin(); it != regionEnabled.cend(); ++it) {
@@ -549,7 +558,7 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
                     continue;
                 }
             }
-            missingSalesByRegion[m.continent].append({sku, m});
+            missingSalesByRegion[salesRegionKey(m)].append({sku, m});
         }
     }
 
@@ -625,8 +634,19 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
             }
 
             if (allSlicesOk) {
+                // Merge into any still-fresh regional cache so running Middle East alone
+                // then Europe alone (or vice versa) preserves both marketplace subsets.
+                QSet<QString> mergedMpSet;
                 QJsonObject countsObj;
+                const auto existingRec = m_cache.read("sales90Report", regionName);
+                if (AmazonDataCache::fresh(existingRec, 86400, now)) {
+                    const auto existingPayload = existingRec.value("payload").toObject();
+                    for (const auto &v : existingPayload.value("marketplaces").toArray())
+                        mergedMpSet.insert(v.toString());
+                    countsObj = existingPayload.value("counts").toObject();
+                }
                 for (const QString &mpId : mpIds) {
+                    mergedMpSet.insert(mpId);
                     mpCompleteFromReport.insert(mpId);
                     salesByMpSku[mpId] = regionTotals[mpId];
                     QJsonObject skuObj;
@@ -635,9 +655,11 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
                             skuObj.insert(sit.key(), sit.value());
                     countsObj.insert(mpId, skuObj);
                 }
+                QStringList mergedMps = mergedMpSet.values();
+                mergedMps.sort();
                 QString error;
                 if (!m_cache.write("sales90Report", regionName,
-                                   {{"marketplaces", QJsonArray::fromStringList(mpIds)},
+                                   {{"marketplaces", QJsonArray::fromStringList(mergedMps)},
                                     {"days", 90},
                                     {"counts", countsObj}},
                                    QDateTime::currentSecsSinceEpoch(), &error))

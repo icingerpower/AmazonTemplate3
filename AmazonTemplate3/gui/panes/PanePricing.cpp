@@ -126,6 +126,7 @@ PanePricing::PanePricing(const QDir &workingDir, QWidget *parent)
     setObjectName("PanePricing");
     ui->comboBoxRegion->addItem(tr("All regions"), QString());
     ui->comboBoxRegion->addItem(tr("Europe"), "Europe");
+    ui->comboBoxRegion->addItem(tr("Middle East"), "Middle East");
     ui->comboBoxRegion->addItem(tr("Americas"), "Americas");
     ui->comboBoxRegion->addItem(tr("Asia (cache only)"), "Asia");
     ui->comboBoxRegion->setToolTip(tr("Retrieve, preview and update only checked countries in this region. "
@@ -133,19 +134,21 @@ PanePricing::PanePricing(const QDir &workingDir, QWidget *parent)
     TableCurrencyRates rates;
     QSettings legacyRates;
     for (const auto &entry : rates.entries()) {
-        Pricing::Market m{entry.marketplaceId, entry.country, entry.currency,
-                          entry.country == "US" || entry.country == "CA" || entry.country == "MX" ||
-                                  entry.country == "BR"
-                              ? "Americas"
-                              : "Europe"};
+        const QString continent = (entry.country == "US" || entry.country == "CA" || entry.country == "MX"
+                                   || entry.country == "BR")
+                                      ? QStringLiteral("Americas")
+                                      : (entry.country == "AE" || entry.country == "SA")
+                                            ? QStringLiteral("Middle East")
+                                            : QStringLiteral("Europe");
+        Pricing::Market m{entry.marketplaceId, entry.country, entry.currency, continent};
         const QString rateKey = "pricingEditor/rates/" + m.id;
         m.rate = m.currency == "EUR"
                      ? 1
                      : m_settings.value(rateKey, legacyRates.value("pricing/rates/" + m.id + "/rate", -1))
                            .toDouble();
         const bool configured = !m_settings
-                                     .value(m.continent == "Europe" ? SettingsTable::KEY_EU_SELLER_ID
-                                                                    : SettingsTable::KEY_NA_SELLER_ID)
+                                     .value(m.continent == "Americas" ? SettingsTable::KEY_NA_SELLER_ID
+                                                                      : SettingsTable::KEY_EU_SELLER_ID)
                                      .toString()
                                      .isEmpty();
         m.enabled = m_settings.value("pricingEditor/markets/" + m.id, configured).toBool();

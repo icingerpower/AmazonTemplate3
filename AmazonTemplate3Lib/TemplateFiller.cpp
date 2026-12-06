@@ -26,6 +26,7 @@ const QHash<QString, QSet<QString>> TemplateFiller::SHEETS_MANDATORY{
     , {"Definicje danych", {"Wymagane"}}
     , {"Definiciones de datos", {"Obligatorio"}}
     , {"データ定義", {"必須"}}
+    , {"تعريفات البيانات", {"مطلوب"}}
 };
 
 const QSet<QString> TemplateFiller::VALUES_MANDATORY
@@ -1504,6 +1505,8 @@ void TemplateFiller::_selectTemplateSheet(QXlsx::Document &doc) const
         , "Şablon"
         , "Gabarit"
         , "テンプレート"
+        , "القالب"
+        , "قالب"
     };
     bool sheetSelected = false;
     for (const QString &sheetName : SHEETS_TEMPLATE)
@@ -1574,6 +1577,8 @@ void TemplateFiller::_selectValidValuesSheet(QXlsx::Document &doc) const
         , "Poprawne wartości"
         , "Geçerli Değerler"
         , "推奨値"
+        , "القيم الصالحة"
+        , "القيم المعتمدة"
     };
 
     bool sheetSelected = false;
@@ -2055,12 +2060,15 @@ QString TemplateFiller::_getLangCodeFromText(const QString &langInfos) const
         || langInfos.contains("AU", Qt::CaseInsensitive)
         || langInfos.contains("CA", Qt::CaseInsensitive)
         || langInfos.contains("SG", Qt::CaseInsensitive)
-        || langInfos.contains("SA", Qt::CaseInsensitive)
         || langInfos.contains("IE", Qt::CaseInsensitive)
         || langInfos.contains("AE", Qt::CaseInsensitive)
         )
     {
         return "EN";
+    }
+    if (langInfos.contains("SA", Qt::CaseInsensitive))
+    {
+        return "AR";
     }
     if (langInfos.contains("BE", Qt::CaseInsensitive))
     {

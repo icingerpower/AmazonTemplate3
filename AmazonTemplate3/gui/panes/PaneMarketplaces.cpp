@@ -334,6 +334,8 @@ void PaneMarketplaces::_applyLocalProductNames()
         {QStringLiteral("A1805IZSGTT6HS"), QStringLiteral("NL")},
         {QStringLiteral("A2NODRKZP88ZB9"), QStringLiteral("SE")},
         {QStringLiteral("A1C3SOZRARQ6R3"), QStringLiteral("PL")},
+        {QStringLiteral("A2VIGQ35RCS4UG"), QStringLiteral("AE")},
+        {QStringLiteral("A17E79C6D8DWNP"), QStringLiteral("SA")},
     };
 
     // 1. Read local store catalog files (stores/{marketplaceId}.json)

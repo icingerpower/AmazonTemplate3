@@ -72,6 +72,7 @@ class PricingEditorTests : public QObject {
     void exchangeRateParsing();
     void salesMissingIsNotZero();
     void applySubmittedPriceUpdatesTableAndProposals();
+    void middleEastExchangeRatesAndRegion();
 };
 void PricingEditorTests::priceEditorCommitsAndRefreshes() {
     QTemporaryDir dir;
@@ -252,7 +253,7 @@ void PricingEditorTests::regionScopesPricesAndPersists() {
         auto *model = pane.findChild<TableAmazonPricing *>();
         auto *update = pane.findChild<QPushButton *>("pushButtonUpdatePrices");
         QVERIFY(regions && table && prices && model && update);
-        QCOMPARE(regions->count(), 4);
+        QCOMPARE(regions->count(), 5);
         prices->model()->setData(prices->model()->index(0, 0), "25");
         pane.findChild<QRadioButton *>("radioIncreaseDecrease")->click();
         QVERIFY(!update->isEnabled()); // selected US has no exchange rate yet
@@ -697,6 +698,36 @@ void PricingEditorTests::applySubmittedPriceUpdatesTableAndProposals() {
     QCOMPARE(model.index(0, model.columnForKey("DE:price")).data().toString(), QString("27.00"));
     QCOMPARE(model.proposed(model.rows()[0], 1), -1.0);
     QVERIFY(!model.rows()[0].manualPrices.contains("DE"));
+}
+void PricingEditorTests::middleEastExchangeRatesAndRegion() {
+    QDate date;
+    const auto rates = Pricing::parseEuroRates(
+        R"(<Cube time="2026-10-01"><Cube currency="USD" rate="1.10"/><Cube currency="GBP" rate="0.85"/></Cube>)",
+        &date);
+    QCOMPARE(date, QDate(2026, 10, 1));
+    QVERIFY(rates.contains("AED"));
+    QVERIFY(rates.contains("SAR"));
+    QVERIFY(qAbs(rates.value("AED") - 1.10 * 3.6725) < 1e-6);
+    QVERIFY(qAbs(rates.value("SAR") - 1.10 * 3.75) < 1e-6);
+
+    QTemporaryDir dir;
+    QSettings settings(dir.path() + "/settings.ini", QSettings::IniFormat);
+    settings.setValue("AmazonApi/eu/sellerId", "eu-seller");
+    settings.sync();
+    PanePricing pane{QDir(dir.path())};
+    auto *regions = pane.findChild<QComboBox *>("comboBoxRegion");
+    auto *model = pane.findChild<TableAmazonPricing *>();
+    QVERIFY(regions && model);
+    const int meIdx = regions->findData("Middle East");
+    QVERIFY(meIdx >= 0);
+    regions->setCurrentIndex(meIdx);
+    QStringList meCountries;
+    for (const auto &m : model->markets()) {
+        QCOMPARE(m.continent, QStringLiteral("Middle East"));
+        meCountries << m.country;
+    }
+    QVERIFY(meCountries.contains(QStringLiteral("AE")));
+    QVERIFY(meCountries.contains(QStringLiteral("SA")));
 }
 QTEST_MAIN(PricingEditorTests)
 #include "tst_pricingeditor.moc"

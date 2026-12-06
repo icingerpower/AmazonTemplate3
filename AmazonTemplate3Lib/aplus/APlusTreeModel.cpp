@@ -55,8 +55,11 @@ QString APlusTreeModel::_langLabelForSuffix(const QString &suffix)
         { QStringLiteral("nl"), QStringLiteral("Dutch")    },
         { QStringLiteral("se"), QStringLiteral("Swedish")  },
         { QStringLiteral("pl"), QStringLiteral("Polish")   },
-        { QStringLiteral("jp"), QStringLiteral("Japanese") },
-        { QStringLiteral("tr"), QStringLiteral("Turkish")  },
+        { QStringLiteral("jp"), QStringLiteral("Japanese")     },
+        { QStringLiteral("tr"), QStringLiteral("Turkish")      },
+        { QStringLiteral("ar"), QStringLiteral("Arabic")       },
+        { QStringLiteral("sa"), QStringLiteral("Arabic (SA)")  },
+        { QStringLiteral("ae"), QStringLiteral("English (AE)") },
     };
     const auto it = map.constFind(suffix.toLower());
     if (it != map.constEnd())

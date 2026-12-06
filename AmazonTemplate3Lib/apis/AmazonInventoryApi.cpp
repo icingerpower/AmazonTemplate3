@@ -1266,8 +1266,8 @@ void AmazonInventoryApi::cacheInventory(const QList<InventorySummary> &rows, boo
 {
     if (!m_dataCache) return;
     const auto *market = AmazonMarketplace::forMarketplaceId(m_marketplaceId);
-    const QString pool = market && market->region() == AmazonMarketplace::Region::Europe && market->countryCode() != "GB"
-        ? "eu-mainland" : m_marketplaceId;
+    const QString pool = market && market->sharesMainlandEuFbaPool()
+        ? QStringLiteral("eu-mainland") : m_marketplaceId;
     for (const auto &r : rows) m_dataCache->write(live ? "inventory" : "inventoryReport", AmazonDataCache::listingKey(pool,r.sku),
         {{"available",r.available},{"inbound",r.inbound},{"asin",r.asin}},QDateTime::currentSecsSinceEpoch());
 }

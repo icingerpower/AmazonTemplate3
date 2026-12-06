@@ -1,11 +1,13 @@
 {
   "//": "Copy to config.json and adjust. config.json is gitignored.",
 
-  "//regions": "Seller Central is region-scoped: an EU case only exists on the EU dashboard, NA on .com, JP on .co.jp. Each region has its OWN login session (own profile dir). Log in per region with `npm run login -- <eu|na|jp>`.",
+  "//regions": "Seller Central is region-scoped: an EU case only exists on the EU dashboard, NA on .com, JP on .co.jp, AE on .ae, SA on .sa. Each region has its OWN login session (own profile dir). Log in per region with `npm run login -- <eu|na|jp|ae|sa>`.",
   "regions": {
     "eu": { "domain": "sellercentral.amazon.co.uk", "userDataDir": "./user-data/eu", "locale": "en-GB", "accountCountry": "United Kingdom" },
     "na": { "domain": "sellercentral.amazon.com",   "userDataDir": "./user-data/na", "locale": "en-US", "accountCountry": "United States" },
-    "jp": { "domain": "sellercentral.amazon.co.jp", "userDataDir": "./user-data/jp", "locale": "ja-JP", "accountCountry": "Japan" }
+    "jp": { "domain": "sellercentral.amazon.co.jp", "userDataDir": "./user-data/jp", "locale": "ja-JP", "accountCountry": "Japan" },
+    "ae": { "domain": "sellercentral.amazon.ae",    "userDataDir": "./user-data/ae", "locale": "en-AE", "accountCountry": "United Arab Emirates" },
+    "sa": { "domain": "sellercentral.amazon.sa",    "userDataDir": "./user-data/sa", "locale": "en-US", "accountCountry": "Saudi Arabia" }
   },
   "defaultRegion": "eu",
 

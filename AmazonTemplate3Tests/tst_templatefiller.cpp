@@ -7,6 +7,7 @@
 #include "xlsxdocument.h"
 #include "TemplateFiller.h"
 #include "AttributesMandatoryTable.h"
+#include "fillers/FillerPrice.h"
 
 class TemplateFillerTests : public QObject
 {
@@ -17,6 +18,7 @@ private slots:
     void cleanupTestCase();
     void test_getAllFieldIds();
     void test_getFieldIdsToProcess();
+    void test_middleEastLangDetectionAndPriceConversion();
 
 private:
     QTemporaryDir m_tempDir;
@@ -257,6 +259,63 @@ void TemplateFillerTests::test_getFieldIdsToProcess() {
     auto cell = docFilled.cellAt(8, colOther1 + 1);
     QVERIFY(cell != nullptr);
     QCOMPARE(cell->value().toString(), QString("https://example.com/other1.jpg"));
+}
+
+void TemplateFillerTests::test_middleEastLangDetectionAndPriceConversion()
+{
+    QTemporaryDir testDir;
+    QVERIFY(testDir.isValid());
+    const QString fromPath = createTemplateFile("MENA-FR.xlsx", {"item_sku", "feed_product_type", "standard_price"});
+    TemplateFiller filler(testDir.path(), fromPath, {}, {}, {});
+
+    // Language detection from filename/info tokens
+    QCOMPARE(filler._getLangCodeFromText(QStringLiteral("SA")), QStringLiteral("AR"));
+    QCOMPARE(filler._getLangCodeFromText(QStringLiteral("AR_SA")), QStringLiteral("AR"));
+    QCOMPARE(filler._getLangCodeFromText(QStringLiteral("EN_SA")), QStringLiteral("EN"));
+    QCOMPARE(filler._getLangCodeFromText(QStringLiteral("AE")), QStringLiteral("EN"));
+    QCOMPARE(filler._getLangCodeFromText(QStringLiteral("EN_AE")), QStringLiteral("EN"));
+    QCOMPARE(filler._getLangCodeFromText(QStringLiteral("AR_AE")), QStringLiteral("AR"));
+
+    // Price conversion FR (EUR) -> SA (SAR) and AE (AED)
+    FillerPrice priceFiller;
+    const QHash<QString, QHash<QString, QString>> fromValues{
+        {QStringLiteral("SKU-1"), {{QStringLiteral("standard_price"), QStringLiteral("100.00")}}}
+    };
+    QHash<QString, QHash<QString, QString>> langCommon;
+    QHash<QString, QHash<QString, QString>> toValuesSa;
+    QHash<QString, QHash<QString, QString>> toValuesAe;
+
+    bool doneSa = false;
+    auto runSa = [&]() -> QCoro::Task<void> {
+        co_await priceFiller.fill(&filler, {}, Attribute::AMAZON_V01, Attribute::AMAZON_V01,
+                                  QStringLiteral("standard_price"), QStringLiteral("standard_price"),
+                                  nullptr, QStringLiteral("DRESS"), QStringLiteral("DRESS"),
+                                  QStringLiteral("FR"), QStringLiteral("FR"),
+                                  QStringLiteral("SA"), QStringLiteral("AR"),
+                                  {}, {}, AbstractFiller::Female, AbstractFiller::Adult,
+                                  fromValues, {}, {}, langCommon, toValuesSa);
+        doneSa = true;
+    };
+    auto tSa = runSa();
+    QTRY_VERIFY_WITH_TIMEOUT(doneSa, 3000);
+    const double sarPrice = toValuesSa[QStringLiteral("SKU-1")][QStringLiteral("standard_price")].toDouble();
+    QVERIFY2(sarPrice > 350.0 && sarPrice < 500.0, qPrintable(QString("Unexpected SAR price: %1").arg(sarPrice)));
+
+    bool doneAe = false;
+    auto runAe = [&]() -> QCoro::Task<void> {
+        co_await priceFiller.fill(&filler, {}, Attribute::AMAZON_V01, Attribute::AMAZON_V01,
+                                  QStringLiteral("standard_price"), QStringLiteral("standard_price"),
+                                  nullptr, QStringLiteral("DRESS"), QStringLiteral("DRESS"),
+                                  QStringLiteral("FR"), QStringLiteral("FR"),
+                                  QStringLiteral("AE"), QStringLiteral("EN"),
+                                  {}, {}, AbstractFiller::Female, AbstractFiller::Adult,
+                                  fromValues, {}, {}, langCommon, toValuesAe);
+        doneAe = true;
+    };
+    auto tAe = runAe();
+    QTRY_VERIFY_WITH_TIMEOUT(doneAe, 3000);
+    const double aedPrice = toValuesAe[QStringLiteral("SKU-1")][QStringLiteral("standard_price")].toDouble();
+    QVERIFY2(aedPrice > 350.0 && aedPrice < 500.0, qPrintable(QString("Unexpected AED price: %1").arg(aedPrice)));
 }
 
 QTEST_MAIN(TemplateFillerTests)

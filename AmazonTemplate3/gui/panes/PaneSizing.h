@@ -60,11 +60,12 @@ public:
     };
 
     struct SizeChartTarget {
-        QString groupKey;    // element id suffix: "uk", "com", "fr", …
-        QString groupLabel;  // display label: "UK/IE/AU" or language name
+        QString groupKey;    // element id suffix: "uk", "com", "fr", "ae", "sa", …
+        QString groupLabel;  // display label: "UK/IE/AU", "AE", or language name
         int     groupRow = -1;
-        QString language;    // "English", "French", …
-        bool    isEnglish = false;
+        QString language;    // "English", "French", "Arabic", …
+        bool    isEnglish = false;   // true → render synchronously without AI
+        bool    keepInches = false;  // true → keep "cm / in"; false → metric "cm" only
     };
 
 private slots:

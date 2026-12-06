@@ -25,6 +25,9 @@ const QList<AmazonMarketplace> &AmazonMarketplace::all()
         {"A1C3SOZRARQ6R3", "PL", "Poland",           Region::Europe, "sellingpartnerapi-eu.amazon.com", "eu-west-1"},
         {"AMEN7PMS3EDWL",  "BE", "Belgium",          Region::Europe, "sellingpartnerapi-eu.amazon.com", "eu-west-1"},
         {"A28R8C7NBKEWEA", "IE", "Ireland",          Region::Europe, "sellingpartnerapi-eu.amazon.com", "eu-west-1"},
+        // Middle East  (endpoint: sellingpartnerapi-eu.amazon.com, region: eu-west-1; under EU Merchant Token)
+        {"A2VIGQ35RCS4UG", "AE", "United Arab Emirates", Region::MiddleEast, "sellingpartnerapi-eu.amazon.com", "eu-west-1"},
+        {"A17E79C6D8DWNP", "SA", "Saudi Arabia",         Region::MiddleEast, "sellingpartnerapi-eu.amazon.com", "eu-west-1"},
         // North America  (endpoint: sellingpartnerapi-na.amazon.com, region: us-east-1)
         {"ATVPDKIKX0DER",  "US", "United States",    Region::NorthAmerica, "sellingpartnerapi-na.amazon.com", "us-east-1"},
         {"A2EUQ1WTGCTBG2", "CA", "Canada",           Region::NorthAmerica, "sellingpartnerapi-na.amazon.com", "us-east-1"},

@@ -29,6 +29,9 @@
 #undef private
 #include "sizecategories/ShoesWomenCategory.h"
 #include "sizecategories/ShoesMenCategory.h"
+#include "sizecategories/ClothingWomenCategory.h"
+#include "sizecategories/ClothingMenCategory.h"
+#include "sizecategories/TopMenCategory.h"
 #include <QStandardItemModel>
 
 class FillerSizeTests : public QObject
@@ -49,6 +52,7 @@ private slots:
     void testShoesWomenDefaultCorrection();
     void testShoesWomenCustomCorrection();
     void testShoesMenCorrection();
+    void testMiddleEastCategoryMembership();
 };
 
 void FillerSizeTests::testConvertClothingSize_data()
@@ -94,6 +98,32 @@ void FillerSizeTests::testConvertClothingSize_data()
         << "FR" << "BE" << "FR"
         << (int)AbstractFiller::Male << (int)AbstractFiller::Adult
         << "SHIRT" << QVariant("XL") << QVariant("TG");
+
+    // Middle East (AE & SA) use EU sizing: women's dresses match DE (EU-34 == AE/SA-34, FR-36 == AE/SA-34)
+    QTest::newRow("DE34_to_AE_Female_Dress")
+        << "DE" << "AE" << "EN"
+        << (int)AbstractFiller::Female << (int)AbstractFiller::Adult
+        << "DRESS" << QVariant("34") << QVariant(34);
+    QTest::newRow("DE34_to_SA_Female_Dress")
+        << "DE" << "SA" << "AR"
+        << (int)AbstractFiller::Female << (int)AbstractFiller::Adult
+        << "DRESS" << QVariant("34") << QVariant(34);
+    QTest::newRow("FR36_to_AE_Female_Dress")
+        << "FR" << "AE" << "EN"
+        << (int)AbstractFiller::Female << (int)AbstractFiller::Adult
+        << "DRESS" << QVariant("36") << QVariant(34);
+    QTest::newRow("FR36_to_SA_Female_Dress")
+        << "FR" << "SA" << "AR"
+        << (int)AbstractFiller::Female << (int)AbstractFiller::Adult
+        << "DRESS" << QVariant("36") << QVariant(34);
+    QTest::newRow("FR48_to_AE_Male_Adult")
+        << "FR" << "AE" << "EN"
+        << (int)AbstractFiller::Male << (int)AbstractFiller::Adult
+        << "SHIRT" << QVariant("48") << QVariant(48);
+    QTest::newRow("FR48_to_SA_Male_Adult")
+        << "FR" << "SA" << "AR"
+        << (int)AbstractFiller::Male << (int)AbstractFiller::Adult
+        << "SHIRT" << QVariant("48") << QVariant(48);
 }
 
 void FillerSizeTests::testConvertClothingSize()
@@ -236,6 +266,24 @@ void FillerSizeTests::testConvertShoeSize_data()
         << "FR" << "UK" 
         << (int)AbstractFiller::Female << (int)AbstractFiller::Adult
         << "SHOES" << QVariant("34") << QVariant(1.5);
+
+    // Middle East (AE & SA) heels & shoes use EU sizing (EU 37 -> AE 37 / SA 37, EU 42 -> AE 42 / SA 42)
+    QTest::newRow("EU37_to_AE_Female_Adult")
+        << "FR" << "AE"
+        << (int)AbstractFiller::Female << (int)AbstractFiller::Adult
+        << "SHOES" << QVariant("37") << QVariant(37.0);
+    QTest::newRow("EU37_to_SA_Female_Adult")
+        << "FR" << "SA"
+        << (int)AbstractFiller::Female << (int)AbstractFiller::Adult
+        << "SHOES" << QVariant("37") << QVariant(37.0);
+    QTest::newRow("EU42_to_AE_Male_Adult")
+        << "FR" << "AE"
+        << (int)AbstractFiller::Male << (int)AbstractFiller::Adult
+        << "SHOES" << QVariant("42") << QVariant(42.0);
+    QTest::newRow("EU42_to_SA_Male_Adult")
+        << "FR" << "SA"
+        << (int)AbstractFiller::Male << (int)AbstractFiller::Adult
+        << "SHOES" << QVariant("42") << QVariant(42.0);
         
     // Logic Male:
     // firstSizeEu = 38
@@ -292,6 +340,8 @@ void FillerSizeTests::testConvertSizeShoe_data()
     QTest::newRow("US_4_Narrow_to_FR") << "4 Narrow" << "US" << "FR" << "35";
     QTest::newRow("DE_35_EU_Schmal_to_FR") << "35 EU Schmal" << "DE" << "FR" << "35";
     QTest::newRow("FR_35_EU_Schmal_to_FR") << "35 EU Schmal" << "FR" << "FR" << "35";
+    QTest::newRow("FR37_to_AE") << "37" << "FR" << "AE" << "37";
+    QTest::newRow("FR37_to_SA") << "37" << "FR" << "SA" << "37";
 }
 
 void FillerSizeTests::testConvertSizeShoe()
@@ -347,6 +397,10 @@ void FillerSizeTests::testConvertUnit_data()
 
     // 4. Mixed with slash — already in the target format
     QTest::newRow("Complex_Mixed_Slash_TargetInch") << "US" << QVariant("10 in / 25.4 cm") << QVariant("10 in / 25.4 cm");
+
+    // Middle East (AE & SA) are metric (cm only)
+    QTest::newRow("10in_to_AE") << "AE" << QVariant("10in") << QVariant("25.4 cm");
+    QTest::newRow("10in_to_SA") << "SA" << QVariant("10in") << QVariant("25.4 cm");
 }
 
 void FillerSizeTests::testConvertUnit()
@@ -443,6 +497,36 @@ void FillerSizeTests::testShoesMenCorrection()
     QVERIFY(modelCorr != nullptr);
     QCOMPARE(modelCorr->item(3, 1)->text(), QStringLiteral("25 cm / 9.8 in"));
     QCOMPARE(modelCorr->item(4, 1)->text(), QStringLiteral("24 cm / 9.4 in"));
+}
+
+void FillerSizeTests::testMiddleEastCategoryMembership()
+{
+    auto groupHasCode = [](const QList<CountryGroup> &groups, const QString &key, const QString &code) {
+        for (const auto &g : groups)
+            if (g.key == key)
+                return g.codes.contains(code);
+        return false;
+    };
+
+    ClothingWomenCategory cw;
+    QVERIFY(groupHasCode(cw.countryGroups(), QStringLiteral("DE"), QStringLiteral("ae")));
+    QVERIFY(groupHasCode(cw.countryGroups(), QStringLiteral("DE"), QStringLiteral("sa")));
+
+    ClothingMenCategory cm;
+    QVERIFY(groupHasCode(cm.countryGroups(), QStringLiteral("FR"), QStringLiteral("ae")));
+    QVERIFY(groupHasCode(cm.countryGroups(), QStringLiteral("FR"), QStringLiteral("sa")));
+
+    ShoesWomenCategory sw;
+    QVERIFY(groupHasCode(sw.countryGroups(), QStringLiteral("FR"), QStringLiteral("ae")));
+    QVERIFY(groupHasCode(sw.countryGroups(), QStringLiteral("FR"), QStringLiteral("sa")));
+
+    ShoesMenCategory sm;
+    QVERIFY(groupHasCode(sm.countryGroups(), QStringLiteral("FR"), QStringLiteral("ae")));
+    QVERIFY(groupHasCode(sm.countryGroups(), QStringLiteral("FR"), QStringLiteral("sa")));
+
+    TopMenCategory tm;
+    QVERIFY(groupHasCode(tm.countryGroups(), QStringLiteral("FR"), QStringLiteral("ae")));
+    QVERIFY(groupHasCode(tm.countryGroups(), QStringLiteral("FR"), QStringLiteral("sa")));
 }
 
 QTEST_MAIN(FillerSizeTests)

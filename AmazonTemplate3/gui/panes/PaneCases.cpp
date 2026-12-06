@@ -44,6 +44,8 @@ const RegionUrl kRegionUrls[] = {
     {"eu", "https://sellercentral.amazon.co.uk/cu/case-lobby"},
     {"na", "https://sellercentral.amazon.com/cu/case-lobby"},
     {"jp", "https://sellercentral.amazon.co.jp/cu/case-lobby"},
+    {"ae", "https://sellercentral.amazon.ae/cu/case-lobby"},
+    {"sa", "https://sellercentral.amazon.sa/cu/case-lobby"},
 };
 
 // Marketplaces offered in comboBoxAccount per region (the "Select an account"
@@ -54,10 +56,15 @@ QStringList accountsForRegion(const QString &region)
         return {QStringLiteral("United States"), QStringLiteral("Canada"), QStringLiteral("Mexico"), QStringLiteral("Brazil")};
     if (region == QLatin1String("jp"))
         return {QStringLiteral("Japan")};
+    if (region == QLatin1String("ae"))
+        return {QStringLiteral("United Arab Emirates")};
+    if (region == QLatin1String("sa"))
+        return {QStringLiteral("Saudi Arabia")};
     return {QStringLiteral("United Kingdom"), QStringLiteral("Germany"), QStringLiteral("France"),
             QStringLiteral("Italy"), QStringLiteral("Spain"), QStringLiteral("Netherlands"),
             QStringLiteral("Belgium"), QStringLiteral("Ireland"), QStringLiteral("Poland"),
-            QStringLiteral("Sweden"), QStringLiteral("Turkey")};
+            QStringLiteral("Sweden"), QStringLiteral("Turkey"),
+            QStringLiteral("United Arab Emirates"), QStringLiteral("Saudi Arabia")};
 }
 
 QString caseDomainForRegion(const QString &region)
@@ -66,6 +73,10 @@ QString caseDomainForRegion(const QString &region)
         return QStringLiteral("sellercentral.amazon.co.uk");
     if (region == QLatin1String("jp"))
         return QStringLiteral("sellercentral.amazon.co.jp");
+    if (region == QLatin1String("ae"))
+        return QStringLiteral("sellercentral.amazon.ae");
+    if (region == QLatin1String("sa"))
+        return QStringLiteral("sellercentral.amazon.sa");
     return QStringLiteral("sellercentral.amazon.com");
 }
 

@@ -235,7 +235,9 @@ QImage AbstractSizeCategory::_renderRows(const QList<QPair<QString,QStringList>>
     const int rowH  = 30 * kScale;
 
     QFont labelFont("Arial", 9 * kScale, QFont::Bold);
+    labelFont.setFamilies({QStringLiteral("Arial"), QStringLiteral("Noto Sans Arabic"), QStringLiteral("DejaVu Sans")});
     QFont cellFont("Arial", 9 * kScale);
+    cellFont.setFamilies({QStringLiteral("Arial"), QStringLiteral("Noto Sans Arabic"), QStringLiteral("DejaVu Sans")});
     QFontMetrics fmLabel(labelFont);
     QFontMetrics fmCell(cellFont);
 
@@ -277,8 +279,21 @@ QImage AbstractSizeCategory::_renderRows(const QList<QPair<QString,QStringList>>
             const QRect cellRect(x, y, colWidths[c], rowH);
             if (c == 0) {
                 p.setFont(labelFont);
-                QRect textRect = cellRect.adjusted(10 * kScale, 0, 0, 0);
-                p.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, rows[r].first);
+                bool hasArabic = false;
+                for (const QChar &ch : rows[r].first) {
+                    const ushort u = ch.unicode();
+                    if ((u >= 0x0600 && u <= 0x06FF) || (u >= 0x0750 && u <= 0x077F) || (u >= 0x08A0 && u <= 0x08FF)) {
+                        hasArabic = true;
+                        break;
+                    }
+                }
+                if (hasArabic) {
+                    QRect textRect = cellRect.adjusted(0, 0, -10 * kScale, 0);
+                    p.drawText(textRect, Qt::AlignRight | Qt::AlignVCenter, rows[r].first);
+                } else {
+                    QRect textRect = cellRect.adjusted(10 * kScale, 0, 0, 0);
+                    p.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, rows[r].first);
+                }
             } else {
                 p.setFont(cellFont);
                 const QString text = (c - 1 < rows[r].second.size()) ? rows[r].second[c - 1] : QString();

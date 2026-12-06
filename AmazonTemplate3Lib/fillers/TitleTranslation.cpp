@@ -130,6 +130,7 @@ QSharedPointer<OpenAi2::StepMultipleAskAi> createStep(
         const QString &titleBody, const QString &langCodeTo)
 {
     const bool english = langCodeTo.compare("EN", Qt::CaseInsensitive) == 0;
+    const bool arabic  = langCodeTo.compare("AR", Qt::CaseInsensitive) == 0;
     const QString rules = measurementInstruction(titleBody, english);
     auto step = QSharedPointer<OpenAi2::StepMultipleAskAi>::create();
     // Both the persistent title cache and OpenAi2 cache must bypass old replies.
@@ -138,13 +139,17 @@ QSharedPointer<OpenAi2::StepMultipleAskAi> createStep(
     step->name = "Translate product title";
     step->neededReplies = 2;
     step->gptModel = "gpt-5.2";
-    step->getPrompt = [titleBody, langCodeTo, rules](int) {
+    step->getPrompt = [titleBody, langCodeTo, arabic, rules](int) {
+        const QString casingRule = arabic
+                ? QStringLiteral("Use standard Western Arabic digits (0-9) for all numbers and measurements, "
+                                 "and keep unit abbreviations such as cm lowercase if written in Latin script. ")
+                : QStringLiteral("Each word must start with a capital letter, except unit abbreviations "
+                                 "such as in and cm, which must remain lowercase. ");
         return QString("Translate the following product title body to language '%1'. "
-                       "Each word must start with a capital letter, except unit abbreviations "
-                       "such as in and cm, which must remain lowercase. "
+                       "%2"
                        "Output only the translated title body. Do not add variation information "
                        "or commentary; parentheses are only allowed for measurements.\n")
-                .arg(langCodeTo) + rules + "Title: '" + titleBody + "'";
+                .arg(langCodeTo, casingRule) + rules + "Title: '" + titleBody + "'";
     };
     step->validate = [titleBody, english](const QString &reply, const QString &) {
         return validTitle(reply, titleBody, english);

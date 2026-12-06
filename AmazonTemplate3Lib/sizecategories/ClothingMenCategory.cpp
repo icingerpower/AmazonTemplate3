@@ -23,7 +23,7 @@ QList<CountryGroup> ClothingMenCategory::countryGroups() const
         {QStringLiteral("EU (FR/DE/IT/...)"), QStringLiteral("FR"),  false, false, false,
          {QStringLiteral("fr"), QStringLiteral("de"), QStringLiteral("it"), QStringLiteral("es"),
           QStringLiteral("nl"), QStringLiteral("se"), QStringLiteral("pl"), QStringLiteral("be"),
-          QStringLiteral("tr")}},
+          QStringLiteral("tr"), QStringLiteral("ae"), QStringLiteral("sa")}},
         {QStringLiteral("UK/IE/AU"),          QStringLiteral("UK"),  false, false, true,
          {QStringLiteral("uk"), QStringLiteral("ie"), QStringLiteral("au")}},
         {QStringLiteral("US/CA"),             QStringLiteral("COM"), false, false, true,

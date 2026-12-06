@@ -90,6 +90,7 @@ void FillerTitleTests::validatesMeasurements_data()
     QTest::newRow("variation-leaked") << "Talon 7 cm" << "EN" << "Heels 2.76 in (7 cm) (Leopard, 34)" << false;
     QTest::newRow("commentary") << "Talon 7 cm" << "EN" << "Heels 2.76 in (7 cm) (Translated)" << false;
     QTest::newRow("non-english") << "Talon 7 cm" << "DE" << "Absatz 7 cm" << true;
+    QTest::newRow("arabic-cm") << "Talon 7 cm" << "AR" << "حذاء بكعب 7 cm" << true;
     QTest::newRow("no-measurement") << "Escarpins EU 34" << "EN" << "Pumps EU 34" << true;
 }
 
@@ -126,6 +127,9 @@ void FillerTitleTests::promptsUseOnlyBody()
     QCOMPARE(step->cachingKey, step->id);
     const auto german = TitleTranslation::createStep(parts.body, "DE");
     QVERIFY(!german->getPrompt(0).contains("2.76 in (7 cm)"));
+    const auto arabic = TitleTranslation::createStep(parts.body, "AR");
+    QVERIFY(!arabic->getPrompt(0).contains("Each word must start with a capital letter"));
+    QVERIFY(arabic->getPrompt(0).contains("Western Arabic digits (0-9)"));
 }
 
 void FillerTitleTests::rejectsMalformedFinalReplies()

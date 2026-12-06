@@ -19,7 +19,7 @@ QList<CountryGroup> ShoesWomenCategory::countryGroups() const
         {QStringLiteral("EU"),         QStringLiteral("FR"),  false, true,  false,
          {QStringLiteral("fr"), QStringLiteral("de"), QStringLiteral("it"), QStringLiteral("es"),
           QStringLiteral("nl"), QStringLiteral("se"), QStringLiteral("pl"), QStringLiteral("be"),
-          QStringLiteral("tr")}},
+          QStringLiteral("tr"), QStringLiteral("ae"), QStringLiteral("sa")}},
         {QStringLiteral("US/CA"),      QStringLiteral("COM"), false, true,  true,
          {QStringLiteral("us"), QStringLiteral("ca")}},
         {QStringLiteral("UK/AU"),      QStringLiteral("UK"),  false, true,  true,

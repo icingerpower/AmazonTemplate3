@@ -59,6 +59,8 @@ QString APlusUploadDialog::sizeChartKeyForMarketplace(const QString &marketplace
         {QStringLiteral("A2EUQ1WTGCTBG2"), QStringLiteral("com")},  // CA
         {QStringLiteral("A1AM78C64UM0Y8"), QStringLiteral("com")},  // MX
         {QStringLiteral("A1VC38T7YXB528"), QStringLiteral("jp")},   // JP
+        {QStringLiteral("A2VIGQ35RCS4UG"), QStringLiteral("ae")},   // AE (EU metric + English; falls back to size_chart)
+        {QStringLiteral("A17E79C6D8DWNP"), QStringLiteral("sa")},   // SA (EU metric + Arabic)
     };
     return kMap.value(marketplaceId, QStringLiteral("uk"));
 }
@@ -81,6 +83,8 @@ QString APlusUploadDialog::faqLangKeyForMarketplace(const QString &marketplaceId
         {QStringLiteral("A2EUQ1WTGCTBG2"), QStringLiteral("en")},   // CA
         {QStringLiteral("A1AM78C64UM0Y8"), QStringLiteral("es")},   // MX
         {QStringLiteral("A1VC38T7YXB528"), QStringLiteral("jp")},   // JP
+        {QStringLiteral("A2VIGQ35RCS4UG"), QStringLiteral("en")},   // AE (English)
+        {QStringLiteral("A17E79C6D8DWNP"), QStringLiteral("sa")},   // SA (Arabic)
     };
     return kMap.value(marketplaceId, QStringLiteral("en"));
 }

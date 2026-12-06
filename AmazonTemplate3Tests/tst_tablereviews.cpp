@@ -188,6 +188,12 @@ void TableReviewsTests::testParsedDate()
     r.date = QStringLiteral("2026年9月6日");
     QCOMPARE(r.parsedDate(), QDate(2026, 9, 6));
 
+    // Arabic "6 سبتمبر 2026" and "15 يناير 2026"
+    r.date = QStringLiteral("6 سبتمبر 2026");
+    QCOMPARE(r.parsedDate(), QDate(2026, 9, 6));
+    r.date = QStringLiteral("15 يناير 2026");
+    QCOMPARE(r.parsedDate(), QDate(2026, 1, 15));
+
     // Full Amazon strings with "Review by ... on ..."
     r.date = QStringLiteral("Review by Amazon Customer on 28 July 2026");
     QCOMPARE(r.parsedDate(), QDate(2026, 7, 28));

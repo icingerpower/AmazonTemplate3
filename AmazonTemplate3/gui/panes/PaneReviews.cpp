@@ -114,7 +114,7 @@ PaneReviews::PaneReviews(QWidget *parent)
     ui->tableViewReviews->sortByColumn(TableReviews::ColDate, Qt::DescendingOrder);
 
     // Populate marketplaces in combo box
-    ui->comboBoxAmazon->addItem(tr("All Amazon (EU, NA, JP)"), QStringLiteral("ALL"));
+    ui->comboBoxAmazon->addItem(tr("All Amazon (EU, Middle East, NA, JP)"), QStringLiteral("ALL"));
     ui->comboBoxAmazon->addItem(tr("European Union (All)"), QStringLiteral("EU_ALL"));
 
     // Add individual marketplaces
@@ -128,6 +128,8 @@ PaneReviews::PaneReviews(QWidget *parent)
         {QStringLiteral("Sweden (SE)"), QStringLiteral("eu"), QStringLiteral("SE"), QStringLiteral("Sweden")},
         {QStringLiteral("Poland (PL)"), QStringLiteral("eu"), QStringLiteral("PL"), QStringLiteral("Poland")},
         {QStringLiteral("Belgium (BE)"), QStringLiteral("eu"), QStringLiteral("BE"), QStringLiteral("Belgium")},
+        {QStringLiteral("United Arab Emirates (AE)"), QStringLiteral("eu"), QStringLiteral("AE"), QStringLiteral("United Arab Emirates")},
+        {QStringLiteral("Saudi Arabia (SA)"), QStringLiteral("eu"), QStringLiteral("SA"), QStringLiteral("Saudi Arabia")},
         {QStringLiteral("United States (US)"), QStringLiteral("na"), QStringLiteral("US"), QStringLiteral("United States")},
         {QStringLiteral("Canada (CA)"), QStringLiteral("na"), QStringLiteral("CA"), QStringLiteral("Canada")},
         {QStringLiteral("Mexico (MX)"), QStringLiteral("na"), QStringLiteral("MX"), QStringLiteral("Mexico")},
@@ -283,6 +285,9 @@ void PaneReviews::_onRunAll()
         {QStringLiteral("eu"), QStringLiteral("SE"), QStringLiteral("Sweden")},
         {QStringLiteral("eu"), QStringLiteral("PL"), QStringLiteral("Poland")},
         {QStringLiteral("eu"), QStringLiteral("BE"), QStringLiteral("Belgium")},
+        // Middle East (under EU unified account)
+        {QStringLiteral("eu"), QStringLiteral("AE"), QStringLiteral("United Arab Emirates")},
+        {QStringLiteral("eu"), QStringLiteral("SA"), QStringLiteral("Saudi Arabia")},
         // NA
         {QStringLiteral("na"), QStringLiteral("US"), QStringLiteral("United States")},
         {QStringLiteral("na"), QStringLiteral("CA"), QStringLiteral("Canada")},

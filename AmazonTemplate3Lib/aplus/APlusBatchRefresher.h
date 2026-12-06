@@ -239,7 +239,7 @@ public:
                                         const QString &caption,
                                         int imgWidth, int imgHeight,
                                         const QString &headline = {});
-    static QJsonObject buildFaqModule(const QString &text);
+    static QJsonObject buildFaqModule(const QString &text, const QString &locale = QString{});
     static QString sizeChartTitle(const QString &locale);
     static QString apparelSlogan(const QString &locale);
 

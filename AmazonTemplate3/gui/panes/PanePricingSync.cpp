@@ -52,6 +52,7 @@ static QByteArray extractJson(const QString &output)
 
 static const QStringList k_fetchCurrencies = {
     QStringLiteral("GBP"), QStringLiteral("SEK"), QStringLiteral("PLN"),
+    QStringLiteral("AED"), QStringLiteral("SAR"),
     QStringLiteral("USD"), QStringLiteral("CAD"), QStringLiteral("MXN"),
     QStringLiteral("BRL"),
 };
@@ -59,14 +60,14 @@ static const QStringList k_fetchCurrencies = {
 static QString buildBasePrompt()
 {
     const QString example =
-        QStringLiteral(R"({"rates":{"GBP":0.8650,"SEK":11.450,"PLN":4.250,"USD":1.0800,"CAD":1.4700,"MXN":20.500,"BRL":5.800}})");
+        QStringLiteral(R"({"rates":{"GBP":0.8650,"SEK":11.450,"PLN":4.250,"AED":3.9663,"SAR":4.0500,"USD":1.0800,"CAD":1.4700,"MXN":20.500,"BRL":5.800}})");
 
     return QStringLiteral(
         "You are a financial data assistant. Report today's foreign exchange rates against the Euro (EUR).\n\n"
         "Reply with ONLY a valid JSON object — no markdown fences, no extra text, no comments:\n"
         "%1\n\n"
         "Requirements:\n"
-        "- Include exactly these keys: GBP, SEK, PLN, USD, CAD, MXN, BRL\n"
+        "- Include exactly these keys: GBP, SEK, PLN, AED, SAR, USD, CAD, MXN, BRL\n"
         "- Each value is a positive decimal number meaning: 1 EUR = VALUE <currency>\n"
         "- No extra keys, no prose, no code fences"
     ).arg(example);

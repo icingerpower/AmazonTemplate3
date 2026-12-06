@@ -61,6 +61,20 @@ const QList<RegionDef> &regions()
           QStringLiteral("A13V1IB3VIYZZH"),   // preferred title: FR
           QStringLiteral("A1F83G8C2ARO7P"),   // fallback title: UK (English)
           false },
+        { QStringLiteral("United Arab Emirates"),
+          { QStringLiteral("A2VIGQ35RCS4UG")  // AE
+          },
+          QStringLiteral("A2VIGQ35RCS4UG"),   // home: AE
+          QStringLiteral("A2VIGQ35RCS4UG"),   // preferred title: AE (English)
+          QStringLiteral("A1F83G8C2ARO7P"),   // fallback title: UK (English)
+          false },
+        { QStringLiteral("Saudi Arabia"),
+          { QStringLiteral("A17E79C6D8DWNP")  // SA
+          },
+          QStringLiteral("A17E79C6D8DWNP"),   // home: SA
+          QStringLiteral("A17E79C6D8DWNP"),   // preferred title: SA
+          QStringLiteral("A2VIGQ35RCS4UG"),   // fallback title: AE (English)
+          false },
         { QStringLiteral("North America"),
           { QStringLiteral("ATVPDKIKX0DER"),  // US
             QStringLiteral("A2EUQ1WTGCTBG2"), // CA

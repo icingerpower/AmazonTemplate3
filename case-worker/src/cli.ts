@@ -16,7 +16,7 @@ import { launchContext, firstPage } from "./browser.js";
 import { getThread, fillReply, send, openCase, isLoggedIn } from "./casePage.js";
 import type { Region } from "./types.js";
 
-const REGIONS: Region[] = ["eu", "na", "jp"];
+const REGIONS: Region[] = ["eu", "na", "jp", "ae", "sa"];
 
 async function main() {
   const [cmd, regionArg, caseId, arg] = process.argv.slice(2);

@@ -144,6 +144,7 @@ class PricingRetrievalTests : public QObject {
     void cancelAbortsSalesAndKeepsUnknown();
     void readHasHardDeadline();
     void dialogKeepsLogUntilCancellationCompletes();
+    void middleEastSharesEuCredentialsWithIsolatedFbaPool();
 };
 void PricingRetrievalTests::reusesAuthenticationAndReportsSalesProgress() {
     QTemporaryDir dir;
@@ -320,6 +321,12 @@ class BulkRetrievalNetwork : public QNetworkAccessManager {
                     offers.append(QJsonObject{{"marketplaceId", "A13V1IB3VIYZZH"}, {"price", QJsonObject{{"amount", "20.00"}}}});
                     summaries.append(QJsonObject{{"marketplaceId", "A1PA6795UKMFR9"}, {"itemName", "DE " + sku}, {"productType", "SHOES"}});
                     offers.append(QJsonObject{{"marketplaceId", "A1PA6795UKMFR9"}, {"price", QJsonObject{{"amount", "22.00"}}}});
+                    if (sku.startsWith("MENA-")) {
+                        summaries.append(QJsonObject{{"marketplaceId", "A2VIGQ35RCS4UG"}, {"itemName", "AE " + sku}, {"productType", "SHOES"}});
+                        offers.append(QJsonObject{{"marketplaceId", "A2VIGQ35RCS4UG"}, {"price", QJsonObject{{"amount", "95.00"}}}});
+                        summaries.append(QJsonObject{{"marketplaceId", "A17E79C6D8DWNP"}, {"itemName", "SA " + sku}, {"productType", "SHOES"}});
+                        offers.append(QJsonObject{{"marketplaceId", "A17E79C6D8DWNP"}, {"price", QJsonObject{{"amount", "99.00"}}}});
+                    }
                 } else {
                     summaries.append(QJsonObject{{"marketplaceId", "ATVPDKIKX0DER"}, {"itemName", "US " + sku}, {"productType", "SHOES"}});
                     offers.append(QJsonObject{{"marketplaceId", "ATVPDKIKX0DER"}, {"price", QJsonObject{{"amount", "30.00"}}}});
@@ -727,6 +734,76 @@ void PricingRetrievalTests::updateDialogRetainsCancellationLog() {
     dialog->finish("Cancelled", false);
     button->click();
     QTRY_VERIFY(dialog.isNull());
+}
+void PricingRetrievalTests::middleEastSharesEuCredentialsWithIsolatedFbaPool() {
+    QTemporaryDir dir;
+    BulkRetrievalNetwork net;
+    const QString d1 = QDateTime::currentDateTimeUtc().addDays(-5).toString(Qt::ISODate);
+    net.euSalesTsv = QString(
+        "amazon-order-id\tpurchase-date\torder-status\tsales-channel\tsku\tasin\tquantity\n"
+        "O1\t%1\tShipped\tAmazon.fr\tMENA-1\tB000000010\t2\n"
+        "O2\t%1\tShipped\tAmazon.ae\tMENA-1\tB000000010\t3\n"
+        "O3\t%1\tShipped\tAmazon.sa\tMENA-1\tB000000010\t4\n")
+                         .arg(d1)
+                         .toUtf8();
+
+    QStringList invMarketIds;
+    AmazonPricingRepository repo(
+        QDir(dir.path()), {"client", "secret", "eu-tok", {}, "seller-eu", {}},
+        [&](const Pricing::Market &m) {
+            invMarketIds << m.id;
+            auto api = std::make_shared<AmazonInventoryApi>("client", "secret", "eu-tok", "seller-eu", m.id);
+            api->setNetworkAccessManager(&net);
+            return api;
+        },
+        [&] {
+            auto api = std::make_shared<AmazonPricingApi>("client", "secret", "eu-tok", QString(), "seller-eu", QString());
+            api->setNetworkAccessManager(&net);
+            api->setMinIntervalMsForTests(0);
+            return api;
+        },
+        [&] {
+            auto api = std::make_shared<AmazonCatalogApi>("client", "secret", "eu-tok", QString(), QString(),
+                                                          "seller-eu", QString());
+            api->setBorrowedNetworkAccessManager(&net, true);
+            return api;
+        });
+    repo.setBulkSalesReportThreshold(1);
+
+    const QString fr = "A13V1IB3VIYZZH", ae = "A2VIGQ35RCS4UG", sa = "A17E79C6D8DWNP";
+    const auto now = QDateTime::currentSecsSinceEpoch();
+    const QJsonArray disc{QJsonObject{{"sku", "MENA-1"}, {"asin", "B000000010"}}};
+    QVERIFY(repo.cache().write("discovery", fr, {{"listings", disc}}, now));
+    QVERIFY(repo.cache().write("discovery", ae, {{"listings", disc}}, now));
+    QVERIFY(repo.cache().write("discovery", sa, {{"listings", disc}}, now));
+
+    const QList<Pricing::Market> markets{
+        {fr, "FR", "EUR", "Europe", 1.0, true},
+        {ae, "AE", "AED", "Middle East", 4.0, true},
+        {sa, "SA", "SAR", "Middle East", 4.1, true},
+    };
+    QHash<QString, Pricing::Row> finalRows;
+    bool done = false;
+    auto task = repo.retrieve(
+                        markets, {}, std::make_shared<bool>(false), [](const QString &) {},
+                        [&](const auto &row) { finalRows[row.sku] = row; })
+                    .then([&] { done = true; });
+    QTRY_VERIFY_WITH_TIMEOUT(done, 4000);
+
+    // AE and SA must use isolated FBA inventory pools separate from FR's mainland EU pool.
+    QCOMPARE(invMarketIds.size(), 3);
+    QVERIFY(invMarketIds.contains(fr));
+    QVERIFY(invMarketIds.contains(ae));
+    QVERIFY(invMarketIds.contains(sa));
+    QCOMPARE(net.inventoryHostsAndSkus.size(), 3);
+    // Europe + Middle East share ONE 3x30-day EU bulk orders report pass (not 6 reports).
+    QCOMPARE(net.reportCreates, 3);
+    QCOMPARE(net.orderMetricCalls, 0);
+    // Stock sums all 3 isolated pools (10 each = 30), and sales sum FR(2)+AE(3)+SA(4)=9.
+    QCOMPARE(finalRows["MENA-1"].available, 30);
+    QCOMPARE(finalRows["MENA-1"].sales90, 9);
+    QCOMPARE(finalRows["MENA-1"].listings[ae].price, 95.0);
+    QCOMPARE(finalRows["MENA-1"].listings[sa].price, 99.0);
 }
 QTEST_MAIN(PricingRetrievalTests)
 #include "tst_pricingretrieval.moc"

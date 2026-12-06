@@ -573,6 +573,8 @@ static const QHash<QString, QString> &countryCodeToMarketplaceId()
         {QStringLiteral("ca"), QStringLiteral("A2EUQ1WTGCTBG2")},
         {QStringLiteral("mx"), QStringLiteral("A1AM78C64UM0Y8")},
         {QStringLiteral("jp"), QStringLiteral("A1VC38T7YXB528")},
+        {QStringLiteral("ae"), QStringLiteral("A2VIGQ35RCS4UG")},
+        {QStringLiteral("sa"), QStringLiteral("A17E79C6D8DWNP")},
     };
     return kCodeToMp;
 }
@@ -580,13 +582,17 @@ static const QHash<QString, QString> &countryCodeToMarketplaceId()
 static QString firstMarketplaceIdFromCountryList(QListWidget *listWidget)
 {
     const auto &m = countryCodeToMarketplaceId();
+    QString firstAny;
     for (int i = 0; i < listWidget->count(); ++i) {
-        const QString code = listWidget->item(i)->text()
-                                 .trimmed().toLower().split(QLatin1Char(' ')).first();
+        const QString raw = listWidget->item(i)->text().trimmed().toLower();
+        const QString code = raw.split(QLatin1Char(' ')).first();
         const QString mp = m.value(code);
-        if (!mp.isEmpty()) return mp;
+        if (mp.isEmpty()) continue;
+        if (firstAny.isEmpty()) firstAny = mp;
+        if (!raw.contains(QLatin1String("(missing)")))
+            return mp;
     }
-    return QStringLiteral("A1F83G8C2ARO7P"); // fallback: UK
+    return firstAny.isEmpty() ? QStringLiteral("A1F83G8C2ARO7P") : firstAny; // fallback: UK
 }
 
 // Returns all marketplace IDs from the country list (in order), with CA and US
@@ -596,13 +602,21 @@ static QStringList allMarketplaceIdsFromCountryList(QListWidget *listWidget)
 {
     const auto &m = countryCodeToMarketplaceId();
     QStringList result;
+    QStringList missingFallback;
     for (int i = 0; i < listWidget->count(); ++i) {
-        const QString code = listWidget->item(i)->text()
-                                 .trimmed().toLower().split(QLatin1Char(' ')).first();
+        const QString raw = listWidget->item(i)->text().trimmed().toLower();
+        const QString code = raw.split(QLatin1Char(' ')).first();
         const QString mp = m.value(code);
-        if (!mp.isEmpty() && !result.contains(mp))
+        if (mp.isEmpty()) continue;
+        if (raw.contains(QLatin1String("(missing)"))) {
+            if (!missingFallback.contains(mp)) missingFallback << mp;
+            continue;
+        }
+        if (!result.contains(mp))
             result << mp;
     }
+    if (result.isEmpty())
+        result = missingFallback;
     // Always try CA and US as fallbacks for NA-only products.
     for (const QString &fb : {QStringLiteral("A2EUQ1WTGCTBG2"),
                                QStringLiteral("ATVPDKIKX0DER")})
@@ -1060,23 +1074,7 @@ void PaneSizing::_ensureModel(const QDir &dir)
                 // Sync active/inactive state into the broken child table so that
                 // marketplaces marked "(missing)" are excluded from fix targets.
                 if (m_brokenChildTable) {
-                    static const QHash<QString, QString> kCodeToMp = {
-                        {QStringLiteral("fr"), QStringLiteral("A13V1IB3VIYZZH")},
-                        {QStringLiteral("de"), QStringLiteral("A1PA6795UKMFR9")},
-                        {QStringLiteral("it"), QStringLiteral("APJ6JRA9NG5V4")},
-                        {QStringLiteral("es"), QStringLiteral("A1RKKUPIHCS9HS")},
-                        {QStringLiteral("uk"), QStringLiteral("A1F83G8C2ARO7P")},
-                        {QStringLiteral("nl"), QStringLiteral("A1805IZSGTT6HS")},
-                        {QStringLiteral("se"), QStringLiteral("A2NODRKZP88ZB9")},
-                        {QStringLiteral("pl"), QStringLiteral("A1C3SOZRARQ6R3")},
-                        {QStringLiteral("be"), QStringLiteral("AMEN7PMS3EDWL")},
-                        {QStringLiteral("ie"), QStringLiteral("A28R8C7NBKEWEA")},
-                        {QStringLiteral("tr"), QStringLiteral("A33AVAJ2PDY3EV")},
-                        {QStringLiteral("us"), QStringLiteral("ATVPDKIKX0DER")},
-                        {QStringLiteral("ca"), QStringLiteral("A2EUQ1WTGCTBG2")},
-                        {QStringLiteral("mx"), QStringLiteral("A1AM78C64UM0Y8")},
-                        {QStringLiteral("jp"), QStringLiteral("A1VC38T7YXB528")},
-                    };
+                    const auto &kCodeToMp = countryCodeToMarketplaceId();
                     for (const QString &c : codes) {
                         const bool missing = c.contains(QStringLiteral("(missing)"),
                                                         Qt::CaseInsensitive);
@@ -1680,12 +1678,12 @@ void PaneSizing::onGenSizeTablesClicked()
         if (m_sizeTableModel && m_aplusContent) {
             const QList<SizeChartTarget> targets = buildSizeChartTargets(cat, ui->listWidgetCountries);
 
-            // English groups: render synchronously — no AI needed, keep inches
+            // English groups: render synchronously — no AI needed
             for (const SizeChartTarget &t : targets) {
                 if (!t.isEnglish) continue;
                 _renderAndSaveChart(cat, t.groupRow,
                                     QStringLiteral("size_chart_") + t.groupKey,
-                                    t.language, {}, true);
+                                    t.language, {}, t.keepInches);
             }
 
             AbstractCli *cli = ui->comboBoxCli->currentData().value<AbstractCli *>();
@@ -1904,6 +1902,8 @@ void PaneSizing::onLoadSubFolderClicked()
                 QStringLiteral("A1RKKUPIHCS9HS"),  // ES
                 QStringLiteral("APJ6JRA9NG5V4"),   // IT
                 QStringLiteral("A1805IZSGTT6HS"),  // NL
+                QStringLiteral("A2VIGQ35RCS4UG"),  // AE (EMEA)
+                QStringLiteral("A17E79C6D8DWNP"),  // SA (EMEA)
             };
             static const QSet<QString> amSet = {
                 QStringLiteral("ATVPDKIKX0DER"),   // US/COM
@@ -2939,23 +2939,7 @@ buildAplusElementInfos(const APlusContent &content)
 QList<QPair<QString, QString>>
 buildAplusMarketplaceList(QListWidget *countriesList)
 {
-    static const QHash<QString, QString> kCodeToMp = {
-        {QStringLiteral("fr"), QStringLiteral("A13V1IB3VIYZZH")},
-        {QStringLiteral("de"), QStringLiteral("A1PA6795UKMFR9")},
-        {QStringLiteral("it"), QStringLiteral("APJ6JRA9NG5V4")},
-        {QStringLiteral("es"), QStringLiteral("A1RKKUPIHCS9HS")},
-        {QStringLiteral("uk"), QStringLiteral("A1F83G8C2ARO7P")},
-        {QStringLiteral("nl"), QStringLiteral("A1805IZSGTT6HS")},
-        {QStringLiteral("se"), QStringLiteral("A2NODRKZP88ZB9")},
-        {QStringLiteral("pl"), QStringLiteral("A1C3SOZRARQ6R3")},
-        {QStringLiteral("be"), QStringLiteral("AMEN7PMS3EDWL")},
-        {QStringLiteral("ie"), QStringLiteral("A28R8C7NBKEWEA")},
-        {QStringLiteral("tr"), QStringLiteral("A33AVAJ2PDY3EV")},
-        {QStringLiteral("us"), QStringLiteral("ATVPDKIKX0DER")},
-        {QStringLiteral("ca"), QStringLiteral("A2EUQ1WTGCTBG2")},
-        {QStringLiteral("mx"), QStringLiteral("A1AM78C64UM0Y8")},
-        {QStringLiteral("jp"), QStringLiteral("A1VC38T7YXB528")},
-    };
+    const auto &kCodeToMp = countryCodeToMarketplaceId();
     QList<QPair<QString, QString>> marketplaces;
     QSet<QString> seenMps;
     for (int i = 0; i < countriesList->count(); ++i) {
@@ -2979,11 +2963,23 @@ static QString sizeChartTitle(const QString &locale)
         {QStringLiteral("de-DE"), QStringLiteral("Größentabelle")},
         {QStringLiteral("it-IT"), QStringLiteral("Tabella delle taglie")},
         {QStringLiteral("es-ES"), QStringLiteral("Tabla de tallas")},
+        {QStringLiteral("es-MX"), QStringLiteral("Tabla de tallas")},
         {QStringLiteral("nl-NL"), QStringLiteral("Maattabel")},
+        {QStringLiteral("sv-SE"), QStringLiteral("Storlekstabell")},
+        {QStringLiteral("pl-PL"), QStringLiteral("Tabela rozmiarów")},
+        {QStringLiteral("tr-TR"), QStringLiteral("Beden tablosu")},
+        {QStringLiteral("ja-JP"), QStringLiteral("サイズ表")},
         {QStringLiteral("en-GB"), QStringLiteral("Size guide")},
+        {QStringLiteral("en-IE"), QStringLiteral("Size guide")},
+        {QStringLiteral("en-AE"), QStringLiteral("Size guide")},
+        {QStringLiteral("en-SA"), QStringLiteral("Size guide")},
         {QStringLiteral("en-US"), QStringLiteral("Size chart")},
+        {QStringLiteral("en-CA"), QStringLiteral("Size chart")},
+        {QStringLiteral("ar-SA"), QStringLiteral("جدول المقاسات")},
+        {QStringLiteral("ar-AE"), QStringLiteral("جدول المقاسات")},
     };
-    return t.value(locale, QStringLiteral("Size chart")).toUpper();
+    const QString val = t.value(locale, QStringLiteral("Size chart"));
+    return locale.startsWith(QLatin1String("ar"), Qt::CaseInsensitive) ? val : val.toUpper();
 }
 
 static QString apparelSlogan(const QString &locale)
@@ -2994,11 +2990,23 @@ static QString apparelSlogan(const QString &locale)
         {QStringLiteral("de-DE"), QStringLiteral("Entfalte deine Ausstrahlung")},
         {QStringLiteral("it-IT"), QStringLiteral("Esalta la tua aura")},
         {QStringLiteral("es-ES"), QStringLiteral("Eleva tu aura")},
+        {QStringLiteral("es-MX"), QStringLiteral("Eleva tu aura")},
         {QStringLiteral("nl-NL"), QStringLiteral("Straal je aura uit")},
+        {QStringLiteral("sv-SE"), QStringLiteral("Väck din aura")},
+        {QStringLiteral("pl-PL"), QStringLiteral("Obudź swoją aurę")},
+        {QStringLiteral("tr-TR"), QStringLiteral("Auranı yükselt")},
+        {QStringLiteral("ja-JP"), QStringLiteral("オーラを高める")},
         {QStringLiteral("en-GB"), QStringLiteral("Raise your aura")},
+        {QStringLiteral("en-IE"), QStringLiteral("Raise your aura")},
+        {QStringLiteral("en-AE"), QStringLiteral("Raise your aura")},
+        {QStringLiteral("en-SA"), QStringLiteral("Raise your aura")},
         {QStringLiteral("en-US"), QStringLiteral("Raise your aura")},
+        {QStringLiteral("en-CA"), QStringLiteral("Raise your aura")},
+        {QStringLiteral("ar-SA"), QStringLiteral("ارتقِ بحضورك")},
+        {QStringLiteral("ar-AE"), QStringLiteral("ارتقِ بحضورك")},
     };
-    return t.value(locale, QStringLiteral("Raise your aura")).toUpper();
+    const QString val = t.value(locale, QStringLiteral("Raise your aura"));
+    return locale.startsWith(QLatin1String("ar"), Qt::CaseInsensitive) ? val : val.toUpper();
 }
 
 static QJsonObject buildHeadlineModule(const QString &title)
@@ -3019,12 +3027,12 @@ static QJsonObject buildHeadlineModule(const QString &title)
 
 static QString stripQaPrefix(const QString &line)
 {
-    // Remove leading "Q: ", "A: ", "Q : ", "A : " (case-insensitive, any whitespace after colon)
-    static const QRegularExpression re(QStringLiteral("^[QqAa]\\s*:\\s*"));
+    // Remove leading "Q: ", "A: ", or Arabic "س: ", "ج: " (case-insensitive, any whitespace)
+    static const QRegularExpression re(QStringLiteral("^(?:[QqAa]|[سج])\\s*:\\s*"));
     return QString(line).remove(re).trimmed();
 }
 
-QJsonObject buildFaqModule(const QString &text)
+QJsonObject buildFaqModule(const QString &text, const QString &locale = QString{})
 {
     QJsonArray textList;
 
@@ -3058,11 +3066,14 @@ QJsonObject buildFaqModule(const QString &text)
             {QStringLiteral("value"), text.left(2000)},
             {QStringLiteral("decoratorSet"), QJsonArray{}}
         });
+    const QString headline = locale.startsWith(QLatin1String("ar"), Qt::CaseInsensitive)
+        ? QStringLiteral("الأسئلة الشائعة")
+        : QStringLiteral("FAQ");
     return QJsonObject{
         {QStringLiteral("contentModuleType"), QStringLiteral("STANDARD_TEXT")},
         {QStringLiteral("standardText"), QJsonObject{
             {QStringLiteral("headline"), QJsonObject{
-                {QStringLiteral("value"), QStringLiteral("FAQ")},
+                {QStringLiteral("value"), headline},
                 {QStringLiteral("decoratorSet"), QJsonArray{}}
             }},
             {QStringLiteral("body"), QJsonObject{
@@ -3934,7 +3945,7 @@ QCoro::Task<void> PaneSizing::_uploadAplusContent()
                 // Assemble full module list from base + current FAQ text.
                 QJsonArray moduleList = moduleListBase;
                 if (!faqText.isEmpty())
-                    moduleList.append(buildFaqModule(faqText));
+                    moduleList.append(buildFaqModule(faqText, locale));
 
                 // --- Create content document ---
                 // Step counter advances only on first attempt (retries aren't pre-budgeted).
@@ -5319,6 +5330,8 @@ static QString countryCodeToLanguage(const QString &code)
         {QStringLiteral("au"), QStringLiteral("English")},
         {QStringLiteral("us"), QStringLiteral("English")},
         {QStringLiteral("ca"), QStringLiteral("English")},
+        {QStringLiteral("ae"), QStringLiteral("English")},
+        {QStringLiteral("sa"), QStringLiteral("Arabic")},
     };
     return map.value(code.toLower().trimmed());
 }
@@ -5338,6 +5351,7 @@ static QList<PaneSizing::SizeChartTarget> buildSizeChartTargets(
     const QList<CountryGroup> groups = cat->countryGroups();
 
     if (cat->allGroupsAlwaysVisible()) {
+        int euGroupIdx = -1;
         for (int g = 0; g < groups.size(); ++g) {
             const CountryGroup &grp = groups[g];
             const QString lang = grp.isEnglish ? QStringLiteral("English")
@@ -5345,12 +5359,27 @@ static QList<PaneSizing::SizeChartTarget> buildSizeChartTargets(
                                                   ? countryCodeToLanguage(grp.codes.first())
                                                   : QString{});
             if (lang.isEmpty()) continue;
+            if (grp.codes.contains(QStringLiteral("sa")))
+                euGroupIdx = g;
             PaneSizing::SizeChartTarget t;
             t.groupKey   = grp.key.toLower();
             t.groupLabel = grp.label;
             t.groupRow   = g;
             t.language   = lang;
             t.isEnglish  = grp.isEnglish;
+            t.keepInches = grp.isEnglish;
+            result.append(t);
+        }
+        // Also generate an Arabic size chart (size_chart_sa) for Saudi Arabia when
+        // the EU shoe group includes "sa" so ar-SA A+ uploads have an Arabic chart.
+        if (euGroupIdx >= 0) {
+            PaneSizing::SizeChartTarget t;
+            t.groupKey   = QStringLiteral("sa");
+            t.groupLabel = QStringLiteral("Arabic");
+            t.groupRow   = euGroupIdx;
+            t.language   = QStringLiteral("Arabic");
+            t.isEnglish  = false;
+            t.keepInches = false;
             result.append(t);
         }
         return result;
@@ -5377,21 +5406,25 @@ static QList<PaneSizing::SizeChartTarget> buildSizeChartTargets(
         }
         if (groupRow < 0) continue;
 
-        const bool isEnglish = groups[groupRow].isEnglish;
-        const QString lang = isEnglish ? QStringLiteral("English")
-                                       : countryCodeToLanguage(code);
+        const bool groupIsEnglish = groups[groupRow].isEnglish;
+        const QString lang = groupIsEnglish ? QStringLiteral("English")
+                                            : countryCodeToLanguage(code);
         if (lang.isEmpty()) continue;
+
+        const bool isEnglish = groupIsEnglish || (lang == QLatin1String("English"));
 
         const Key key{groupRow, lang};
         if (seen.contains(key)) continue;
         seen.insert(key);
 
         PaneSizing::SizeChartTarget t;
-        t.groupKey   = isEnglish ? groups[groupRow].key.toLower() : code;
-        t.groupLabel = isEnglish ? groups[groupRow].label         : lang;
+        t.groupKey   = groupIsEnglish ? groups[groupRow].key.toLower() : code;
+        t.groupLabel = groupIsEnglish ? groups[groupRow].label
+                                      : (isEnglish ? code.toUpper() : lang);
         t.groupRow   = groupRow;
         t.language   = lang;
         t.isEnglish  = isEnglish;
+        t.keepInches = groupIsEnglish;
         result.append(t);
     }
     return result;
@@ -5424,8 +5457,11 @@ static QString extractFaqContent(const QString &raw)
     const QStringList lines = raw.split(QLatin1Char('\n'));
     for (int i = 0; i < lines.size(); ++i) {
         const QString trimmed = lines.at(i).trimmed();
-        if (trimmed.length() >= 3 && trimmed[0] == QLatin1Char('Q')
-                && (trimmed[1] == QLatin1Char(':') || trimmed[1] == QLatin1Char(' '))) {
+        if (trimmed.length() >= 3
+                && ((trimmed[0] == QLatin1Char('Q')
+                     && (trimmed[1] == QLatin1Char(':') || trimmed[1] == QLatin1Char(' ')))
+                    || (trimmed[0] == QChar(0x0633) // Arabic س
+                        && (trimmed[1] == QLatin1Char(':') || trimmed[1] == QLatin1Char(' '))))) {
             return sanitizeFaqText(lines.mid(i).join(QLatin1Char('\n')).trimmed());
         }
     }
@@ -6055,7 +6091,7 @@ void PaneSizing::onAplusGenerateAll()
             if (!t.isEnglish) continue;
             _renderAndSaveChart(cat, t.groupRow,
                                 QStringLiteral("size_chart_") + t.groupKey,
-                                t.language, {}, true);
+                                t.language, {}, t.keepInches);
         }
 
         // Non-English: add CLI translation tasks to the queue
@@ -6673,6 +6709,7 @@ void PaneSizing::_renderAndSaveChart(const AbstractSizeCategory *cat,
         {"French",   "Taille unique"}, {"German",   "Einheitsgröße"}, {"Spanish", "Talla única"},
         {"Italian",  "Taglia unica"},  {"Dutch",    "Eén maat"},      {"Japanese", "フリーサイズ"},
         {"Polish",   "Jeden rozmiar"}, {"Swedish",  "En storlek"},    {"Turkish",  "Tek beden"},
+        {"Arabic",   "مقاس واحد"},
     };
     QString savedOneSizeCell;
     if (oneSizeMode && !translatedLabels.isEmpty()) {
@@ -6759,7 +6796,12 @@ QList<PaneSizing::CliTask> PaneSizing::_buildSizeChartTranslationTasks(
             QString p = QStringLiteral("Translate the following Amazon size chart row labels to ")
                       + capturedLang
                       + QStringLiteral(".\nReturn ONLY the translated labels, one per line, "
-                                       "in the same order. No extra text.\n\n");
+                                       "in the same order. No extra text.\n");
+            if (capturedLang == QLatin1String("Arabic")) {
+                p += QStringLiteral("Write unit suffixes in Arabic as \"(سم)\" instead of \"(cm)\" "
+                                    "so parentheses render cleanly in RTL.\n");
+            }
+            p += QLatin1Char('\n');
             for (const QString &h : std::as_const(*origLabelsPtr))
                 p += h + QLatin1Char('\n');
             return p;
@@ -6799,7 +6841,7 @@ void PaneSizing::onAplusGenerateSizeChart()
         if (!t.isEnglish) continue;
         _renderAndSaveChart(cat, t.groupRow,
                             QStringLiteral("size_chart_") + t.groupKey,
-                            t.language, {}, true);
+                            t.language, {}, t.keepInches);
     }
 
     // Non-English: translate via AI CLI
@@ -7133,7 +7175,7 @@ void PaneSizing::onAplusGenerateFaq()
                             guard->ui->listWidgetCountries->item(i)->text().trimmed();
                         if (code.contains(QStringLiteral("(missing)"))) continue;
                         const QString lang = countryCodeToLanguage(code);
-                        if (lang.isEmpty() || seen.contains(lang)) continue;
+                        if (lang.isEmpty() || lang == QLatin1String("English") || seen.contains(lang)) continue;
                         seen.insert(lang);
                         targetLangs.append({code, lang});
                     }
@@ -9444,11 +9486,12 @@ QCoro::Task<void> PaneSizing::_rerunParentChecks(QStringList folderNames, QStrin
     for (const AmazonMarketplace &mp : AmazonMarketplace::all())
         specs.append({mp.marketplaceId(), mp.countryCode()});
 
-    // EU / America marketplace IDs (to summarize which side has a broken parent).
+    // EU/EMEA / America marketplace IDs (to summarize which side has a broken parent).
     static const QSet<QString> euSet = {
         QStringLiteral("A1F83G8C2ARO7P"), QStringLiteral("A1PA6795UKMFR9"),
         QStringLiteral("A13V1IB3VIYZZH"), QStringLiteral("A1RKKUPIHCS9HS"),
         QStringLiteral("APJ6JRA9NG5V4"),  QStringLiteral("A1805IZSGTT6HS"),
+        QStringLiteral("A2VIGQ35RCS4UG"), QStringLiteral("A17E79C6D8DWNP"),
     };
     static const QSet<QString> amSet = {
         QStringLiteral("ATVPDKIKX0DER"), QStringLiteral("A2EUQ1WTGCTBG2"),
@@ -10005,12 +10048,28 @@ static QString langTagForMarketplace(const QString &mpId)
         {QStringLiteral("A1C3SOZRARQ6R3"), QStringLiteral("pl_PL")},
         {QStringLiteral("A28R8C7NBKEWEA"), QStringLiteral("en_IE")},
         {QStringLiteral("A1F83G8C2ARO7P"), QStringLiteral("en_GB")},
+        {QStringLiteral("A33AVAJ2PDY3EV"), QStringLiteral("tr_TR")},
+        {QStringLiteral("A2VIGQ35RCS4UG"), QStringLiteral("en_AE")},
+        {QStringLiteral("A17E79C6D8DWNP"), QStringLiteral("ar_SA")},
         {QStringLiteral("ATVPDKIKX0DER"),  QStringLiteral("en_US")},
         {QStringLiteral("A2EUQ1WTGCTBG2"), QStringLiteral("en_CA")},
         {QStringLiteral("A1AM78C64UM0Y8"), QStringLiteral("es_MX")},
         {QStringLiteral("A1VC38T7YXB528"), QStringLiteral("ja_JP")},
     };
     return kTags.value(mpId, QStringLiteral("en_US"));
+}
+
+// All language tags validly accepted by a marketplace (bilingual stores like
+// AE, SA, CA legitimately hold two language_tag entries per attribute).
+static QSet<QString> allowedLangTagsForMarketplace(const QString &mpId)
+{
+    if (mpId == QLatin1String("A2VIGQ35RCS4UG"))
+        return {QStringLiteral("en_AE"), QStringLiteral("ar_AE")};
+    if (mpId == QLatin1String("A17E79C6D8DWNP"))
+        return {QStringLiteral("ar_SA"), QStringLiteral("en_SA")};
+    if (mpId == QLatin1String("A2EUQ1WTGCTBG2"))
+        return {QStringLiteral("en_CA"), QStringLiteral("fr_CA")};
+    return {langTagForMarketplace(mpId)};
 }
 
 // Recursively replaces every "marketplace_id" field in a copied attribute value
@@ -10069,6 +10128,7 @@ QCoro::Task<void> PaneSizing::_buildFullVariationMessages(
     const bool hasColorName   = ptProps.contains(QStringLiteral("color_name"));
     const bool hasColor       = ptProps.contains(QStringLiteral("color"));
     const QString langTag     = langTagForMarketplace(mpId);
+    const QSet<QString> allowedLangTags = allowedLangTagsForMarketplace(mpId);
 
     // Composite size attribute (nested {size, size_system, size_class, …}):
     // apparel_size (clothing), shapewear_size (swimwear/shapewear), or footwear_size (shoes).
@@ -10191,7 +10251,7 @@ QCoro::Task<void> PaneSizing::_buildFullVariationMessages(
             QJsonArray wrongLang;
             for (const QJsonValue &jv : localAttrs.value(attr).toArray()) {
                 const QString lt = jv.toObject().value(QStringLiteral("language_tag")).toString();
-                if (!lt.isEmpty() && lt != langTag)
+                if (!lt.isEmpty() && !allowedLangTags.contains(lt))
                     wrongLang.append(jv);
             }
             if (wrongLang.isEmpty()) continue;
@@ -10206,7 +10266,7 @@ QCoro::Task<void> PaneSizing::_buildFullVariationMessages(
                 QJsonArray keep;
                 for (const QJsonValue &jv : localAttrs.value(attr).toArray()) {
                     const QString lt = jv.toObject().value(QStringLiteral("language_tag")).toString();
-                    if (lt.isEmpty() || lt == langTag)
+                    if (lt.isEmpty() || allowedLangTags.contains(lt))
                         keep.append(jv);
                 }
                 if (keep.isEmpty()) localAttrs.remove(attr);
@@ -10271,6 +10331,8 @@ QCoro::Task<void> PaneSizing::_buildFullVariationMessages(
                 {QStringLiteral("volwassene"),  QStringLiteral("Adult")},
                 {QStringLiteral("volwassenen"), QStringLiteral("Adult")},
                 {QStringLiteral("adult"),       QStringLiteral("Adult")},
+                {QStringLiteral("بالغ"),        QStringLiteral("Adult")},
+                {QStringLiteral("للبالغين"),    QStringLiteral("Adult")},
             };
             return kMap.value(v.trimmed().toLower(), v);
         };
@@ -10330,8 +10392,8 @@ QCoro::Task<void> PaneSizing::_buildFullVariationMessages(
                 for (const QJsonValue &jv : arr) {
                     QJsonObject o = jv.toObject();
                     const QString lt = o.value(QStringLiteral("language_tag")).toString();
-                    if (lt.isEmpty() || lt == langTag) {
-                        o.insert(QStringLiteral("language_tag"),   langTag);
+                    if (lt.isEmpty() || allowedLangTags.contains(lt)) {
+                        o.insert(QStringLiteral("language_tag"),   lt.isEmpty() ? langTag : lt);
                         o.insert(QStringLiteral("marketplace_id"), mpId);
                         out.append(o);
                     }
@@ -10905,10 +10967,19 @@ QString PaneSizing::_fillVariationTemplate(
         {QStringLiteral("A13V1IB3VIYZZH"), QStringLiteral("FR")},
         {QStringLiteral("APJ6JRA9NG5V4"),  QStringLiteral("IT")},
         {QStringLiteral("A1RKKUPIHCS9HS"), QStringLiteral("ES")},
-        {QStringLiteral("AMEN7PMS3EDWL"),  QStringLiteral("NL")},
+        {QStringLiteral("A1805IZSGTT6HS"), QStringLiteral("NL")},
+        {QStringLiteral("AMEN7PMS3EDWL"),  QStringLiteral("BE")},
+        {QStringLiteral("A2NODRKZP88ZB9"), QStringLiteral("SE")},
+        {QStringLiteral("A1C3SOZRARQ6R3"), QStringLiteral("PL")},
+        {QStringLiteral("A28R8C7NBKEWEA"), QStringLiteral("UK")},
         {QStringLiteral("A1F83G8C2ARO7P"), QStringLiteral("UK")},
+        {QStringLiteral("A33AVAJ2PDY3EV"), QStringLiteral("TR")},
+        {QStringLiteral("A2VIGQ35RCS4UG"), QStringLiteral("AE")},
+        {QStringLiteral("A17E79C6D8DWNP"), QStringLiteral("SA")},
         {QStringLiteral("ATVPDKIKX0DER"),  QStringLiteral("COM")},
         {QStringLiteral("A2EUQ1WTGCTBG2"), QStringLiteral("COM")},
+        {QStringLiteral("A1AM78C64UM0Y8"), QStringLiteral("MX")},
+        {QStringLiteral("A1VC38T7YXB528"), QStringLiteral("JP")},
     };
     const QString templateCountry = kMpToCountry.value(attrMarketplaceId);
     qDebug() << "_fillVariationTemplate: attr marketplace" << attrMarketplaceId
@@ -11910,7 +11981,8 @@ QCoro::Task<void> PaneSizing::_runBrokenChildFix(bool fixParents, bool fixImages
                         return c == QLatin1String("FR") || c == QLatin1String("ES")
                             || c == QLatin1String("BE") || c == QLatin1String("DE")
                             || c == QLatin1String("IT") || c == QLatin1String("NL")
-                            || c == QLatin1String("SE") || c == QLatin1String("PL");
+                            || c == QLatin1String("SE") || c == QLatin1String("PL")
+                            || c == QLatin1String("AE") || c == QLatin1String("SA");
                     };
                     struct ColorSizeSrc { QString color; QString size; QString sizeSource; };
                     QHash<QString, ColorSizeSrc> fallbackByAsin;

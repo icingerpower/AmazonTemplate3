@@ -66,7 +66,7 @@ QCoro::Task<void> BrokenChildTable::populate(AmazonCatalogApi *api,
             if (m_rows[ri].parentAsin.isEmpty() && !info.parentAsin.isEmpty())
                 m_rows[ri].parentAsin = info.parentAsin;
 
-            // Size priority: FR > ES/BE > DE/IT/NL/SE/PL > UK/IE > US/CA/JP > empty
+            // Size priority: FR > ES/BE > DE/IT/NL/SE/PL/AE/SA > UK/IE > US/CA/JP > empty
             if (!info.size.isEmpty()) {
                 auto sizePriority = [](const QString &c) -> int {
                     if (c.isEmpty()) return 0;
@@ -74,7 +74,8 @@ QCoro::Task<void> BrokenChildTable::populate(AmazonCatalogApi *api,
                     if (c == QLatin1String("ES") || c == QLatin1String("BE")) return 4;
                     if (c == QLatin1String("DE") || c == QLatin1String("IT")
                             || c == QLatin1String("NL") || c == QLatin1String("SE")
-                            || c == QLatin1String("PL")) return 3;
+                            || c == QLatin1String("PL") || c == QLatin1String("AE")
+                            || c == QLatin1String("SA")) return 3;
                     if (c == QLatin1String("UK") || c == QLatin1String("IE")) return 2;
                     return 1; // US, CA, JP, etc.
                 };

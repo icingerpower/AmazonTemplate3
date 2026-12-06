@@ -22,11 +22,12 @@ QList<QHash<QString,double>> TopMenCategory::sizeRows() const
     static const QStringList euCodes{
         QStringLiteral("FR"), QStringLiteral("BE"), QStringLiteral("ES"),
         QStringLiteral("TR"), QStringLiteral("DE"), QStringLiteral("NL"),
-        QStringLiteral("SE"), QStringLiteral("PL"), QStringLiteral("IT")};
+        QStringLiteral("SE"), QStringLiteral("PL"), QStringLiteral("IT"),
+        QStringLiteral("AE"), QStringLiteral("SA")};
     static const QStringList inchCodes{
         QStringLiteral("IE"), QStringLiteral("UK"), QStringLiteral("AU"),
-        QStringLiteral("COM"), QStringLiteral("CA"), QStringLiteral("AE"),
-        QStringLiteral("MX"), QStringLiteral("SA"), QStringLiteral("SG")};
+        QStringLiteral("COM"), QStringLiteral("CA"),
+        QStringLiteral("MX"), QStringLiteral("SG")};
 
     QList<QHash<QString,double>> result;
     for (int eu = 44; eu <= 66; eu += 2) {

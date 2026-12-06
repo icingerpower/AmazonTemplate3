@@ -45,6 +45,9 @@ MARKETPLACES = {
     "BE": ("AMEN7PMS3EDWL",  "EU", "sellingpartnerapi-eu.amazon.com", "nl_BE"),
     "IE": ("A28R8C7NBKEWEA", "EU", "sellingpartnerapi-eu.amazon.com", "en_IE"),
     "TR": ("A33AVAJ2PDY3EV", "EU", "sellingpartnerapi-eu.amazon.com", "tr_TR"),
+    # Middle East (under EU Merchant Token / EU SP-API endpoint)
+    "AE": ("A2VIGQ35RCS4UG", "EU", "sellingpartnerapi-eu.amazon.com", "en_AE"),
+    "SA": ("A17E79C6D8DWNP", "EU", "sellingpartnerapi-eu.amazon.com", "ar_SA"),
     # NA
     "US": ("ATVPDKIKX0DER",  "NA", "sellingpartnerapi-na.amazon.com", "en_US"),
     "CA": ("A2EUQ1WTGCTBG2", "NA", "sellingpartnerapi-na.amazon.com", "en_CA"),

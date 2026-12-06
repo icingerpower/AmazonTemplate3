@@ -15,6 +15,7 @@
 #include "apis/AmazonAplusApi.h"
 #include "aplus/APlusBatchRefresher.h"
 #include "aplus/APlusContent.h"
+#include "aplus/APlusUploadDialog.h"
 
 namespace {
 
@@ -503,6 +504,78 @@ private slots:
         QVERIFY(!APlusBatchRefresher::isPathStrictlyInsideDir(fileB, dirA));
         QVERIFY(!APlusBatchRefresher::isPathStrictlyInsideDir(
             dirA.filePath(QStringLiteral("../../prodB/aplus/img.png")), dirA));
+    }
+
+    void testMiddleEastLocalesHeadlinesAndArabicShoeChart()
+    {
+        QCOMPARE(AmazonAplusApi::localeForMarketplace(QStringLiteral("A2VIGQ35RCS4UG")), QStringLiteral("en-AE"));
+        QCOMPARE(AmazonAplusApi::localeForMarketplace(QStringLiteral("A17E79C6D8DWNP")), QStringLiteral("ar-SA"));
+
+        QCOMPARE(APlusUploadDialog::sizeChartKeyForMarketplace(QStringLiteral("A2VIGQ35RCS4UG")), QStringLiteral("ae"));
+        QCOMPARE(APlusUploadDialog::sizeChartKeyForMarketplace(QStringLiteral("A17E79C6D8DWNP")), QStringLiteral("sa"));
+        QCOMPARE(APlusUploadDialog::faqLangKeyForMarketplace(QStringLiteral("A2VIGQ35RCS4UG")), QStringLiteral("en"));
+        QCOMPARE(APlusUploadDialog::faqLangKeyForMarketplace(QStringLiteral("A17E79C6D8DWNP")), QStringLiteral("sa"));
+
+        QCOMPARE(APlusBatchRefresher::sizeChartTitle(QStringLiteral("ar-SA")), QStringLiteral("جدول المقاسات"));
+        QCOMPARE(APlusBatchRefresher::apparelSlogan(QStringLiteral("ar-SA")), QStringLiteral("ارتقِ بحضورك"));
+        QCOMPARE(APlusBatchRefresher::sizeChartTitle(QStringLiteral("en-AE")), QStringLiteral("SIZE GUIDE"));
+        QCOMPARE(APlusBatchRefresher::apparelSlogan(QStringLiteral("en-AE")), QStringLiteral("RAISE YOUR AURA"));
+
+        const QJsonObject faqAr = APlusBatchRefresher::buildFaqModule(
+            QStringLiteral("س: كيف أختار المقاس؟\nج: اختاري مقاسك الأوروبي المعتاد."),
+            QStringLiteral("ar-SA"));
+        const QJsonObject stdText = faqAr.value(QStringLiteral("standardText")).toObject();
+        QCOMPARE(stdText.value(QStringLiteral("headline")).toObject().value(QStringLiteral("value")).toString(),
+                 QStringLiteral("الأسئلة الشائعة"));
+        const QString body0 = stdText.value(QStringLiteral("body")).toObject()
+                                  .value(QStringLiteral("textList")).toArray().first()
+                                  .toObject().value(QStringLiteral("value")).toString();
+        QVERIFY(body0.startsWith(QStringLiteral("كيف أختار المقاس؟")));
+        QVERIFY(!body0.contains(QStringLiteral("س:")));
+        QVERIFY(!body0.contains(QStringLiteral("ج:")));
+
+        // Verify women's shoe regeneration also writes Arabic size_chart_sa PNGs.
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QDir root(tmp.path());
+        const QDir sizing(root.filePath(QStringLiteral("sizing")));
+        QVERIFY(QDir().mkpath(sizing.absolutePath()));
+        createFixtureProduct(sizing, QStringLiteral("B0MENA00001-heels"), QStringLiteral("Shoes – Women"),
+                             QStringLiteral("2026-06-20T10:00:00"), QStringLiteral("B0MENA00001"),
+                             {QStringLiteral("B0MCH00001")}, {}, Qt::black);
+
+        FakeCatalogGateway catGw;
+        APlusCatalogProductInfo info;
+        info.ok = true;
+        info.parentAsin = QStringLiteral("B0MENA00001");
+        info.title = QStringLiteral("Women Heels");
+        info.activeMarketplaceIds = {QStringLiteral("A17E79C6D8DWNP"), QStringLiteral("A2VIGQ35RCS4UG")};
+        info.colorNames = {QStringLiteral("Black")};
+        info.colorToAsins.insert(QStringLiteral("black"), {QStringLiteral("B0MCH00001")});
+        info.asinToSize.insert(QStringLiteral("B0MCH00001"), QStringLiteral("37"));
+        catGw.byAsin[QStringLiteral("B0MENA00001")] = info;
+        APlusBatchRefresher refresher(root);
+        APlusBatchJournal journal;
+        APlusPlanOptions opts;
+        opts.limitFolders = 1;
+        runCoroSync(refresher.runPlan(&catGw, opts, &journal));
+
+        QVERIFY(QFileInfo::exists(sizing.filePath(QStringLiteral("B0MENA00001-heels/aplus/size_chart_sa/size_chart.png"))));
+        QVERIFY(QFileInfo::exists(sizing.filePath(QStringLiteral("B0MENA00001-heels/aplus/size_chart_sa/size_chart_mobile.png"))));
+        bool sawSaUnit = false, sawAeUnit = false;
+        for (const APlusBatchUnit &u : journal.units) {
+            if (u.marketplaceId == QLatin1String("A17E79C6D8DWNP")) {
+                sawSaUnit = true;
+                QCOMPARE(u.locale, QStringLiteral("ar-SA"));
+                QVERIFY(u.sizeChartPath.contains(QStringLiteral("size_chart_sa")));
+            }
+            if (u.marketplaceId == QLatin1String("A2VIGQ35RCS4UG")) {
+                sawAeUnit = true;
+                QCOMPARE(u.locale, QStringLiteral("en-AE"));
+            }
+        }
+        QVERIFY(sawSaUnit);
+        QVERIFY(sawAeUnit);
     }
 };
 

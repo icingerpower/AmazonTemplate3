@@ -30,9 +30,9 @@ const QList<QHash<QString, int>> FillerSize::CLOTHE_FEMALE_ADULT_SIZES = []() {
             , {"COM", 0}
             , {"CA", 0}
             , {"JP", 5}
-            , {"AE", 0}
+            , {"AE", 30}
             , {"MX", 0}
-            , {"SA", 0}
+            , {"SA", 30}
             , {"SG", 0}
         }}
     };
@@ -68,9 +68,9 @@ const QList<QHash<QString, int>> FillerSize::CLOTHE_MALE_ADULT_SIZES = []() {
             {"AU", eu - 10},
             {"COM", eu - 10}, // US
             {"CA", eu - 10},
-            {"AE", eu - 10},
+            {"AE", eu},
             {"MX", eu - 10},
-            {"SA", eu - 10},
+            {"SA", eu},
             {"SG", eu - 10}
         }}
     };
@@ -89,8 +89,8 @@ const QList<QHash<QString, int>> FillerSize::CLOTHE_MALE_ADULT_SIZES = []() {
 
 const QList<QHash<QString, double>> FillerSize::SHOE_FEMALE_ADULT_SIZES = []() {
     QList<QHash<QString, double>> _list_countryCode_size;
-    QSet<QString> groupEu{"FR", "BE", "ES", "IT", "DE", "NL", "SE", "PL", "TR"};
-    QSet<QString> groupUs{"COM", "CA", "SA", "SG", "AE"};
+    QSet<QString> groupEu{"FR", "BE", "ES", "IT", "DE", "NL", "SE", "PL", "TR", "AE", "SA"};
+    QSet<QString> groupUs{"COM", "CA", "SG"};
     QSet<QString> groupUk{"UK", "IE", "AU"};
     QSet<QString> groupJp{"JP", "MX"};
 
@@ -157,8 +157,8 @@ const QList<QHash<QString, double>> FillerSize::SHOE_FEMALE_ADULT_SIZES = []() {
 
 const QList<QHash<QString, double>> FillerSize::SHOE_MALE_ADULT_SIZES = []() {
     QList<QHash<QString, double>> _list_countryCode_size;
-    QSet<QString> groupEu{"FR","BE","ES","IT","DE","NL","SE","PL","TR"};
-    QSet<QString> groupUs{"COM","CA","SA","SG","AE"};
+    QSet<QString> groupEu{"FR","BE","ES","IT","DE","NL","SE","PL","TR","AE","SA"};
+    QSet<QString> groupUs{"COM","CA","SG"};
     QSet<QString> groupUk{"UK","IE","AU"};
     QSet<QString> groupJp{"JP", "MX"};
 

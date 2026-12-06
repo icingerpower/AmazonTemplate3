@@ -377,7 +377,7 @@ QString FillerTitle::_get_sizeCountry(
          {
              return "UK/AU";
          }
-         QSet<QString> euCountries{"FR", "TR", "BE", "IT", "ES", "DE", "PL", "NL", "SE", "IE"};
+         QSet<QString> euCountries{"FR", "TR", "BE", "IT", "ES", "DE", "PL", "NL", "SE", "IE", "AE", "SA"};
          if (euCountries.contains(countryCodeTo))
          {
              return "EU";
@@ -407,7 +407,7 @@ QString FillerTitle::_get_sizeCountry(
          {
              return "FR";
          }
-         QSet<QString> euCountries{"DE", "PL", "NL", "SE", "IE"};
+         QSet<QString> euCountries{"DE", "PL", "NL", "SE", "IE", "AE", "SA"};
          if (euCountries.contains(countryCodeTo))
          {
              return "EU";

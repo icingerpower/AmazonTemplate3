@@ -85,7 +85,9 @@ QString AmazonCatalogApi::endpointForMarketplace(const QString& marketplaceId)
         "A2NODRKZP88ZB9", // SE
         "A1C3SOZRARQ6R3", // PL
         "AMEN7PMS3EDWL",  // BE
-        "A28R8C7NBKEWEA"  // IE
+        "A28R8C7NBKEWEA", // IE
+        "A2VIGQ35RCS4UG", // AE (MENA under EU SP-API endpoint)
+        "A17E79C6D8DWNP"  // SA (MENA under EU SP-API endpoint)
     };
     static const QStringList naIds = {
         "ATVPDKIKX0DER",  // US
@@ -948,27 +950,58 @@ QCoro::Task<void> AmazonCatalogApi::fetchListingText(
         co_return;
 
     // "fr-FR" → "fr"; language_tag arrives as "fr_FR" or "fr-FR".
-    const QString lang = AmazonAplusApi::localeForMarketplace(marketplaceId).left(2);
+    // Bilingual marketplaces (AE: en_AE/ar_AE, SA: ar_SA/en_SA) prefer their primary
+    // language first, then fall back to their own marketplace country suffix so an
+    // English-only SA listing (en_SA) is still read without ever accepting foreign de_DE.
+    const QString locale = AmazonAplusApi::localeForMarketplace(marketplaceId);
+    const QString lang = locale.left(2);
+    const QString mktSuffix = locale.section(QLatin1Char('-'), 1, 1);
+    const bool isBilingualMena = (marketplaceId == QLatin1String("A17E79C6D8DWNP")
+                                  || marketplaceId == QLatin1String("A2VIGQ35RCS4UG"));
     const QJsonObject attrs = QJsonDocument::fromJson(data).object()
                                   .value(QStringLiteral("attributes")).toObject();
-    auto langMatches = [&lang](const QJsonObject &o) {
+    auto langMatchesPrimary = [&lang](const QJsonObject &o) {
         return o.value(QStringLiteral("language_tag")).toString()
             .startsWith(lang, Qt::CaseInsensitive);
+    };
+    auto langMatchesOwnMarket = [&mktSuffix](const QJsonObject &o) {
+        if (mktSuffix.isEmpty()) return false;
+        const QString tag = o.value(QStringLiteral("language_tag")).toString();
+        return tag.endsWith(QLatin1Char('_') + mktSuffix, Qt::CaseInsensitive)
+            || tag.endsWith(QLatin1Char('-') + mktSuffix, Qt::CaseInsensitive);
     };
 
     for (const QJsonValue &v : attrs.value(QStringLiteral("item_name")).toArray()) {
         const QJsonObject o = v.toObject();
         const QString val = o.value(QStringLiteral("value")).toString();
-        if (langMatches(o) && !val.isEmpty()) {
+        if (langMatchesPrimary(o) && !val.isEmpty()) {
             *title = val;
             break;
+        }
+    }
+    if (title->isEmpty() && isBilingualMena) {
+        for (const QJsonValue &v : attrs.value(QStringLiteral("item_name")).toArray()) {
+            const QJsonObject o = v.toObject();
+            const QString val = o.value(QStringLiteral("value")).toString();
+            if (langMatchesOwnMarket(o) && !val.isEmpty()) {
+                *title = val;
+                break;
+            }
         }
     }
     for (const QJsonValue &v : attrs.value(QStringLiteral("bullet_point")).toArray()) {
         const QJsonObject o = v.toObject();
         const QString val = o.value(QStringLiteral("value")).toString();
-        if (langMatches(o) && !val.isEmpty() && !bullets->contains(val))
+        if (langMatchesPrimary(o) && !val.isEmpty() && !bullets->contains(val))
             bullets->append(val);
+    }
+    if (bullets->isEmpty() && isBilingualMena) {
+        for (const QJsonValue &v : attrs.value(QStringLiteral("bullet_point")).toArray()) {
+            const QJsonObject o = v.toObject();
+            const QString val = o.value(QStringLiteral("value")).toString();
+            if (langMatchesOwnMarket(o) && !val.isEmpty() && !bullets->contains(val))
+                bullets->append(val);
+        }
     }
     co_return;
 }

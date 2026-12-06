@@ -331,6 +331,7 @@ void PaneWarnings::_populateMarketplaces()
     struct RegionInfo { AmazonMarketplace::Region region; QString label; };
     static const QList<RegionInfo> REGIONS = {
         { AmazonMarketplace::Region::Europe,       "Europe"        },
+        { AmazonMarketplace::Region::MiddleEast,   "Middle East"   },
         { AmazonMarketplace::Region::NorthAmerica, "North America" },
         { AmazonMarketplace::Region::Japan,        "Japan"         },
     };
