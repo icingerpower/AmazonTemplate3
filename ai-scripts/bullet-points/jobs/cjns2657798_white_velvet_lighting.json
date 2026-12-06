@@ -1,0 +1,185 @@
+{
+  "description": "Add lighting-condition color appearance note to bullet point 1 or 2 for CJNS2657798-White-Velvet (parent P-CJNS2657798-WHIBOOTS and sizes 34-48) across all marketplaces, AI cache, and 88-women-boots templates.",
+  "template_dir": "/home/cedric/Dropbox/freelancers/projects/amazon/product-pages-templates/88-women-boots",
+  "parent_sku": "P-CJNS2657798-WHIBOOTS",
+  "ini_variation_label": "Blanc",
+  "child_skus": [
+    "CJNS2657798-White-Velvet-34",
+    "CJNS2657798-White-Velvet-35",
+    "CJNS2657798-White-Velvet-36",
+    "CJNS2657798-White-Velvet-37",
+    "CJNS2657798-White-Velvet-38",
+    "CJNS2657798-White-Velvet-39",
+    "CJNS2657798-White-Velvet-40",
+    "CJNS2657798-White-Velvet-41",
+    "CJNS2657798-White-Velvet-42",
+    "CJNS2657798-White-Velvet-43",
+    "CJNS2657798-White-Velvet-44",
+    "CJNS2657798-White-Velvet-45",
+    "CJNS2657798-White-Velvet-46",
+    "CJNS2657798-White-Velvet-47",
+    "CJNS2657798-White-Velvet-48"
+  ],
+  "marketplaces": [
+    "UK", "DE", "FR", "ES", "IT", "NL", "SE", "PL", "BE", "IE", "TR",
+    "US", "CA", "MX",
+    "JP"
+  ],
+  "seller_id_overrides": {},
+  "verify_substrings": {
+    "EN": "lighting conditions",
+    "DE": "Lichtverhältnissen",
+    "ES": "condiciones de iluminación",
+    "FR": "conditions d’éclairage",
+    "IT": "condizioni di illuminazione",
+    "JP": "照明環境",
+    "NL": "lichtomstandigheden",
+    "PL": "warunków oświetleniowych",
+    "SE": "ljusförhållandena",
+    "TR": "ışık koşullarına"
+  },
+  "child_bullets": {
+    "EN": [
+      "👢 Elevate day-to-night outfits—these women’s ankle boots pair easily with jeans, dresses, or office looks for dinners, events, and everyday wear.",
+      "✨ Glossy faux leather (simili cuir) upper in an off-white/ivory solid color delivers a polished, patent-like finish with a smooth, clean silhouette (please note that the color appearance may vary slightly depending on lighting conditions).",
+      "🧵 Defined stitched seam lines along the sides and around the upper add structure and a refined look without extra straps, buckles, or logos.",
+      "🔒 Front-facing zipper closure provides quick on/off convenience and a secure feel; light beige/cream zipper tape with metallic pull hardware.",
+      "🖤 Pointed/almond-point toe with a thin black outsole edge and a tall matte-black block heel for a bold contrast and modern ankle-boot profile."
+    ],
+    "DE": [
+      "👢 Stilvoll für Alltag & Abend: Damen-Ankle-Boots in edlem Off-White/Ivory – ideal zu Jeans, Kleid oder Business-Look und passend für viele Anlässe (Hinweis: Die Farbwirkung kann je nach Lichtverhältnissen leicht variieren).",
+      "✨ Glänzendes Finish: Obermaterial aus Simili cuir (Kunstleder) mit patentähnlichem Glanz für einen modernen, gepflegten Look.",
+      "🔒 Einfaches An- und Ausziehen: Front-Reißverschluss über dem Spann – schneller Einstieg ohne Schnürsenkel oder zusätzliche Riemen.",
+      "⬛ Markanter Absatz: Hoher, breiter Blockabsatz in mattem Schwarz mit schmal sichtbarer schwarzer Laufsohlenkante vorn – setzt einen klaren Kontrast.",
+      "🧼 Pflegeleicht & cleanes Design: Glatte Oberfläche mit sichtbaren Nahtlinien; ohne Logos, Schnallen oder Deko – lässt sich leicht abwischen und vielseitig kombinieren."
+    ],
+    "ES": [
+      "✨ Botines tobilleros para mujer, ideales para looks de oficina, salidas y ocasiones especiales; color marfil liso fácil de combinar con jeans, vestidos o pantalón de vestir (la apariencia del color puede variar ligeramente según las condiciones de iluminación).",
+      "👢 Material exterior de simili cuir con acabado brillante tipo charol: aporta un estilo pulido y llamativo manteniendo un aspecto uniforme y elegante.",
+      "🔒 Cierre con cremallera frontal vertical: facilita poner y quitar la bota rápidamente y aporta un detalle moderno en el empeine.",
+      "🖤 Tacón de bloque alto en color negro con suela negra visible en la punta: contraste sofisticado y diseño estable gracias a la forma ancha del tacón.",
+      "🧵 Costuras visibles y silueta tobillera con puntera almendrada/ligeramente puntiaguda: líneas definidas para un look estilizado; limpiar con un paño suave para mantener el brillo."
+    ],
+    "FR": [
+      "👢 Pour vos sorties, soirées, bureau ou événements : bottines femme adulte à la cheville, coloris ivoire/off-white (la nuance de la couleur peut légèrement varier selon les conditions d’éclairage), au style épuré qui se marie facilement avec une tenue habillée ou casual.",
+      "✨ Simili cuir à finition brillante type verni : surface lisse et uniforme avec lignes de coutures apparentes sur les côtés et autour de la tige pour une allure soignée.",
+      "🔒 Fermeture zippée sur l’avant : zip vertical pratique pour enfiler et retirer la botte, avec détails métalliques visibles et ruban de zip beige/crème assorti.",
+      "⬛ Talon bloc haut noir mat : apporte de la présence et une silhouette élancée, avec semelle extérieure noire visible au niveau de la pointe.",
+      "🧽 Entretien facile : se nettoie simplement avec un chiffon doux légèrement humide ; éviter les produits abrasifs pour préserver la brillance du simili cuir."
+    ],
+    "IT": [
+      "👢 Stivali alla caviglia da donna perfetti per ufficio, uscite serali e occasioni speciali: look elegante in color avorio/off-white con finitura lucida effetto vernice (la resa del colore può variare leggermente in base alle condizioni di illuminazione).",
+      "✨ Tomaia in simili cuir (finta pelle) con superficie liscia e cuciture a vista sui lati e lungo la parte superiore per un design pulito e strutturato",
+      "🔒 Chiusura con zip frontale verticale: pratica da indossare e togliere, con tirazip e dettagli metallici e nastro zip in tonalità crema",
+      "👠 Tacco alto a blocco in nero opaco con bordo suola nero visibile in punta: stabilità e contrasto moderno per slanciare la silhouette",
+      "🖤 Punta a mandorla/affusolata e taglio ankle-height con apertura superiore leggermente squadrata: stile minimal senza lacci, fibbie o decorazioni"
+    ],
+    "JP": [
+      "👢通勤・お出かけ・ディナーなど、大人のきれいめコーデに合わせやすいレディース用アンクルブーツ。オフホワイト/アイボリーの単色で上品な印象です（※光の当たり方や照明環境により、実際の色味の見え方が異なる場合があります）。",
+      "✨光沢のあるエナメル調のフェイクレザー（合成皮革）を使用。なめらかな表面とサイド/アッパー周りのステッチラインが、シンプルながら洗練された雰囲気を演出します。",
+      "🔒フロントジッパー仕様で、着脱をスムーズに。ジッパーテープは淡いベージュ/クリーム系で、金属調の引き手・金具がアクセントになります。",
+      "🖤マットブラックの太めブロックヒールで、見た目にメリハリをプラス。つま先はポインテッド～アーモンド寄りのシャープな形で、足元をすっきり見せます。",
+      "🧼お手入れは表面の汚れをやさしく拭き取るのがおすすめ。装飾のないミニマルデザイン（レース・バックル・ロゴなし）なので、幅広いスタイルに合わせやすい一足です。"
+    ],
+    "NL": [
+      "👢 Stijlvol voor werk, diner of een avondje uit: enkellaarsjes voor dames met een elegante off-white/ivory kleur en glanzende, lakachtige afwerking (let op: de kleurweergave kan licht variëren afhankelijk van de lichtomstandigheden).",
+      "✨ Materiaal & look: gemaakt van simili cuir (kunstleer) met een glad oppervlak en zichtbare stiknaden langs de zijkanten en rond het bovenwerk voor een nette, verzorgde uitstraling.",
+      "🔒 Makkelijk aan en uit: verticale rits aan de voorkant van de schacht met licht beige/cream ritsband en metalen ritsdetail, ideaal wanneer je snel wilt wisselen.",
+      "🖤 Stabiliteit & vorm: enkellange pasvorm met rechte, licht vierkante schachtopening, puntige/almond-toe en een hoge, stevige blokhak in matzwart met een dunne zwarte rand van de zool zichtbaar bij de neus.",
+      "🧽 Onderhoudsvriendelijk: het gladde kunstleren oppervlak is eenvoudig af te nemen; let op dat er geen veters, gespen of extra banden aanwezig zijn—een clean, minimalistisch design."
+    ],
+    "PL": [
+      "👠 Eleganckie botki damskie za kostkę na wyjścia i na co dzień – gładki, jednolity kolor ecru/ivory z połyskiem w stylu lakierowanym pasuje do sukienek, spodni i stylizacji biurowych (wygląd koloru może się nieznacznie różnić w zależności od warunków oświetleniowych).",
+      "⚡ Wygodne zakładanie dzięki zapięciu na suwak z przodu (pionowo od góry cholewki w stronę podbicia) – bez sznurowadeł, klamer i zbędnych elementów",
+      "✨ Materiał wierzchni: simili cuir (skóra ekologiczna) z błyszczącym wykończeniem; widoczne przeszycia i linie szwów podkreślają kształt i staranne wykonanie",
+      "🖤 Stabilny, wysoki obcas typu klocek w kolorze czarnym oraz czarna krawędź podeszwy przy nosku – efektowny kontrast i pewniejsze oparcie niż przy cienkich szpilkach",
+      "🧼 Prosta pielęgnacja: gładką powierzchnię z ekoskóry można łatwo przetrzeć miękką ściereczką; fason z migdałowo-szpiczastym noskiem i prostą górną krawędzią cholewki optycznie wysmukla stopę"
+    ],
+    "SE": [
+      "✨ Stilsäkra ankelboots för kvinnor – perfekta för vardag, kontor och utekvällar när du vill ha en elegant look",
+      "👢 Blank finish i simili cuir (faux leather) i off-white/ivory med synliga sömmar för en ren, dressad känsla (observera att färgupplevelsen kan variera något beroende på ljusförhållandena).",
+      "⚡ Praktisk dragkedja framtill som gör dem enkla att ta av och på; metallfärgad dragare och ljus dragkedjetejp",
+      "🖤 Stabil, hög blockklack i matt svart och tunn svart sula framtill – ger en tydlig kontrast och ett uppklätt intryck",
+      "🧽 Skötsel: torka av den släta ytan med en mjuk, lätt fuktad trasa; undvik starka rengöringsmedel för att bevara glansen"
+    ],
+    "TR": [
+      "👢 Günlük şehir stilinden akşam davetlerine kadar şık kombinler için tasarlanmış kadın yetişkin bilek bot; düz, sade off-white/ivory rengiyle birçok kıyafetle kolayca uyum sağlar (rengin görünümü ışık koşullarına bağlı olarak hafif farklılık gösterebilir).",
+      "✨ Simili cuir (suni deri) dış yüzey ve parlak/patent görünümlü pürüzsüz bitiş; yanlar ve üst çevresindeki dikiş hatlarıyla temiz ve modern bir görünüm sunar.",
+      "🔒 Önden dikey fermuar kapama; açıp kapaması pratiktir ve ayakkabıyı giyip çıkarmayı kolaylaştırır (bağcık, toka veya ekstra kayış yoktur).",
+      "⬛ Mat siyah kalın blok topuk ve burun çevresinde ince siyah dış taban çizgisi; sivri/almond-sivri burun formu ile zarif bir siluet oluşturur.",
+      "🧼 Bakım önerisi: Parlak suni deri yüzeyi yumuşak, hafif nemli bir bezle silerek temizleyin; daha uzun ömür için aşındırıcı temizleyicilerden kaçının."
+    ]
+  },
+  "parent_bullets": {
+    "EN": [
+      "👢 Chic ankle-boot style for women—an easy match for office looks, dinners out, and dressy everyday outfits with its clean, solid ivory/off-white finish (note: color appearance may vary slightly depending on lighting conditions).",
+      "✨ Glossy faux-leather (simili cuir) upper with a patent-like shine and smooth surface; stitched seam lines add a tailored, structured look",
+      "🔒 Front-facing zipper closure for quick on/off and a sleek profile; light beige/cream zipper tape with metallic-looking pull and top hardware",
+      "⬛ Pointed/almond-point toe with a thin black outsole edge for contrast; ankle-height silhouette with a straight, slightly squared top opening",
+      "🧽 Tall, thick matte-black block heel for a bold, modern stance; care: wipe clean with a soft, slightly damp cloth to maintain the glossy finish"
+    ],
+    "DE": [
+      "👢 Stil für viele Anlässe: Elegante Damen-Stiefeletten in Knöchelhöhe – passend für Büro, Dinner, Events oder als modisches Statement im Alltag.",
+      "✨ Glänzendes Finish: Aus Kunstleder (Faux Leather/Simili cuir) mit lackähnlicher, glatter Oberfläche in Off-White/Elfenbein für einen edlen Look (Hinweis: Die Farbwirkung kann je nach Lichtverhältnissen leicht variieren).",
+      "🔒 Schnell an- und auszuziehen: Frontreißverschluss (vertikal) mit hellbeigem/cremefarbenem Reißverschlussband und metallischem Zipper für komfortables Handling.",
+      "🖤 Markante Silhouette: Spitz zulaufende, mandelförmige Zehenpartie mit sichtbar schwarzer Laufsohlenkante und hohem, stabilem Blockabsatz in Mattschwarz.",
+      "🧵 Cleanes Design: Dezente, sichtbare Ziernähte an den Seiten/um den Schaft; ohne Schnürung, Schnallen, Riemen oder Logos – leicht zu kombinieren und pflegeleicht durch abwischbares Material."
+    ],
+    "ES": [
+      "👢 Botines tobilleros para mujer ideales para looks de diario, oficina o salidas: color marfil/off‑white fácil de combinar y acabado brillante tipo charol para un toque elegante (la apariencia del color puede variar ligeramente según las condiciones de iluminación).",
+      "✨ Material de polipiel (simili cuir) con superficie lisa: diseño minimalista sin cordones, hebillas ni adornos, con costuras visibles en los laterales y en la parte superior.",
+      "🔒 Cierre de cremallera frontal vertical: apertura/cierre rápido y práctico; cinta de la cremallera en tono crema y tirador con herrajes metálicos.",
+      "🖤 Tacón alto y ancho tipo bloque en negro mate: aporta una estética moderna y una base visualmente sólida; suela con borde negro visible en la puntera.",
+      "🧼 Puntera almendrada/ligeramente puntiaguda y caña a la altura del tobillo: silueta estilizada; para el cuidado, limpiar con un paño suave para mantener el acabado brillante."
+    ],
+    "FR": [
+      "👢 Idéales au quotidien comme en soirée : bottines femme à hauteur cheville, couleur ivoire/off-white unie (la nuance de la couleur peut légèrement varier selon les conditions d’éclairage), faciles à associer avec jeans, robe ou tailleur.",
+      "✨ Look brillant effet vernis : simili cuir à finition glossy pour un style chic et moderne, avec surface lisse et coutures apparentes sur les côtés et le dessus.",
+      "🔒 Enfilage rapide : fermeture zippée frontale verticale (ruban beige/crème, tirette et pièce supérieure métalliques) pour ouvrir/fermer facilement sans lacets ni boucles.",
+      "⬛ Stabilité et silhouette : talon bloc haut noir mat pour une allure élancée, avec bord de semelle extérieure noir visible à l’avant.",
+      "🧼 Entretien simple : matière synthétique lisse généralement facile à essuyer ; pour préserver la brillance, nettoyer avec un chiffon doux légèrement humide et éviter les produits abrasifs."
+    ],
+    "IT": [
+      "✨ Stivaletti alla caviglia da donna dal look elegante: colore avorio/off‑white e finitura lucida effetto vernice, ideali per outfit da sera, ufficio o occasioni speciali (la resa del colore può variare leggermente in base alle condizioni di illuminazione).",
+      "👢 Chiusura pratica con zip frontale verticale: si indossano e si sfilano rapidamente, senza lacci o fibbie",
+      "🖤 Tacco alto a blocco in nero opaco: profilo deciso e moderno, con suola nera visibile sul bordo della punta",
+      "🤍 Linea pulita e curata: cuciture a vista sui lati e intorno alla tomaia, senza loghi o decorazioni per un’estetica minimal e versatile",
+      "🧼 Materiale in similpelle: superficie liscia e lucida; per la cura si consiglia di pulire con un panno morbido per mantenere la finitura brillante"
+    ],
+    "JP": [
+      "✨きれいめコーデからお出かけまで活躍：大人女性向けのアンクル丈ブーツ。オフホワイト／アイボリーの単色で、幅広いスタイルに合わせやすいデザインです（※光の当たり方や照明環境により、実際の色味の見え方が異なる場合があります）。",
+      "👢素材と質感：フェイクレザー（合成皮革）に、パテントのような光沢感のある仕上げ。滑らかな表面とサイド・甲周りのステッチラインが特徴です。",
+      "🔒着脱しやすいフロントジップ：履き口から甲に向かって縦に走るファスナー仕様。金属調の引き手＆上部金具で、シンプルながら引き締まった印象に。",
+      "🖤シルエット＆ヒール：つま先はポインテッド～アーモンド寄りの形状。マットブラックの太めブロックヒールと、つま先周りに見える薄いブラックのアウトソール縁がアクセントになります。",
+      "🧽お手入れと注意点：装飾（レース・バックル・ストラップ・ロゴ等）のないミニマルデザイン。光沢のある表面は汚れが付いたら柔らかい布でやさしく拭き取るのがおすすめです。"
+    ],
+    "NL": [
+      "👢 Stijlvol voor elke gelegenheid: deze enkellaarsjes voor volwassen vrouwen geven je outfit direct een moderne look—geschikt voor werk, diner, een avondje uit of alledaags gebruik.",
+      "✨ Glanzende faux leather (simili cuir): uitgevoerd in effen off-white/ivoor met een patent-achtige glans en een strak, glad oppervlak voor een opvallende, verzorgde uitstraling (let op: de kleurweergave kan licht variëren afhankelijk van de lichtomstandigheden).",
+      "🔒 Gemakkelijk aan- en uittrekken: verticale rits aan de voorkant van de schacht (met licht beige/cream ritsband en metallic details) voor snelle sluiting zonder veters of gespen.",
+      "🖤 Comfortabele stabiliteit: hoge, stevige blokhak in mat zwart met een slanke zwarte zoolrand bij de neus—gemaakt om je look extra lengte te geven met een stabiele basis.",
+      "🧽 Verzorging & aandachtspunt: zichtbare stiknaden langs de zijkanten en rondom de upper; reinig het gladde, glanzende oppervlak met een zachte, licht vochtige doek en vermijd schurende middelen om de finish mooi te houden."
+    ],
+    "PL": [
+      "✨ Stylowe botki damskie do kostki – świetne na co dzień, do biura i na wieczorne wyjścia; jednolity kolor ecru/ivory z połyskującym, lakierowanym efektem łatwo podkreśla każdą stylizację (wygląd koloru może się nieznacznie różnić w zależności od warunków oświetleniowych).",
+      "👢 Wygodne zakładanie dzięki zamkowi z przodu – pionowy zamek ułatwia szybkie wkładanie i zdejmowanie bez sznurowadeł, klamer czy pasków.",
+      "🖤 Stabilny, wysoki obcas typu słupek – masywniejsza konstrukcja w matowej czerni oraz cienka czarna krawędź podeszwy przy nosku dodają charakteru i pewności kroku.",
+      "🤍 Materiał: skóra ekologiczna (faux leather) – gładka powierzchnia z widocznymi przeszyciami po bokach i wokół cholewki; bez logo i zbędnych ozdób dla minimalistycznego looku.",
+      "🧼 Prosta pielęgnacja – połyskującą powierzchnię z ekoskóry czyść miękką, lekko wilgotną ściereczką; zestaw zawiera 1 parę botków damskich."
+    ],
+    "SE": [
+      "👢 Eleganta ankelboots för dam – passar lika bra till kontor, middag och fest som till en uppklädd vardagslook med jeans eller klänning.",
+      "✨ Glansig faux leather (simililäder) i off-white/ivory – slät, patent-liknande finish med synliga sömmar för ett stilrent och genomarbetat intryck (observera att färgupplevelsen kan variera något beroende på ljusförhållandena).",
+      "🔒 Smidig dragkedja framtill – vertikal zip från överkant mot vristen gör dem enkla att ta på och av utan snörning eller spännen.",
+      "⬛ Stabil blockklack i matt svart – hög, kraftig klack med svart yttersula som ramar in tån och ger en tydlig kontrast till den ljusa ovandelen.",
+      "👣 Form & siluett – ankellång modell med rak, lätt fyrkantig öppning och spetsig/mandelspetsad tå; minimalistisk design utan logotyper eller extra dekorationer för enkel matchning."
+    ],
+    "TR": [
+      "👢 Günlük kullanım, şehir stiliniz ve akşam davetleri için ideal: Parlak, rugan görünümlü simili deri yüzeyi ve fildişi/off-white rengiyle kombinlerinize modern bir dokunuş katar (rengin görünümü ışık koşullarına bağlı olarak hafif farklılık gösterebilir).",
+      "✨ Kolay giyim/çıkarma: Ön yüzde dikey fermuar kapama sayesinde pratik kullanım sunar; metal görünümlü fermuar detayı şık bir görünüm sağlar.",
+      "🖤 Dengeli ve iddialı duruş: Mat siyah, kalın blok topuk tasarımı hem güçlü bir siluet hem de stabil basış hissi hedefler; burun kısmı sivri/almond formdadır.",
+      "🧵 Temiz ve sade tasarım: Dış yüzeyde belirgin dikiş hatlarıyla yapılandırılmış görünüm; bağcık, toka, kayış veya logo bulunmayan minimalist stil.",
+      "🧼 Bakım ve kullanım notu: Simili deri/parlak yüzeyin görünümünü korumak için yumuşak, hafif nemli bir bezle silerek temizleyin; aşındırıcı temizleyicilerden kaçının (pakete 1 çift kadın bilek bot dahildir)."
+    ]
+  }
+}
