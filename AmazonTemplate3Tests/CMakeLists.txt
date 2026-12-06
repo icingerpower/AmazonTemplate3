@@ -211,3 +211,22 @@ target_link_libraries(APlusBatchRefresherTests PRIVATE AmazonTemplate3Lib_Tests 
 add_test(NAME APlusBatchRefresherTests COMMAND APlusBatchRefresherTests)
 set_tests_properties(APlusBatchRefresherTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
 
+add_executable(ProductSuggestionTests tst_productsuggestions.cpp
+    ../AmazonTemplate3/gui/DialogSuggestProducts.h
+    ../AmazonTemplate3/gui/DialogSuggestProducts.cpp
+    ../AmazonTemplate3/gui/panes/PaneMarketplaces.h
+    ../AmazonTemplate3/gui/panes/PaneMarketplaces.cpp
+    ../AmazonTemplate3/gui/panes/PaneMarketplaces.ui
+    ../../common/workingdirectory/WorkingDirectoryManager.cpp)
+target_include_directories(ProductSuggestionTests PRIVATE
+    ../AmazonTemplate3
+    ../AmazonTemplate3/gui
+    ../AmazonTemplate3/gui/panes
+    ../AmazonTemplate3Lib
+    ../AmazonTemplate3Lib/marketplaces
+    ../../common)
+target_link_libraries(ProductSuggestionTests PRIVATE AmazonTemplate3Lib_Tests Qt6::Test Qt6::Widgets Qt6::Network QCoro6::Core)
+add_test(NAME ProductSuggestionTests COMMAND ProductSuggestionTests)
+set_tests_properties(ProductSuggestionTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
+
+

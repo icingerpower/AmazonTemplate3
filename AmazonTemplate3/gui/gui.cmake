@@ -91,4 +91,6 @@ SET(GUI_FILES
     ${CMAKE_CURRENT_LIST_DIR}/DialogTemuCreateProduct.cpp
     ${CMAKE_CURRENT_LIST_DIR}/DialogKeywordTemplates.h
     ${CMAKE_CURRENT_LIST_DIR}/DialogKeywordTemplates.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/DialogSuggestProducts.h
+    ${CMAKE_CURRENT_LIST_DIR}/DialogSuggestProducts.cpp
 )

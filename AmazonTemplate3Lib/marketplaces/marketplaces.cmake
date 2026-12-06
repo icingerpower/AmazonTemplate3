@@ -19,4 +19,10 @@ set(MARKETPLACE_FILES
     ${CMAKE_CURRENT_LIST_DIR}/TableMarketplaceProducts.cpp
     ${CMAKE_CURRENT_LIST_DIR}/TableMarketplaceOrders.h
     ${CMAKE_CURRENT_LIST_DIR}/TableMarketplaceOrders.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/ProductSuggestionEngine.h
+    ${CMAKE_CURRENT_LIST_DIR}/ProductSuggestionEngine.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/TableSuggestedProducts.h
+    ${CMAKE_CURRENT_LIST_DIR}/TableSuggestedProducts.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/MarketplaceInventoryCache.h
+    ${CMAKE_CURRENT_LIST_DIR}/MarketplaceInventoryCache.cpp
 )

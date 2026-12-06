@@ -23,6 +23,10 @@ public:
     virtual QString id()            const = 0; // unique, e.g. "temu_FR_Icinger"
     virtual QString displayName()   const = 0; // e.g. "Temu FR – Icinger"
     virtual QString countryCode()   const = 0; // e.g. "FR"
+    // Platform-level identifier and display name shared across stores of the
+    // same marketplace (e.g. "temu" / "Temu", "tiktok_shop" / "TikTok Shop").
+    virtual QString platformId()          const { return orderIdPrefix(); }
+    virtual QString platformDisplayName() const { return displayName(); }
     // Prefix of fulfillment order ids created from this marketplace's orders:
     // fulfillmentOrderId = orderIdPrefix() + "-" + MarketOrder::orderId.
     virtual QString orderIdPrefix() const = 0; // e.g. "temu"

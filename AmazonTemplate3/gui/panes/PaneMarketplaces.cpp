@@ -7,8 +7,10 @@
 #include "AbstractTargetMarketplace.h"
 #include "AbstractTargetMarketplaceFactory.h"
 #include "MarketplaceTypes.h"
+#include "MarketplaceInventoryCache.h"
 #include "TableMarketplaceProducts.h"
 #include "TableMarketplaceOrders.h"
+#include "../DialogSuggestProducts.h"
 
 #include <QDateTime>
 #include <QDialog>
@@ -44,10 +46,13 @@
 // are re-fetched on the next Load).
 // ---------------------------------------------------------------------------
 
-static void saveAmazonCache(const QList<StockRecord> &records, const QHash<QString, int> &sales)
+static void saveAmazonCache(const QList<StockRecord> &records,
+                            const QHash<QString, int> &sales,
+                            bool fullSourceInventory = true)
 {
     auto s = WorkingDirectoryManager::instance()->settings();
     s->setValue(QStringLiteral("AmazonCache/timestamp"), QDateTime::currentDateTimeUtc().toSecsSinceEpoch());
+    s->setValue(QStringLiteral("AmazonCache/fullSourceInventory"), fullSourceInventory);
 
     QJsonArray invArray;
     for (const auto &item : records) {
@@ -73,6 +78,11 @@ static bool loadAmazonCache(QList<StockRecord> *recordsOut, QHash<QString, int> 
 {
     auto s = WorkingDirectoryManager::instance()->settings();
     if (!s->contains(QStringLiteral("AmazonCache/timestamp"))) {
+        return false;
+    }
+    // Require the full-source-inventory marker so legacy partial caches (which
+    // only stored target-marketplace SKUs) are refreshed once on Load.
+    if (!s->value(QStringLiteral("AmazonCache/fullSourceInventory"), false).toBool()) {
         return false;
     }
 
@@ -156,6 +166,9 @@ PaneMarketplaces::PaneMarketplaces(QWidget *parent)
     connect(ui->spinBoxPercentageToTargetMkt, &QSpinBox::valueChanged, this, onSyncParamChanged);
     connect(ui->spinBoxMinDays, &QSpinBox::valueChanged, this, onSyncParamChanged);
 
+    connect(ui->buttonLoadCache, &QPushButton::clicked,
+            this, &PaneMarketplaces::_onLoadCache);
+
     connect(ui->buttonLoad, &QPushButton::clicked, this, [this]() {
         m_loadTask = _onLoad();
     });
@@ -180,13 +193,24 @@ PaneMarketplaces::PaneMarketplaces(QWidget *parent)
     connect(ui->buttonClearCache, &QPushButton::clicked, this, [this]() {
         auto s = WorkingDirectoryManager::instance()->settings();
         s->remove(QStringLiteral("AmazonCache/timestamp"));
+        s->remove(QStringLiteral("AmazonCache/fullSourceInventory"));
         s->remove(QStringLiteral("AmazonCache/inventory"));
         s->remove(QStringLiteral("AmazonCache/sales"));
+        MarketplaceInventoryCache::clear(WorkingDirectoryManager::instance()->workingDir());
+        _refreshLoadCacheButton();
         QMessageBox::information(this, tr("Cache Cleared"), tr("Amazon data cache has been successfully cleared."));
     });
 
     connect(ui->buttonViewRedOnly, &QPushButton::toggled,
             this, &PaneMarketplaces::_applyRedOnlyFilter);
+
+    ui->buttonSuggestProducts->setEnabled(false);
+    _refreshLoadCacheButton();
+    _refreshLatestSuggestionsButton();
+    connect(ui->buttonSuggestProducts, &QPushButton::clicked,
+            this, &PaneMarketplaces::_onSuggestProducts);
+    connect(ui->buttonViewLatestSuggestions, &QPushButton::clicked,
+            this, &PaneMarketplaces::_onViewLatestSuggestions);
 
     // Right-click a product row: invalidate the Amazon cache for that SKU only,
     // so the next Load re-fetches it while the rest stays cached.
@@ -229,6 +253,21 @@ void PaneMarketplaces::_invalidateAmazonCacheForSku(const QString &sku)
     s->setValue(QStringLiteral("AmazonCache/sales"),
                 QString::fromUtf8(QJsonDocument(sales).toJson(QJsonDocument::Compact)));
 
+    // Keep the offline Load-cache snapshot consistent with the invalidated SKU.
+    const QDir workDir = WorkingDirectoryManager::instance()->workingDir();
+    MarketplaceInventorySnapshot snap;
+    if (MarketplaceInventoryCache::load(workDir, &snap)) {
+        snap.sourceInventory.removeIf([&sku](const StockRecord &rec) {
+            return rec.sku.compare(sku, Qt::CaseInsensitive) == 0;
+        });
+        const QStringList salesKeys = snap.sourceSales90dBySku.keys();
+        for (const QString &k : salesKeys) {
+            if (k.compare(sku, Qt::CaseInsensitive) == 0)
+                snap.sourceSales90dBySku.remove(k);
+        }
+        MarketplaceInventoryCache::save(workDir, snap);
+    }
+
     QMessageBox::information(this, tr("Cache invalidated"),
         tr("Amazon cache invalidated for \"%1\".\nClick Load to re-fetch it (other SKUs stay cached).")
             .arg(sku));
@@ -244,6 +283,8 @@ PaneMarketplaces::~PaneMarketplaces()
 void PaneMarketplaces::showEvent(QShowEvent *event)
 {
     QWidget::showEvent(event);
+    _refreshLoadCacheButton();
+    _refreshLatestSuggestionsButton();
     if (m_progressDlg)
         m_progressDlg->show();
 }
@@ -401,9 +442,136 @@ void PaneMarketplaces::_applyLocalProductNames()
     }
 }
 
+void PaneMarketplaces::_refreshLoadCacheButton()
+{
+    const QDir workDir = WorkingDirectoryManager::instance()->workingDir();
+    const bool hasCache = MarketplaceInventoryCache::hasCache(workDir);
+    ui->buttonLoadCache->setEnabled(hasCache);
+    if (hasCache) {
+        const QDateTime ts = MarketplaceInventoryCache::savedAtUtc(workDir);
+        if (ts.isValid()) {
+            ui->buttonLoadCache->setToolTip(
+                tr("Load the last cached marketplace and source inventory without API calls\n"
+                   "Last saved: %1")
+                    .arg(ts.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm"))));
+        } else {
+            ui->buttonLoadCache->setToolTip(
+                tr("Load the last cached marketplace and source inventory without API calls"));
+        }
+    } else {
+        ui->buttonLoadCache->setToolTip(
+            tr("No cached inventory yet — click Load first to populate the cache"));
+    }
+}
+
+void PaneMarketplaces::_refreshLatestSuggestionsButton()
+{
+    const QDir workDir = WorkingDirectoryManager::instance()->workingDir();
+    ui->buttonViewLatestSuggestions->setEnabled(
+        ProductSuggestionEngine::hasSavedSnapshot(workDir));
+}
+
+void PaneMarketplaces::_onLoadCache()
+{
+    const QDir workDir = WorkingDirectoryManager::instance()->workingDir();
+    MarketplaceInventorySnapshot snap;
+    QString error;
+    if (!MarketplaceInventoryCache::load(workDir, &snap, &error)) {
+        _refreshLoadCacheButton();
+        QMessageBox::warning(
+            this, tr("Load cache"),
+            tr("Could not load cached inventory:\n%1").arg(error));
+        return;
+    }
+
+    QList<TableMarketplaceProducts::MarketplaceStore> stores;
+    QMap<QString, QString> skuByLower;
+    stores.reserve(snap.stores.size());
+    for (const CachedStoreSnapshot &st : snap.stores) {
+        stores.append({st.storeId, st.storeLabel});
+        for (auto it = st.qtyBySku.constBegin(); it != st.qtyBySku.constEnd(); ++it) {
+            const QString lower = it.key().toLower();
+            if (!skuByLower.contains(lower))
+                skuByLower.insert(lower, it.key());
+        }
+    }
+
+    const QStringList allSkus = skuByLower.values();
+    delete m_model;
+    m_model = new TableMarketplaceProducts(allSkus, stores, this);
+    m_model->setSyncParams(ui->spinBoxPercentageToTargetMkt->value(),
+                           ui->spinBoxMaxTarget->value(),
+                           ui->spinBoxMinDays->value());
+    connect(m_model, &QAbstractItemModel::dataChanged,
+            this, &PaneMarketplaces::_applyRedOnlyFilter);
+    connect(m_model, &QAbstractItemModel::modelReset,
+            this, &PaneMarketplaces::_applyRedOnlyFilter);
+    ui->tableViewProducts->setModel(m_model);
+
+    for (const CachedStoreSnapshot &st : snap.stores) {
+        m_model->applyStoreInventory(st.storeId, st.qtyBySku);
+        if (!st.sales90dBySku.isEmpty())
+            m_model->applyStoreSales(st.storeId, st.sales90dBySku);
+        if (!st.productNamesBySku.isEmpty())
+            m_model->applyProductNames(st.productNamesBySku, st.countryCode);
+    }
+
+    m_model->applyInventory(snap.sourceInventory);
+    for (auto it = snap.sourceSales90dBySku.constBegin();
+         it != snap.sourceSales90dBySku.constEnd(); ++it) {
+        if (it.value() >= 0)
+            m_model->applySales(it.key(), it.value());
+    }
+
+    _applyLocalProductNames();
+    _applyRedOnlyFilter();
+
+    m_sourceInventory = snap.sourceInventory;
+    m_targetPlatformInventories = MarketplaceInventoryCache::buildTargetPlatforms(snap.stores);
+    ui->buttonSuggestProducts->setEnabled(!m_sourceInventory.isEmpty());
+}
+
+void PaneMarketplaces::_onSuggestProducts()
+{
+    if (m_sourceInventory.isEmpty()) {
+        QMessageBox::information(
+            this, tr("Inventory not retrieved"),
+            tr("Please click Load first to retrieve inventory."));
+        return;
+    }
+
+    DialogSuggestProducts dlg(WorkingDirectoryManager::instance()->workingDir(),
+                              m_sourceInventory,
+                              m_targetPlatformInventories,
+                              this);
+    connect(&dlg, &DialogSuggestProducts::resultsSaved,
+            this, &PaneMarketplaces::_refreshLatestSuggestionsButton);
+    dlg.exec();
+}
+
+void PaneMarketplaces::_onViewLatestSuggestions()
+{
+    const QDir workDir = WorkingDirectoryManager::instance()->workingDir();
+    SavedSuggestionSnapshot snap;
+    QString error;
+    if (!ProductSuggestionEngine::loadSnapshot(workDir, &snap, &error)) {
+        _refreshLatestSuggestionsButton();
+        QMessageBox::warning(
+            this, tr("View latest results"),
+            tr("Could not load saved suggestion results:\n%1").arg(error));
+        return;
+    }
+
+    DialogSuggestProducts dlg(workDir, snap, this);
+    dlg.exec();
+}
+
 QCoro::Task<void> PaneMarketplaces::_onLoad()
 {
     _rebuildPlatforms();
+    m_sourceInventory.clear();
+    m_targetPlatformInventories.clear();
+    ui->buttonSuggestProducts->setEnabled(false);
 
     QList<TableMarketplaceProducts::MarketplaceStore> stores;
     for (const auto *mkt : m_marketplaces) {
@@ -487,6 +655,7 @@ QCoro::Task<void> PaneMarketplaces::_onLoad()
     //     SKUs; a SKU existing only at the fulfillment source is not shown) ---
     QHash<QString, QHash<QString,int>> storeQtyByStoreId; // marketplace id → (sku → qty)
     QMap<QString, QString> skuByLower;                     // lower → original casing (sorted)
+    QHash<QString, int> platformIdxById;
     for (auto *mkt : m_marketplaces) {
         if (!dlgPtr) { setEnabled(true); co_return; }
         setStatus(tr("Listing SKUs of %1…").arg(mkt->displayName()));
@@ -502,12 +671,33 @@ QCoro::Task<void> PaneMarketplaces::_onLoad()
         }
         appendLog(tr("  ✓ %1 SKU(s) in store").arg(qtyBySku.size()));
         storeQtyByStoreId.insert(mkt->id(), qtyBySku);
-        for (auto it = qtyBySku.begin(); it != qtyBySku.end(); ++it)
-            if (!skuByLower.contains(it.key().toLower()))
-                skuByLower.insert(it.key().toLower(), it.key());
+
+        TargetPlatformInventory::StoreListing sl;
+        sl.storeId     = mkt->id();
+        sl.storeLabel  = mkt->displayName();
+        sl.countryCode = mkt->countryCode();
+        for (auto it = qtyBySku.begin(); it != qtyBySku.end(); ++it) {
+            const QString lower = it.key().toLower();
+            sl.skusLower.insert(lower);
+            if (!skuByLower.contains(lower))
+                skuByLower.insert(lower, it.key());
+        }
+
+        const QString platId = mkt->platformId();
+        if (!platformIdxById.contains(platId)) {
+            platformIdxById.insert(platId, m_targetPlatformInventories.size());
+            TargetPlatformInventory plat;
+            plat.platformId          = platId;
+            plat.platformDisplayName = mkt->platformDisplayName();
+            m_targetPlatformInventories.append(std::move(plat));
+        }
+        m_targetPlatformInventories[platformIdxById.value(platId)].stores.append(std::move(sl));
     }
 
     const QStringList allSkus = skuByLower.values();
+    QSet<QString> allSkusLower;
+    for (const QString &sku : allSkus)
+        allSkusLower.insert(sku.toLower());
     appendLog(tr("→ %1 unique SKU(s) across all target marketplaces").arg(allSkus.size()));
 
     delete m_model;
@@ -528,8 +718,8 @@ QCoro::Task<void> PaneMarketplaces::_onLoad()
     _applyLocalProductNames();
     _applyRedOnlyFilter();
 
-    if (allSkus.isEmpty()) {
-        appendLog(tr("→ No SKU found in any target marketplace — nothing to load."));
+    if (allSkus.isEmpty() && !_source()) {
+        appendLog(tr("→ No SKU found in any target marketplace and no fulfillment source configured."));
         if (barPtr) { barPtr->setRange(0, 1); barPtr->setValue(1); }
         setStatus(tr("Done."));
         if (closeBtnPtr) closeBtnPtr->setEnabled(true);
@@ -537,11 +727,13 @@ QCoro::Task<void> PaneMarketplaces::_onLoad()
         co_return;
     }
 
-    // --- Fulfillment source data: cache is PARTIAL — any SKU missing from
-    //     the cache or whose sales retrieval failed (-1) is re-fetched. ---
+    // --- Fulfillment source data: retains FULL source inventory (so "Suggest
+    //     product to list" sees unlisted SKUs too), while keeping the sync
+    //     table & 90d per-SKU sales queries scoped to target-store SKUs. ---
     QList<StockRecord> records;
     QHash<QString, int> cachedSales;
     const bool hasCache = loadAmazonCache(&records, &cachedSales);
+    bool isFullSourceInventory = hasCache;
 
     // Which table SKUs have no cached inventory data?
     QSet<QString> cachedInvLower;
@@ -593,33 +785,73 @@ QCoro::Task<void> PaneMarketplaces::_onLoad()
         }
         m_model->applyInventory(liveMissing);
     } else if (!hasCache) {
-        // Cold start: bulk fetch (Amazon: MYI report — covers all SKUs in one shot).
+        // Cold start: bulk fetch with empty filterSkus so ALL fulfillment-source
+        // SKUs are captured (including products not yet listed on target stores).
         while (true) {
             if (!dlgPtr) { setEnabled(true); co_return; }
             records.clear();
+            isFullSourceInventory = false;
             setStatus(tr("Requesting %1 bulk inventory…").arg(_source()->displayName()));
             appendLog(tr("→ %1: requesting bulk inventory").arg(_source()->displayName()));
             appendLog(tr("  (may take 1–2 minutes)"));
 
-            co_await _source()->fetchAllInventory(allSkus, &records, appendLog);
+            co_await _source()->fetchAllInventory({}, &records, appendLog);
 
             if (!dlgPtr) { setEnabled(true); co_return; }
-            if (!records.isEmpty())
+            if (!records.isEmpty()) {
+                isFullSourceInventory = true;
+                // Re-verify zero/missing target-marketplace SKUs against the live
+                // API so FC-transfer stock is never under-counted in Sync Qty.
+                QHash<QString, int> idxBySkuLower;
+                for (int i = 0; i < records.size(); ++i)
+                    idxBySkuLower.insert(records.at(i).sku.toLower(), i);
+                QStringList toCrossCheck;
+                for (const QString &storeSku : allSkus) {
+                    const auto it = idxBySkuLower.constFind(storeSku.toLower());
+                    if (it == idxBySkuLower.constEnd() || records.at(it.value()).available == 0)
+                        toCrossCheck.append(storeSku);
+                }
+                if (!toCrossCheck.isEmpty()) {
+                    appendLog(tr("  Cross-checking %1 zero/missing target SKU(s) against live API…")
+                                  .arg(toCrossCheck.size()));
+                    QList<StockRecord> liveCheck;
+                    _source()->clearLastError();
+                    co_await _source()->fetchInventory(toCrossCheck, &liveCheck, appendLog);
+                    if (!dlgPtr) { setEnabled(true); co_return; }
+                    for (const StockRecord &ls : liveCheck) {
+                        const auto it = idxBySkuLower.constFind(ls.sku.toLower());
+                        if (it == idxBySkuLower.constEnd()) {
+                            if (ls.available > 0 || ls.inbound > 0) {
+                                idxBySkuLower.insert(ls.sku.toLower(), records.size());
+                                records.append(ls);
+                            }
+                        } else if (ls.available != records.at(it.value()).available) {
+                            records[it.value()].available = ls.available;
+                            records[it.value()].inbound   = qMax(records[it.value()].inbound, ls.inbound);
+                            if (records[it.value()].productName.isEmpty() && !ls.productName.isEmpty())
+                                records[it.value()].productName = ls.productName;
+                        }
+                    }
+                    _source()->clearLastError();
+                }
                 break; // success
+            }
 
             const QString err = _source()->lastError();
             appendLog(err.isEmpty()
                       ? tr("  ✗ No inventory data returned")
                       : tr("  ✗ %1").arg(err));
 
-            // Bulk fetch failed (often the report generation quota) — the
-            // live API returns the same numbers without that quota.
-            appendLog(tr("→ Bulk fetch failed — falling back to the live API"));
-            _source()->clearLastError();
-            co_await _source()->fetchInventory(allSkus, &records, appendLog);
-            if (!dlgPtr) { setEnabled(true); co_return; }
-            if (!records.isEmpty())
-                break;
+            // Bulk fetch failed (often the report generation quota) — fall back
+            // to the live API for the known target-marketplace SKUs.
+            if (!allSkus.isEmpty()) {
+                appendLog(tr("→ Bulk fetch failed — falling back to the live API"));
+                _source()->clearLastError();
+                co_await _source()->fetchInventory(allSkus, &records, appendLog);
+                if (!dlgPtr) { setEnabled(true); co_return; }
+                if (!records.isEmpty())
+                    break;
+            }
 
             const int answer = QMessageBox::question(
                 this,
@@ -637,26 +869,36 @@ QCoro::Task<void> PaneMarketplaces::_onLoad()
         if (!dlgPtr) { setEnabled(true); co_return; }
         m_model->applyInventory(records);
         if (!records.isEmpty()) {
-            appendLog(tr("  ✓ %1 SKU(s) retrieved").arg(records.size()));
-            for (const auto &s : records)
-                appendLog(QStringLiteral("    %1 → %2 | avail %3")
-                              .arg(s.sku, s.asin).arg(s.available));
+            appendLog(tr("  ✓ %1 source SKU(s) retrieved").arg(records.size()));
+            for (const auto &s : records) {
+                if (allSkusLower.contains(s.sku.toLower())) {
+                    appendLog(QStringLiteral("    %1 → %2 | avail %3")
+                                  .arg(s.sku, s.asin).arg(s.available));
+                }
+            }
         }
     }
 
-    // --- Source sales (Amazon: one call per SKU × EU marketplace) — only for
-    //     SKUs the source knows, and only those without a valid cached value. ---
+    m_sourceInventory = records;
+    ui->buttonSuggestProducts->setEnabled(!m_sourceInventory.isEmpty());
+
+    // --- Source sales (Amazon: one call per SKU × EU marketplace) — scoped to
+    //     target-marketplace SKUs displayed in m_model, and only those without
+    //     a valid cached value. ---
+    QHash<QString, int> finalSourceSales = cachedSales;
     if (_source() && !records.isEmpty()) {
         QHash<QString, int> cachedSalesLower;
         for (auto it = cachedSales.begin(); it != cachedSales.end(); ++it)
             cachedSalesLower.insert(it.key().toLower(), it.value());
 
         QStringList salesToFetch;
-        for (const auto &s : records)
+        for (const auto &s : records) {
+            if (!allSkusLower.contains(s.sku.toLower()))
+                continue;
             if (cachedSalesLower.value(s.sku.toLower(), -1) < 0)
                 salesToFetch.append(s.sku);
+        }
 
-        QHash<QString, int> salesToCache = cachedSales;
         for (int i = 0; i < salesToFetch.size(); ++i) {
             if (!dlgPtr) { setEnabled(true); co_return; }
             const QString sku = salesToFetch[i];
@@ -667,7 +909,7 @@ QCoro::Task<void> PaneMarketplaces::_onLoad()
             co_await _source()->fetchSalesUnits(sku, 90, &units);
             if (!dlgPtr) { setEnabled(true); co_return; }
             m_model->applySales(sku, units);
-            salesToCache.insert(sku, units); // -1 on failure → re-fetched next Load
+            finalSourceSales.insert(sku, units); // -1 on failure → re-fetched next Load
 
             if (units < 0)
                 appendLog(tr("  ✗ Failed to retrieve sales data"));
@@ -676,12 +918,13 @@ QCoro::Task<void> PaneMarketplaces::_onLoad()
         }
 
         if (!hasCache || !missingInv.isEmpty() || !salesToFetch.isEmpty())
-            saveAmazonCache(records, salesToCache);
+            saveAmazonCache(records, finalSourceSales, isFullSourceInventory);
     } else {
         appendLog(tr("→ Skipping source sales queries (no source inventory data)"));
     }
 
     // --- Marketplace sales 90d (inventory already applied at discovery) ---
+    QHash<QString, QHash<QString, int>> storeSalesByStoreId;
     for (auto *mkt : m_marketplaces) {
         if (!dlgPtr) { setEnabled(true); co_return; }
         setStatus(tr("Fetching %1 sales…").arg(mkt->displayName()));
@@ -695,6 +938,7 @@ QCoro::Task<void> PaneMarketplaces::_onLoad()
             appendLog(tr("  ✗ Failed to retrieve sales: %1").arg(mkt->lastError()));
         } else {
             appendLog(tr("  ✓ Sales retrieved successfully."));
+            storeSalesByStoreId.insert(mkt->id(), salesBySku);
             m_model->applyStoreSales(mkt->id(), salesBySku);
             m_model->applyProductNames(mkt->lastProductNames(), mkt->countryCode());
         }
@@ -702,6 +946,37 @@ QCoro::Task<void> PaneMarketplaces::_onLoad()
 
     _applyLocalProductNames();
     _applyRedOnlyFilter();
+
+    // Persist full snapshot (source + target marketplaces) so "Load cache"
+    // restores everything instantaneously on restart without API calls.
+    if (!records.isEmpty() || !storeQtyByStoreId.isEmpty()) {
+        MarketplaceInventorySnapshot cacheSnap;
+        cacheSnap.savedAtUtc          = QDateTime::currentDateTimeUtc();
+        cacheSnap.sourceInventory     = records;
+        cacheSnap.sourceSales90dBySku = finalSourceSales;
+        for (const auto *mkt : m_marketplaces) {
+            if (!storeQtyByStoreId.contains(mkt->id()))
+                continue;
+            CachedStoreSnapshot cs;
+            cs.storeId             = mkt->id();
+            cs.storeLabel          = mkt->displayName();
+            cs.countryCode         = mkt->countryCode();
+            cs.platformId          = mkt->platformId();
+            cs.platformDisplayName = mkt->platformDisplayName();
+            cs.qtyBySku            = storeQtyByStoreId.value(mkt->id());
+            cs.sales90dBySku       = storeSalesByStoreId.value(mkt->id());
+            cs.productNamesBySku   = mkt->lastProductNames();
+            cacheSnap.stores.append(std::move(cs));
+        }
+        QString cacheErr;
+        if (MarketplaceInventoryCache::save(WorkingDirectoryManager::instance()->workingDir(),
+                                            cacheSnap, &cacheErr)) {
+            appendLog(tr("→ Saved inventory cache for fast reload on restart."));
+        } else if (!cacheErr.isEmpty()) {
+            appendLog(tr("  ⚠ Could not save inventory cache: %1").arg(cacheErr));
+        }
+        _refreshLoadCacheButton();
+    }
 
     // --- Done ---
     if (barPtr) { barPtr->setRange(0, 1); barPtr->setValue(1); }

@@ -20,10 +20,12 @@ public:
                           const QString &proxyUser, const QString &proxyPassword);
     ~TemuTargetMarketplace() override;
 
-    QString id()            const override; // "temu_{country}_{label}"
-    QString displayName()   const override; // "Temu {country} – {label}"
-    QString countryCode()   const override { return m_country; }
-    QString orderIdPrefix() const override { return QStringLiteral("temu"); }
+    QString id()                  const override; // "temu_{country}_{label}"
+    QString displayName()         const override; // "Temu {country} – {label}"
+    QString countryCode()         const override { return m_country; }
+    QString platformId()          const override { return QStringLiteral("temu"); }
+    QString platformDisplayName() const override { return QStringLiteral("Temu"); }
+    QString orderIdPrefix()       const override { return QStringLiteral("temu"); }
     QString lastError()     const override;
 
     QCoro::Task<void> fetchInventory(QStringList skus, QHash<QString,int> *out) override;
