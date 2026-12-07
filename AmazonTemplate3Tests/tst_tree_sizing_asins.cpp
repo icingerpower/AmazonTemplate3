@@ -122,6 +122,8 @@ private slots:
     void test_json_persistence_across_instances();
     void test_load_error_on_empty_response();
     void test_dedup_german_compound_color_when_missing_on_uk();
+    void test_unify_conflicting_uk_colors_for_same_source_color();
+    void test_uk_color_majority_vote_overrides_outlier_even_when_first();
     void test_fetch_child_health_not_found_error_body();
     void test_aplus_active_faq_paths_excludes_old_versions();
     void test_aplus_parse_assessment_and_delete_failed_items();
@@ -494,6 +496,156 @@ void Test_Tree_Sizing_Asins::test_dedup_german_compound_color_when_missing_on_uk
     QCOMPARE(capturedColorAsins.size(), 1);
     QCOMPARE(capturedColorAsins.value(QStringLiteral("brown")),
              (QStringList{QStringLiteral("B0HJD8JLSC"), QStringLiteral("B0HJD59LWF")}));
+#else
+    QSKIP("AMAZONCATALOGAPI_UNIT_TESTS not defined");
+#endif
+}
+
+void Test_Tree_Sizing_Asins::test_unify_conflicting_uk_colors_for_same_source_color()
+{
+#ifdef AMAZONCATALOGAPI_UNIT_TESTS
+    AmazonCatalogApi api("clientId", "clientSecret", "refreshToken",
+                         "refreshToken", "refreshToken");
+
+    // Reproduces B0G4JR84WW (P-CJNS2564799-MJHEELS):
+    // DE has 3 colours: "Beige Elfenbein Weiß", "Schwarz", and "Bordeauxrot".
+    // Only two red sizes exist on UK, with conflicting names:
+    //   - B0G4HTTYHH (44 EU): UK "Claret"
+    //   - B0G4HPH3GQ (45 EU): UK "Bordeaux Red"
+    // Every red child must unify to a single colour, while White and Black
+    // (missing on UK) must remain untouched rather than inheriting red.
+    api.setMockForTests([](const QString& path, const QMap<QString,QString>& qp) -> QByteArray {
+        const QString mkt = qp.value(QStringLiteral("marketplaceIds"));
+        const bool isUk = (mkt == QLatin1String("A1F83G8C2ARO7P"));
+        const QByteArray notFound = QByteArrayLiteral(
+            R"({"errors":[{"code":"NOT_FOUND","message":"Item not found on UK."}]})");
+
+        if (path.endsWith("/B0G4JR84WW")) {
+            return makeParentJson("B0G4JR84WW", {
+                "B0G4HTXDQ5", "B0G4HRB17J",
+                "B0G4HSP17G", "B0G4HTTYHH", "B0G4HPH3GQ"
+            });
+        }
+        if (path.endsWith("/B0G4HTXDQ5")) {
+            return isUk ? notFound
+                        : makeChildJson("B0G4HTXDQ5", "B0G4JR84WW", "Beige Elfenbein Weiß", "35 EU", false);
+        }
+        if (path.endsWith("/B0G4HRB17J")) {
+            return isUk ? notFound
+                        : makeChildJson("B0G4HRB17J", "B0G4JR84WW", "Schwarz", "35 EU", false);
+        }
+        if (path.endsWith("/B0G4HSP17G")) {
+            return isUk ? notFound
+                        : makeChildJson("B0G4HSP17G", "B0G4JR84WW", "Bordeauxrot", "35 EU", false);
+        }
+        if (path.endsWith("/B0G4HTTYHH")) {
+            return isUk ? makeChildJson("B0G4HTTYHH", "B0G4JR84WW", "Claret", "10 UK", false)
+                        : makeChildJson("B0G4HTTYHH", "B0G4JR84WW", "Bordeauxrot", "44 EU", false);
+        }
+        if (path.endsWith("/B0G4HPH3GQ")) {
+            return isUk ? makeChildJson("B0G4HPH3GQ", "B0G4JR84WW", "Bordeaux Red", "11 UK", false)
+                        : makeChildJson("B0G4HPH3GQ", "B0G4JR84WW", "Bordeauxrot", "45 EU", false);
+        }
+        return {};
+    });
+
+    QTemporaryDir local;
+    QVERIFY(local.isValid());
+    TreeSizingAsins model(QDir(local.path()));
+    model.setApiClient(&api);
+
+    QList<QPair<QString, QStringList>> capturedVariants;
+    QMap<QString, QStringList> capturedColorAsins;
+    QObject::connect(&model, &TreeSizingAsins::variantImagesFetched,
+                     &model, [&](const QList<QPair<QString, QStringList>>& v) { capturedVariants = v; });
+    QObject::connect(&model, &TreeSizingAsins::colorAsinsReady,
+                     &model, [&](const QMap<QString, QStringList>& m) { capturedColorAsins = m; });
+
+    QSignalSpy resetSpy(&model, &QAbstractItemModel::modelReset);
+    model.load("B0G4JR84WW");
+    QVERIFY2(waitForModelReset(resetSpy), "TreeSizingAsins did not emit modelReset");
+
+    const QModelIndex parentIdx = model.index(0, 0, QModelIndex{});
+    QVERIFY(parentIdx.isValid());
+    QCOMPARE(model.rowCount(parentIdx), 5);
+
+    // Non-red colours must stay intact (not overwritten by singleUkColor fallback)
+    QCOMPARE(model.data(model.index(0, TreeSizingAsins::Color, parentIdx), Qt::DisplayRole).toString(),
+             QStringLiteral("Beige Elfenbein Weiß"));
+    QCOMPARE(model.data(model.index(1, TreeSizingAsins::Color, parentIdx), Qt::DisplayRole).toString(),
+             QStringLiteral("Schwarz"));
+
+    // All three red sizes (including the "Claret" outlier) must unify to "Bordeaux Red"
+    QCOMPARE(model.data(model.index(2, TreeSizingAsins::Color, parentIdx), Qt::DisplayRole).toString(),
+             QStringLiteral("Bordeaux Red"));
+    QCOMPARE(model.data(model.index(3, TreeSizingAsins::Color, parentIdx), Qt::DisplayRole).toString(),
+             QStringLiteral("Bordeaux Red"));
+    QCOMPARE(model.data(model.index(4, TreeSizingAsins::Color, parentIdx), Qt::DisplayRole).toString(),
+             QStringLiteral("Bordeaux Red"));
+
+    // Exactly 3 distinct colour variants — never 4
+    QCOMPARE(capturedVariants.size(), 3);
+    QCOMPARE(capturedColorAsins.size(), 3);
+    QCOMPARE(capturedColorAsins.value(QStringLiteral("bordeaux red")),
+             (QStringList{QStringLiteral("B0G4HSP17G"),
+                          QStringLiteral("B0G4HTTYHH"),
+                          QStringLiteral("B0G4HPH3GQ")}));
+#else
+    QSKIP("AMAZONCATALOGAPI_UNIT_TESTS not defined");
+#endif
+}
+
+void Test_Tree_Sizing_Asins::test_uk_color_majority_vote_overrides_outlier_even_when_first()
+{
+#ifdef AMAZONCATALOGAPI_UNIT_TESTS
+    AmazonCatalogApi api("clientId", "clientSecret", "refreshToken",
+                         "refreshToken", "refreshToken");
+
+    // The outlier ("Claret") is listed FIRST in childAsins, while two siblings
+    // resolve on UK to "Bordeaux Red" / "BORDEAUX RED". Majority vote must pick
+    // "Bordeaux Red" (preserving mixed case) for all three children.
+    api.setMockForTests([](const QString& path, const QMap<QString,QString>& qp) -> QByteArray {
+        const bool isUk = (qp.value(QStringLiteral("marketplaceIds")) == QLatin1String("A1F83G8C2ARO7P"));
+        if (path.endsWith("/B0PARENTMAJ")) {
+            return makeParentJson("B0PARENTMAJ", {"B0MAJ00001", "B0MAJ00002", "B0MAJ00003"});
+        }
+        if (path.endsWith("/B0MAJ00001")) {
+            return isUk ? makeChildJson("B0MAJ00001", "B0PARENTMAJ", "Claret", "10 UK", false)
+                        : makeChildJson("B0MAJ00001", "B0PARENTMAJ", "Bordeauxrot", "44 EU", false);
+        }
+        if (path.endsWith("/B0MAJ00002")) {
+            return isUk ? makeChildJson("B0MAJ00002", "B0PARENTMAJ", "BORDEAUX RED", "9 UK", false)
+                        : makeChildJson("B0MAJ00002", "B0PARENTMAJ", "Bordeauxrot", "43 EU", false);
+        }
+        if (path.endsWith("/B0MAJ00003")) {
+            return isUk ? makeChildJson("B0MAJ00003", "B0PARENTMAJ", "Bordeaux Red", "11 UK", false)
+                        : makeChildJson("B0MAJ00003", "B0PARENTMAJ", "Bordeauxrot", "45 EU", false);
+        }
+        return {};
+    });
+
+    QTemporaryDir local;
+    QVERIFY(local.isValid());
+    TreeSizingAsins model(QDir(local.path()));
+    model.setApiClient(&api);
+
+    QList<QPair<QString, QStringList>> capturedVariants;
+    QObject::connect(&model, &TreeSizingAsins::variantImagesFetched,
+                     &model, [&](const QList<QPair<QString, QStringList>>& v) { capturedVariants = v; });
+
+    QSignalSpy resetSpy(&model, &QAbstractItemModel::modelReset);
+    model.load("B0PARENTMAJ");
+    QVERIFY2(waitForModelReset(resetSpy), "TreeSizingAsins did not emit modelReset");
+
+    const QModelIndex parentIdx = model.index(0, 0, QModelIndex{});
+    QVERIFY(parentIdx.isValid());
+    QCOMPARE(model.rowCount(parentIdx), 3);
+    for (int i = 0; i < 3; ++i) {
+        QCOMPARE(model.data(model.index(i, TreeSizingAsins::Color, parentIdx), Qt::DisplayRole).toString(),
+                 QStringLiteral("Bordeaux Red"));
+    }
+    QCOMPARE(capturedVariants.size(), 1);
+    QCOMPARE(capturedVariants.first().first, QStringLiteral("Bordeaux Red"));
 #else
     QSKIP("AMAZONCATALOGAPI_UNIT_TESTS not defined");
 #endif

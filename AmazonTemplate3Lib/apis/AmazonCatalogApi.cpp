@@ -3288,6 +3288,115 @@ AmazonCatalogApi::patchListingImageUrls(QString marketplaceId, QString sku,
 // Public entry point
 // ---------------------------------------------------------------------------
 
+// Reconciles UK-normalised colour names across siblings in a variation family:
+// 1. All children that shared the same source-marketplace colour (origKey) get
+//    a SINGLE unified UK English colour — even when Amazon UK returned
+//    conflicting colour names for individual sizes (e.g. "Claret" on size 44
+//    and "Bordeaux Red" on size 45 for DE "Bordeauxrot"). Within each origKey,
+//    pick the UK colour with the most votes (case-insensitive), preferring
+//    mixed case over ALL CAPS / all-lowercase and breaking ties alphabetically
+//    so the chosen name is deterministic regardless of childAsins order.
+// 2. For a genuinely single-colour family (every UK-resolved child unified to
+//    one UK colour and no size is shared across two distinct source colours),
+//    propagate that UK colour to any remaining non-UK child whose source colour
+//    string differed slightly (e.g. "Braun Kastanienbraun" vs "Braun") and
+//    whose size is disjoint from mapped sizes.
+static void reconcileUkColors(QList<AmazonCatalogApi::AsinItem>& children,
+                              const QStringList& origChildColors,
+                              const QStringList& ukResolvedColors)
+{
+    auto isNiceCase = [](const QString &s) {
+        return s != s.toUpper() && s != s.toLower();
+    };
+
+    struct VoteEntry {
+        QString display;
+        int count = 0;
+    };
+    // origKey -> (ukColorLower -> VoteEntry)
+    QHash<QString, QHash<QString, VoteEntry>> votesByOrig;
+    for (int ci = 0; ci < children.size(); ++ci) {
+        const QString ukCol = ukResolvedColors[ci].trimmed();
+        if (ukCol.isEmpty()) continue;
+        const QString origKey = origChildColors[ci].trimmed().toLower();
+        if (origKey.isEmpty()) continue;
+        const QString ukKey = ukCol.toLower();
+        auto &entry = votesByOrig[origKey][ukKey];
+        if (entry.display.isEmpty() || (!isNiceCase(entry.display) && isNiceCase(ukCol)))
+            entry.display = ukCol;
+        ++entry.count;
+    }
+
+    QHash<QString, QString> sourceToUkColor;
+    for (auto it = votesByOrig.constBegin(); it != votesByOrig.constEnd(); ++it) {
+        QString bestKey;
+        QString bestDisplay;
+        int bestCount = -1;
+        for (auto vit = it.value().constBegin(); vit != it.value().constEnd(); ++vit) {
+            const bool better = (vit.value().count > bestCount)
+                || (vit.value().count == bestCount && vit.key() < bestKey);
+            if (better) {
+                bestCount   = vit.value().count;
+                bestKey     = vit.key();
+                bestDisplay = vit.value().display;
+            }
+        }
+        if (!bestDisplay.isEmpty())
+            sourceToUkColor.insert(it.key(), bestDisplay);
+    }
+
+    // Apply the winning UK colour to every child sharing that origKey —
+    // unifying both UK-resolved outliers and siblings missing on UK.
+    QString singleUkColor;
+    bool multipleUkColors = false;
+    QSet<QString> mappedSizes;
+    QHash<QString, QString> sizeToFirstOrig;
+    bool hasCrossColorSizeOverlap = false;
+
+    for (int ci = 0; ci < children.size(); ++ci) {
+        const QString origKey = origChildColors[ci].trimmed().toLower();
+        const QString szKey   = children[ci].size.trimmed().toLower();
+        if (!szKey.isEmpty() && !origKey.isEmpty()) {
+            const auto existing = sizeToFirstOrig.constFind(szKey);
+            if (existing == sizeToFirstOrig.constEnd())
+                sizeToFirstOrig.insert(szKey, origKey);
+            else if (existing.value() != origKey)
+                hasCrossColorSizeOverlap = true;
+        }
+
+        if (!origKey.isEmpty() && sourceToUkColor.contains(origKey)) {
+            children[ci].color = sourceToUkColor.value(origKey);
+            if (!szKey.isEmpty())
+                mappedSizes.insert(szKey);
+        }
+
+        if (!ukResolvedColors[ci].isEmpty()) {
+            const QString resolved = children[ci].color.trimmed();
+            if (!resolved.isEmpty()) {
+                if (singleUkColor.isEmpty())
+                    singleUkColor = resolved;
+                else if (singleUkColor.compare(resolved, Qt::CaseInsensitive) != 0)
+                    multipleUkColors = true;
+            }
+            if (!szKey.isEmpty())
+                mappedSizes.insert(szKey);
+        }
+    }
+
+    if (!multipleUkColors && !singleUkColor.isEmpty() && !hasCrossColorSizeOverlap) {
+        for (int ci = 0; ci < children.size(); ++ci) {
+            if (!ukResolvedColors[ci].isEmpty() || children[ci].color.isEmpty())
+                continue;
+            const QString origKey = origChildColors[ci].trimmed().toLower();
+            if (sourceToUkColor.contains(origKey))
+                continue;
+            const QString szKey = children[ci].size.trimmed().toLower();
+            if (!szKey.isEmpty() && !mappedSizes.contains(szKey))
+                children[ci].color = singleUkColor;
+        }
+    }
+}
+
 QCoro::Task<void>
 AmazonCatalogApi::fetchVariationFamily(const QString& asin,
                                        const QString& marketplaceId,
@@ -3504,40 +3613,7 @@ AmazonCatalogApi::fetchVariationFamily(const QString& asin,
                     child.mainImageUrl = ukItem.mainImageUrl;
             }
         }
-        // When a child ASIN is missing on UK (e.g. a newly added size 32 EU only
-        // listed on continental EU marketplaces), propagate the UK English colour
-        // resolved for siblings in the same family that had the same source colour,
-        // or when the entire family on UK has a single uniform colour and disjoint sizes.
-        QHash<QString, QString> sourceToUkColor;
-        QString singleUkColor;
-        bool multipleUkColors = false;
-        QSet<QString> ukResolvedSizes;
-        for (int ci = 0; ci < family.children.size(); ++ci) {
-            const QString &ukCol = ukResolvedColors[ci];
-            if (ukCol.isEmpty()) continue;
-            const QString origKey = origChildColors[ci].trimmed().toLower();
-            if (!origKey.isEmpty() && !sourceToUkColor.contains(origKey))
-                sourceToUkColor.insert(origKey, ukCol);
-            if (singleUkColor.isEmpty())
-                singleUkColor = ukCol;
-            else if (singleUkColor.compare(ukCol, Qt::CaseInsensitive) != 0)
-                multipleUkColors = true;
-            const QString szKey = family.children[ci].size.trimmed().toLower();
-            if (!szKey.isEmpty())
-                ukResolvedSizes.insert(szKey);
-        }
-        for (int ci = 0; ci < family.children.size(); ++ci) {
-            if (!ukResolvedColors[ci].isEmpty() || family.children[ci].color.isEmpty())
-                continue;
-            const QString origKey = origChildColors[ci].trimmed().toLower();
-            if (sourceToUkColor.contains(origKey)) {
-                family.children[ci].color = sourceToUkColor.value(origKey);
-            } else if (!multipleUkColors && !singleUkColor.isEmpty()) {
-                const QString szKey = family.children[ci].size.trimmed().toLower();
-                if (!szKey.isEmpty() && !ukResolvedSizes.contains(szKey))
-                    family.children[ci].color = singleUkColor;
-            }
-        }
+        reconcileUkColors(family.children, origChildColors, ukResolvedColors);
     }
 
     // Step 4: if the first child has only one image (MAIN only), fetch the parent ASIN
