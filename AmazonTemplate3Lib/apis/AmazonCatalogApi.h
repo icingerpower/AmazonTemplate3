@@ -306,6 +306,33 @@ public:
                                               QStringList* sizeSystems,
                                               QStringList* sizeClasses);
 
+    // Maps a template country code (e.g. "COM", "UK", "FR", "AE", "SA") to its
+    // Amazon marketplace ID, or empty string if unknown.
+    static QString marketplaceIdForCountry(const QString &countryCode);
+
+    // Returns ordered SP-API Product Type Definitions `locale` candidates
+    // (e.g. {"ar_AE", "ar_SA"} for SA/AR, {"fr_CA"} for CA/FR) for (country, lang).
+    static QStringList spApiLocalesFor(const QString &countryCode, const QString &langCode);
+
+    // Pure offline parser: extracts sorted, deduplicated localized display values
+    // (enumNames, falling back to enum) for a V02 attribute path (e.g. "style#1.value",
+    // "shaft#1.height#1.value", "color#1.standardized_values#1") from a Product Type
+    // Definitions JSON Schema document.
+    static QStringList extractAttributePossibleValuesFromSchema(const QByteArray &schemaData,
+                                                                const QString &fieldId);
+
+    // Queries SP-API Product Type Definitions in the target (countryCode, langCode)
+    // locale and extracts localized allowed dropdown values for every requested V02
+    // attribute ID. Only attributes with non-empty enum values are inserted into
+    // *fieldIdToValuesOut. Sets *errorOut on network/auth/HTTP failure.
+    // GCC 13 ICE workaround: all non-trivially-destructible params by value.
+    QCoro::Task<void> fetchAttributePossibleValues(QString countryCode,
+                                                   QString langCode,
+                                                   QString productType,
+                                                   QStringList fieldIds,
+                                                   QHash<QString, QStringList>* fieldIdToValuesOut,
+                                                   QString* errorOut = nullptr);
+
     // Direct Listings Items API PATCH with op=delete — removes the given stored
     // entries of an attribute. Unlike JSON_LISTINGS_FEED (which does not support
     // delete), the direct PATCH endpoint does. Used to clean legacy attributes
@@ -494,13 +521,14 @@ public:
 #endif
 
 private:
-    // Product type schema cache: "productType:marketplaceId" → raw schema JSON.
+    // Product type schema cache: "productType:marketplaceId[:locale]" → raw schema JSON.
     QHash<QString, QByteArray> m_ptSchemaCache;
 
     // Downloads (or serves from cache) the raw product type schema JSON.
     // Empty *out on failure. GCC 13 ICE workaround: params by value.
     QCoro::Task<void> _fetchPtSchema(QString marketplaceId, QString productType,
-                                     QByteArray* out);
+                                     QByteArray* out, QString locale = {},
+                                     QString* errorOut = nullptr);
 
     // Per-marketplace endpoint lookup
     static QString endpointForMarketplace(const QString& marketplaceId);

@@ -49,6 +49,7 @@ static QSharedPointer<OpenAi2::StepMultipleAsk> createBulletPointsStep(
     step->name = "Generate bullet points for " + productType;
     step->cachingKey = step->id;
     step->gptModel = "gpt-5.2";
+    step->complexity = OpenAi2::Complexity::Hard;
     step->maxRetries = 5;
     step->neededReplies = 1;
 
@@ -299,20 +300,14 @@ QCoro::Task<void> FillerBulletPoints::fill(
             };
 
             bool found = false;
-            if (templateFiller->hasAiValue(settingsFileName, valueId))
+            const QString cached = templateFiller->findAiReplyForLanguage(
+                        settingsFileName, valueId, marketplaceTo, countryCodeTo, langCodeTo);
+            if (!cached.isEmpty())
             {
-                QString cached = templateFiller->getAiReply(settingsFileName, valueId);
-                // Validate cached reply
-                // We create a dummy step just to access validation logic or replicate it? 
-                // Logic is simple enough: valid JSON with 5 strings
                 QStringList cachedBullets{5};
                 if (parseAndSet(cached, cachedBullets))
                 {
                     found = true;
-                    // Store for later application
-                    // We can't apply immediately because we want to batch everything?
-                    // But we can apply immediately for cached values actually, OR we treat them same as new values
-                    // Let's store in valueId_bulletPoints map
                     valueId_bulletPoints[valueId] = cachedBullets;
                 }
             }

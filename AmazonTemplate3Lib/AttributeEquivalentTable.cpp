@@ -387,6 +387,7 @@ QCoro::Task<void> AttributeEquivalentTable::askAiEquivalentValues(
         step->cachingKey = step->id + "_v1";
         step->maxRetries = 6;
         step->gptModel = "gpt-5.2";
+        step->complexity = OpenAi2::Complexity::Simple;
         step->getPrompt = buildPrompt;
         step->validate = validateReply;
         step->chooseBest = OpenAi2::CHOOSE_ALL_SAME_OR_EMPTY;
@@ -419,6 +420,8 @@ QCoro::Task<void> AttributeEquivalentTable::askAiEquivalentValues(
         step->cachingKey = step->id + "_v1";
         step->maxRetries = 10;
         step->gptModel = "gpt-5.2";
+        step->complexity = OpenAi2::Complexity::Hard;
+        step->bestReplyComplexity = OpenAi2::Complexity::Hard;
         step->getPrompt = buildPrompt;
         step->validate = validateReply;
         
@@ -528,6 +531,7 @@ QCoro::Task<void> AttributeEquivalentTable::askAiEquivalentValues(
     step->neededReplies = 3;
     step->maxRetries = 6;
     step->gptModel = "gpt-5.2";
+    step->complexity = OpenAi2::Complexity::Simple;
     step->getPrompt = buildPrompt;
     step->validate = validateReply;
     step->chooseBest = OpenAi2::CHOOSE_MOST_FREQUENT;

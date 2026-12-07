@@ -330,12 +330,13 @@ QCoro::Task<void> FillerText::fill(
                     continue;
                 }
 
-                bool hasAiValue = templateFiller->hasAiValue(settingsFileName, valueId);
+                const QString cachedReply = templateFiller->findAiReplyForLanguage(
+                            settingsFileName, valueId, marketplaceTo, countryCodeTo, langCodeTo);
                 bool validAiValue = false;
-                if (hasAiValue)
+                if (!cachedReply.isEmpty())
                 {
                     QString val;
-                    validAiValue = parseAndValidate(templateFiller->getAiReply(settingsFileName, valueId), val);
+                    validAiValue = parseAndValidate(cachedReply, val);
                 }
 
                 if (!validAiValue)
@@ -398,6 +399,8 @@ QCoro::Task<void> FillerText::fill(
                             }
                             prompt += "Output ONLY a JSON object with the key \"value\" containing the translated text.";
                             auto step = QSharedPointer<OpenAi2::StepMultipleAsk>::create();
+                            const bool isDescTranslation = fieldIdTo.contains("description", Qt::CaseInsensitive);
+                            step->complexity = isDescTranslation ? OpenAi2::Complexity::Hard : OpenAi2::Complexity::Simple;
                             qDebug() << "\n--\nFillerText getPrompt WITH valueFrom:" << prompt;
                             step->getPrompt = [prompt, fieldIdTo](int attempt) {
                                 if (attempt <= 0)
@@ -479,7 +482,10 @@ QCoro::Task<void> FillerText::fill(
                                 return prompt + buildRetryValidationReminder(fieldIdTo, !isDescription);
                             };
                             step->maxRetries = isDescription ? 8 : 5;
-                            step->neededReplies = 2; // Ask for 2 replies
+                            // In CLI mode (already routed to Hard CLI for descriptions), 1 validated
+                            // reply avoids doubling generation latency while OpenAI API keeps 2.
+                            step->neededReplies = OpenAi2::instance()->hasCustomTransport() ? 1 : 2;
+                            step->complexity = isDescription ? OpenAi2::Complexity::Hard : OpenAi2::Complexity::Simple;
                             step->validate = [parseAndValidate](const QString &reply, const QString &)
                             {
                                 QString val;
@@ -584,10 +590,11 @@ QCoro::Task<void> FillerText::fill(
                                          , variationForValueId
                             , fieldIdTo
                             );
-                if (templateFiller->hasAiValue(settingsFileName, valueId))
+                const QString reply = templateFiller->findAiReplyForLanguage(
+                            settingsFileName, valueId, marketplaceTo, countryCodeTo, langCodeTo);
+                if (!reply.isEmpty())
                 {
                     QString valFormatted;
-                    QString reply = templateFiller->getAiReply(settingsFileName, valueId);
                     if (parseAndValidate(reply, valFormatted))
                     {
                         sku_fieldId_toValues[sku][fieldIdTo] = valFormatted;

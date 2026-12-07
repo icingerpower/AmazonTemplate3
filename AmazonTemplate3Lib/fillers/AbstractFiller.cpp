@@ -1,4 +1,5 @@
 #include "../../common/openai/OpenAi2.h"
+#include "../../common/openai/ExceptionOpenAiError.h"
 
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -195,6 +196,7 @@ QCoro::Task<void> AbstractFiller::fillValuesForAi(
             step->name = "Ask product description from image";
             step->id = imagePath; // Unique ID for caching/tracking
             step->gptModel = "gpt-5.2";
+            step->complexity = OpenAi2::Complexity::Hard;
             step->neededReplies = 1;
             step->imagePaths = QStringList{imagePath};
             step->maxRetries = 6;
@@ -220,14 +222,13 @@ QCoro::Task<void> AbstractFiller::fillValuesForAi(
             step->validate = validateCallback;
             step->apply = makeApplyCallback(imagePath);
             step->chooseBest = OpenAi2::CHOOSE_ALL_SAME_OR_EMPTY; // Only 1 reply needed effectively
-            step->onLastError = [imagePath](const QString &, QNetworkReply::NetworkError networkError, const QString &lastWhy) -> bool {
-                ExceptionTemplate exception;
-                exception.setInfos(QObject::tr("AI Error"),
-                                   QObject::tr("The AI failed to describe the image: ") + imagePath + "\n" +
-                                   QObject::tr("Network Error: %1").arg(networkError) + "\n" +
-                                   QObject::tr("Last Reason: ") + lastWhy + "\n" +
-                                   QObject::tr("If this error persists, it might mean we are blocked by the AI provider (too many queries). Please wait a few hours."));
-                exception.raise();
+            step->onLastError = [imagePath](const QString &reply, QNetworkReply::NetworkError networkError, const QString &lastWhy) -> bool {
+                // Never throw from OpenAi2 callbacks (they run in Qt slots and would std::terminate).
+                // The failure propagates safely as ExceptionOpenAiError from askGptMultipleTimeCoro.
+                qWarning() << "AbstractFiller::fillValuesForAi failed for image" << imagePath
+                           << "| NetworkError:" << networkError
+                           << "| Reply:" << reply.left(256)
+                           << "| Error:" << lastWhy;
                 return true;
             };
 
@@ -241,7 +242,17 @@ QCoro::Task<void> AbstractFiller::fillValuesForAi(
         {
             qDebug() << "--\nAbstractFiller::fillValuesForAi:" << step->getPrompt(0);
         }
-        co_await OpenAi2::instance()->askGptMultipleTimeCoro(steps, "gpt-5.2");
+        try {
+            co_await OpenAi2::instance()->askGptMultipleTimeCoro(steps, "gpt-5.2");
+        } catch (const ExceptionOpenAiError &e) {
+            ExceptionTemplate exception;
+            exception.setInfos(QObject::tr("AI Error"),
+                               QObject::tr("The AI failed to describe one or more product images.\n"
+                                           "Last Reason: %1\n"
+                                           "If this error persists, check your AI provider status or quota.")
+                               .arg(e.error()));
+            exception.raise();
+        }
     }
 
     for (auto it = sku_imagePreviewFilePath.begin();
@@ -255,7 +266,10 @@ QCoro::Task<void> AbstractFiller::fillValuesForAi(
         }
         else
         {
-            Q_ASSERT(false);
+            ExceptionTemplate exception;
+            exception.setInfos(QObject::tr("AI Error"),
+                               QObject::tr("No AI description was produced for image: %1").arg(imagePath));
+            exception.raise();
         }
     }
     for (auto itParent = parentSku_variation_skus.cbegin();

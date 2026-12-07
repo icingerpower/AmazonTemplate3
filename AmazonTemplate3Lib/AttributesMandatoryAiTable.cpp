@@ -112,6 +112,7 @@ QCoro::Task<void> AttributesMandatoryAiTable::load(
         step->cachingKey = attrId + "Mandatory";
         step->maxRetries = 3;
         step->gptModel = "gpt-5.2";
+        step->complexity = OpenAi2::Complexity::Simple;
         step->getPrompt = [buildPrompt, attrId](int) { return buildPrompt(attrId); };
         step->validate = [normalizeYesNo](const QString& r, const QString&) {
              const QString n = normalizeYesNo(r);
@@ -152,6 +153,7 @@ QCoro::Task<void> AttributesMandatoryAiTable::load(
         step->maxRetries = 3;
         step->cachingKey = attrId + "Mandatory";
         step->gptModel = "gpt-5.2";
+        step->complexity = OpenAi2::Complexity::Hard;
         step->getPrompt = [buildPrompt, attrId](int) { return buildPrompt(attrId); };
         step->validate = [normalizeYesNo](const QString& r, const QString&) {
              const QString n = normalizeYesNo(r);

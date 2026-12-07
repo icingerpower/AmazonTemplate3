@@ -311,83 +311,72 @@ QCoro::Task<void> FillerSize::fill(
 }
 
 // Static helper to avoid ICE in coroutine
-static QSharedPointer<OpenAi2::StepMultipleAskAi> createClassificationStep(
+static QSharedPointer<OpenAi2::StepMultipleAsk> createClassificationStep(
         const QString &productType,
         QSettings *settings)
 {
-    QSharedPointer<OpenAi2::StepMultipleAskAi> stepClassification(new OpenAi2::StepMultipleAskAi);
+    auto stepClassification = QSharedPointer<OpenAi2::StepMultipleAsk>::create();
     stepClassification->id = "FillerSize_classification_" + productType;
     stepClassification->name = "Classify product type for size conversion";
     stepClassification->cachingKey = stepClassification->id;
-    stepClassification->neededReplies = 1; 
+    stepClassification->neededReplies = 1;
     stepClassification->gptModel = "gpt-5.2";
-    
-    stepClassification->getPromptGetBestReply = [productType](
-            int nAttempts, const QList<QString> &gptValidReplies) -> QString
+    stepClassification->complexity = OpenAi2::Complexity::Simple;
+    stepClassification->chooseBest = OpenAi2::CHOOSE_MOST_FREQUENT;
+
+    stepClassification->getPrompt = [productType](int nAttempts) -> QString
     {
         Q_UNUSED(nAttempts)
-        Q_UNUSED(gptValidReplies)
-            return QString("Classify the product type '%1' into one of the following categories:\n"
-                        "- 'Shoes' (for shoes, sandals, boots)\n"
-                        "- 'Clothing' (for dresses, shirts, swimwear, etc.)\n"
-                        "- 'Other' (for rugs, carpets, or items where size is just dimensions like 10x20)\n"
-                           "Reply in JSON format: { \"category\": \"...\" }").arg(productType);
+        return QString("Classify the product type '%1' into one of the following categories:\n"
+                       "- 'Shoes' (for shoes, sandals, boots)\n"
+                       "- 'Clothing' (for dresses, shirts, swimwear, etc.)\n"
+                       "- 'Other' (for rugs, carpets, or items where size is just dimensions like 10x20)\n"
+                       "Reply in JSON format: { \"category\": \"...\" }").arg(productType);
     };
-    
-    stepClassification->validateBestReply = [settings, productType](
-            const QString &gptReply, const QString &lastWhy) -> bool
+
+    auto classifyReply = [](const QString &gptReply) -> QString {
+        const bool hasShoes = gptReply.contains("Shoes", Qt::CaseInsensitive);
+        const bool hasClothing = gptReply.contains("Clothing", Qt::CaseInsensitive);
+        const bool hasOther = gptReply.contains("Other", Qt::CaseInsensitive);
+        const int count = (hasShoes ? 1 : 0) + (hasClothing ? 1 : 0) + (hasOther ? 1 : 0);
+        if (count != 1)
+            return {};
+        if (hasShoes) return QStringLiteral("Shoes");
+        if (hasClothing) return QStringLiteral("Clothing");
+        return QStringLiteral("Other");
+    };
+
+    stepClassification->validate = [classifyReply](const QString &gptReply, const QString &lastWhy) -> bool
     {
         Q_UNUSED(lastWhy)
-        if (gptReply.contains("Shoes", Qt::CaseInsensitive))
-        {
-            if (gptReply.contains("Clothing") || gptReply.contains("Other", Qt::CaseInsensitive))
-            {
-                return false;
-            }
-            QStringList currentWords = settings->value(FillerSize::KEY_SHOE_WORDS).toStringList();
-            if (!currentWords.contains(productType, Qt::CaseInsensitive))
-            {
-                currentWords << productType;
-                settings->setValue(FillerSize::KEY_SHOE_WORDS, currentWords);
-            }
-            return true;
-        }
-        if (gptReply.contains("Clothing", Qt::CaseInsensitive))
-        {
-            if (gptReply.contains("Shoes") || gptReply.contains("Other", Qt::CaseInsensitive))
-            {
-                return false;
-            }
-            QStringList currentWords = settings->value(FillerSize::KEY_CLOTHE_WORDS).toStringList();
-            if (!currentWords.contains(productType, Qt::CaseInsensitive))
-            {
-                currentWords << productType;
-                settings->setValue(FillerSize::KEY_CLOTHE_WORDS, currentWords);
-            }
-            return true;
-        }
-        if (gptReply.contains("Other", Qt::CaseInsensitive))
-        {
-            if (gptReply.contains("Shoes") || gptReply.contains("Clothing", Qt::CaseInsensitive))
-            {
-                return false;
-            }
-            QStringList currentWords = settings->value(FillerSize::KEY_CAT_NO_CONV_WORDS).toStringList();
-            if (!currentWords.contains(productType, Qt::CaseInsensitive))
-            {
-                currentWords << productType;
-                settings->setValue(FillerSize::KEY_CAT_NO_CONV_WORDS, currentWords);
-            }
-            return true;
-        }
-        return false;
+        return !classifyReply(gptReply).isEmpty();
     };
+
+    stepClassification->apply = [settings, productType, classifyReply](const QString &gptReply)
+    {
+        const QString category = classifyReply(gptReply);
+        QString key;
+        if (category == QLatin1String("Shoes"))
+            key = FillerSize::KEY_SHOE_WORDS;
+        else if (category == QLatin1String("Clothing"))
+            key = FillerSize::KEY_CLOTHE_WORDS;
+        else if (category == QLatin1String("Other"))
+            key = FillerSize::KEY_CAT_NO_CONV_WORDS;
+        else
+            return;
+
+        QStringList currentWords = settings->value(key).toStringList();
+        if (!currentWords.contains(productType, Qt::CaseInsensitive))
+        {
+            currentWords << productType;
+            settings->setValue(key, currentWords);
+        }
+    };
+
     stepClassification->onLastError = [](const QString &reply, QNetworkReply::NetworkError networkError, const QString &lastWhy) -> bool
     {
-        // Never throw here: this runs inside a QNetworkReply slot, so an exception
+        // Never throw here: this runs inside a completion slot, so an exception
         // cannot reach any catch handler and would std::terminate the app.
-        // The failure is reported to the caller as ExceptionOpenAiError by
-        // askGptMultipleTimeAiCoro through its awaited future.
         qWarning() << "FillerSize classification failed. NetworkError:" << networkError
                    << "| Reply:" << reply << "| Error:" << lastWhy;
         return true;
@@ -451,12 +440,12 @@ QCoro::Task<void> FillerSize::askAiToUpdateSettingsForProductType(
     auto stepClassification = createClassificationStep(
         productType, settings);
 
-    QList<QSharedPointer<OpenAi2::StepMultipleAskAi>> steps;
+    QList<QSharedPointer<OpenAi2::StepMultipleAsk>> steps;
     steps.append(stepClassification);
 
     qDebug() << "--\nFillerSize::askAiToUpdateSettingsForProductType:" << stepClassification->getPrompt(0);
     // Execute step
-    co_await OpenAi2::instance()->askGptMultipleTimeAiCoro(steps, "gpt-5.2");
+    co_await OpenAi2::instance()->askGptMultipleTimeCoro(steps, "gpt-5.2");
     co_return;
 }
 

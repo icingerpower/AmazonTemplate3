@@ -92,6 +92,8 @@ private:
     QCoro::Task<void> askAiToUpdateSettingsForProductType(
             QString productType,
             QSettings *settings) const;
+
+    friend class GenTemplateCliTests;
 };
 
 #endif // FILLERSIZE_H

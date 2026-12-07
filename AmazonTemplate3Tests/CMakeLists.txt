@@ -229,4 +229,53 @@ target_link_libraries(ProductSuggestionTests PRIVATE AmazonTemplate3Lib_Tests Qt
 add_test(NAME ProductSuggestionTests COMMAND ProductSuggestionTests)
 set_tests_properties(ProductSuggestionTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
 
+add_executable(GenTemplateCliTests tst_gentemplatecli.cpp
+    ../AmazonTemplate3/CliTemplateTransport.h
+    ../AmazonTemplate3/CliTemplateTransport.cpp
+    ../AmazonTemplate3/SettingsTable.h
+    ../AmazonTemplate3/SettingsTable.cpp
+    ../AmazonTemplate3/gui/panes/PaneGenTemplate.h
+    ../AmazonTemplate3/gui/panes/PaneGenTemplate.cpp
+    ../AmazonTemplate3/gui/panes/PaneGenTemplate.ui
+    ../AmazonTemplate3/gui/DialogAttributes.h
+    ../AmazonTemplate3/gui/DialogAttributes.cpp
+    ../AmazonTemplate3/gui/DialogAttributes.ui
+    ../AmazonTemplate3/gui/DialogAddPossibleValues.h
+    ../AmazonTemplate3/gui/DialogAddPossibleValues.cpp
+    ../AmazonTemplate3/gui/DialogAddPossibleValues.ui
+    ../AmazonTemplate3/gui/DialogAddValueToReplace.h
+    ../AmazonTemplate3/gui/DialogAddValueToReplace.cpp
+    ../AmazonTemplate3/gui/DialogAddValueToReplace.ui
+    ../AmazonTemplate3/gui/DialogExtractInfos.h
+    ../AmazonTemplate3/gui/DialogExtractInfos.cpp
+    ../AmazonTemplate3/gui/DialogExtractInfos.ui
+    ../AmazonTemplate3/gui/DialogValidateMandatory.h
+    ../AmazonTemplate3/gui/DialogValidateMandatory.cpp
+    ../AmazonTemplate3/gui/DialogValidateMandatory.ui
+    ../AmazonTemplate3/gui/DialogSuggestEquivalent.h
+    ../AmazonTemplate3/gui/DialogSuggestEquivalent.cpp
+    ../AmazonTemplate3/gui/ComboBoxColumnDelegate.h
+    ../AmazonTemplate3/gui/ComboBoxColumnDelegate.cpp
+    ../AmazonTemplate3Lib/FileModelSources.h
+    ../AmazonTemplate3Lib/FileModelSources.cpp
+    ../AmazonTemplate3Lib/FileModelToFill.h
+    ../AmazonTemplate3Lib/FileModelToFill.cpp
+    ../AmazonTemplate3Lib/TableInfoExtractor.h
+    ../AmazonTemplate3Lib/TableInfoExtractor.cpp
+    ../../common/aicli/AbstractCli.h
+    ../../common/aicli/AbstractCli.cpp
+    ../../common/workingdirectory/WorkingDirectoryManager.h
+    ../../common/workingdirectory/WorkingDirectoryManager.cpp)
+target_include_directories(GenTemplateCliTests PRIVATE
+    ../AmazonTemplate3
+    ../AmazonTemplate3/gui
+    ../AmazonTemplate3/gui/panes
+    ../AmazonTemplate3Lib
+    ../../common
+    ../../common/openai
+    ../../common/aicli)
+target_link_libraries(GenTemplateCliTests PRIVATE AmazonTemplate3Lib_Tests Qt6::Test Qt6::Widgets Qt6::Network QCoro6::Core)
+add_test(NAME GenTemplateCliTests COMMAND GenTemplateCliTests)
+set_tests_properties(GenTemplateCliTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
+
 

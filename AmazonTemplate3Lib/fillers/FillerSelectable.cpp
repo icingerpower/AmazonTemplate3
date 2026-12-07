@@ -470,6 +470,7 @@ QCoro::Task<void> FillerSelectable::_fillSameLangCountry(
 
                         // Phase 1: Ask 2 times, agreement check
                         auto step = ::createSelectStep(vid + "_p1", marketplaceTo, fieldIdTo, valuesForAi, possibleValues);
+                        step->complexity = OpenAi2::Complexity::Simple;
                         step->neededReplies = 2;
                         step->chooseBest = OpenAi2::CHOOSE_ALL_SAME_OR_EMPTY; // Returns empty if not all same
 
@@ -523,6 +524,7 @@ QCoro::Task<void> FillerSelectable::_fillSameLangCountry(
                             // Phase 2: Ask 5 times, frequent
                             step->id = vid + "_p2"; // Change ID to avoid cache collision
                             step->cachingKey = step->id;
+                            step->complexity = OpenAi2::Complexity::Hard;
                             step->neededReplies = 5;
                             step->chooseBest = OpenAi2::CHOOSE_MOST_FREQUENT;
                             step->maxRetries = 10;

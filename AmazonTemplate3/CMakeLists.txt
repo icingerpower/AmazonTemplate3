@@ -15,6 +15,8 @@ include(gui/gui.cmake)
 
 set(PROJECT_SOURCES
         main.cpp
+        CliTemplateTransport.h
+        CliTemplateTransport.cpp
         SettingsTable.h
         SettingsTable.cpp
         TemuStoreModel.h
@@ -75,6 +77,8 @@ add_executable(aplus-women-shoes-refresh
     tools/aplus_women_shoes_refresh.cpp
     SettingsTable.h
     SettingsTable.cpp
+    ../../common/types/types.h
+    ../../common/types/types.cpp
     ../../common/workingdirectory/WorkingDirectoryManager.h
     ../../common/workingdirectory/WorkingDirectoryManager.cpp
 )
@@ -88,4 +92,30 @@ target_include_directories(aplus-women-shoes-refresh PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ../AmazonTemplate3Lib
     ../../common
+)
+
+add_executable(template-cli
+    tools/template_cli.cpp
+    CliTemplateTransport.h
+    CliTemplateTransport.cpp
+    SettingsTable.h
+    SettingsTable.cpp
+    ../../common/types/types.h
+    ../../common/types/types.cpp
+    ../../common/workingdirectory/WorkingDirectoryManager.h
+    ../../common/workingdirectory/WorkingDirectoryManager.cpp
+    ${AICLI_FILES}
+)
+set_target_properties(template-cli PROPERTIES AUTOUIC OFF)
+target_link_libraries(template-cli PRIVATE
+    Qt${QT_VERSION_MAJOR}::Widgets
+    Qt${QT_VERSION_MAJOR}::Network
+    AmazonTemplate3Lib
+)
+target_include_directories(template-cli PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ../AmazonTemplate3Lib
+    ../../common
+    ../../common/openai
+    ../../common/aicli
 )

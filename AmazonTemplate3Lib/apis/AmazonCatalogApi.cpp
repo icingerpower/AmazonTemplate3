@@ -86,6 +86,7 @@ QString AmazonCatalogApi::endpointForMarketplace(const QString& marketplaceId)
         "A1C3SOZRARQ6R3", // PL
         "AMEN7PMS3EDWL",  // BE
         "A28R8C7NBKEWEA", // IE
+        "A33AVAJ2PDY3EV", // TR
         "A2VIGQ35RCS4UG", // AE (MENA under EU SP-API endpoint)
         "A17E79C6D8DWNP"  // SA (MENA under EU SP-API endpoint)
     };
@@ -95,7 +96,9 @@ QString AmazonCatalogApi::endpointForMarketplace(const QString& marketplaceId)
         "A1AM78C64UM0Y8"  // MX
     };
     static const QStringList jpIds = {
-        "A1VC38T7YXB528"  // JP
+        "A1VC38T7YXB528", // JP
+        "A39IBJ37TRP1C6", // AU
+        "A19VAU5U5O7RUS"  // SG
     };
     if (euIds.contains(marketplaceId))
         return QStringLiteral("sellingpartnerapi-eu.amazon.com");
@@ -113,7 +116,7 @@ QString AmazonCatalogApi::lwaRegionForMarketplace(const QString& marketplaceId)
         "ATVPDKIKX0DER", "A2EUQ1WTGCTBG2", "A1AM78C64UM0Y8"
     };
     static const QStringList jpIds = {
-        "A1VC38T7YXB528"
+        "A1VC38T7YXB528", "A39IBJ37TRP1C6", "A19VAU5U5O7RUS"
     };
     if (naIds.contains(marketplaceId)) return QStringLiteral("NA");
     if (jpIds.contains(marketplaceId)) return QStringLiteral("JP");
@@ -1914,20 +1917,33 @@ static void collectEnumPairs(const QJsonValue &node, QMap<QString, QString> *out
 
 QCoro::Task<void> AmazonCatalogApi::_fetchPtSchema(QString marketplaceId,
                                                    QString productType,
-                                                   QByteArray* out)
+                                                   QByteArray* out,
+                                                   QString locale,
+                                                   QString* errorOut)
 {
     out->clear();
+    if (errorOut) errorOut->clear();
     if (productType.isEmpty()) co_return;
 
-    const QString cacheKey = productType + QLatin1Char(':') + marketplaceId;
+    const QString cacheKey = locale.isEmpty()
+            ? (productType + QLatin1Char(':') + marketplaceId)
+            : (productType + QLatin1Char(':') + marketplaceId + QLatin1Char(':') + locale);
     if (m_ptSchemaCache.contains(cacheKey)) {
         *out = m_ptSchemaCache.value(cacheKey);
         co_return;
     }
 
+    const QString lwaReg = lwaRegionForMarketplace(marketplaceId);
     QString token;
-    co_await _getAccessToken(lwaRegionForMarketplace(marketplaceId), &token);
-    if (token.isEmpty()) co_return;
+    co_await _getAccessToken(lwaReg, &token);
+    if (token.isEmpty()) {
+        if (errorOut) {
+            *errorOut = m_lastError.isEmpty()
+                    ? QStringLiteral("Missing %1 SP-API credentials").arg(lwaReg)
+                    : m_lastError;
+        }
+        co_return;
+    }
 
     // Step 1 — product type definition → presigned schema URL
     QUrl url;
@@ -1937,6 +1953,15 @@ QCoro::Task<void> AmazonCatalogApi::_fetchPtSchema(QString marketplaceId,
     QUrlQuery q;
     q.addQueryItem(QStringLiteral("marketplaceIds"), marketplaceId);
     q.addQueryItem(QStringLiteral("requirements"),   QStringLiteral("LISTING"));
+    if (!locale.isEmpty()) {
+        q.addQueryItem(QStringLiteral("locale"), locale);
+    }
+    const QString &sel = (lwaReg == QLatin1String("NA")) ? m_sellerIdNa
+                       : (lwaReg == QLatin1String("JP")) ? m_sellerIdJp
+                                                         : m_sellerIdEu;
+    if (!sel.isEmpty()) {
+        q.addQueryItem(QStringLiteral("sellerId"), sel);
+    }
     url.setQuery(q);
 
     QNetworkRequest req(url);
@@ -1946,10 +1971,16 @@ QCoro::Task<void> AmazonCatalogApi::_fetchPtSchema(QString marketplaceId,
     co_await qCoro(reply).waitForFinished();
     const int st = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QByteArray data = reply->readAll();
+    const QString netErr = reply->errorString();
     reply->deleteLater();
     if (st != 200) {
         qWarning() << "_fetchPtSchema: definitions HTTP" << st
-                   << "for" << productType << ":" << data.left(200);
+                   << "for" << productType << marketplaceId << locale << ":" << data.left(200);
+        if (errorOut) {
+            *errorOut = (st > 0)
+                    ? QStringLiteral("SP-API definitions HTTP %1").arg(st)
+                    : QStringLiteral("Network error: %1").arg(netErr);
+        }
         co_return;
     }
 
@@ -1957,20 +1988,361 @@ QCoro::Task<void> AmazonCatalogApi::_fetchPtSchema(QString marketplaceId,
         .value(QStringLiteral("schema")).toObject()
         .value(QStringLiteral("link")).toObject()
         .value(QStringLiteral("resource")).toString();
-    if (schemaUrl.isEmpty()) co_return;
+    if (schemaUrl.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("No schema link in SP-API response");
+        co_return;
+    }
 
     // Step 2 — download the schema (presigned S3 URL, no auth headers)
     QNetworkReply* sReply = _nam()->get(QNetworkRequest(QUrl(schemaUrl)));
     co_await qCoro(sReply).waitForFinished();
     const int sSt = sReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QByteArray schemaData = sReply->readAll();
+    const QString sNetErr = sReply->errorString();
     sReply->deleteLater();
     if (sSt != 200 || schemaData.isEmpty()) {
         qWarning() << "_fetchPtSchema: schema download HTTP" << sSt;
+        if (errorOut) {
+            *errorOut = (sSt > 0)
+                    ? QStringLiteral("Schema download HTTP %1").arg(sSt)
+                    : QStringLiteral("Schema download error: %1").arg(sNetErr);
+        }
         co_return;
     }
     m_ptSchemaCache.insert(cacheKey, schemaData);
     *out = schemaData;
+    co_return;
+}
+
+QString AmazonCatalogApi::marketplaceIdForCountry(const QString &countryCode)
+{
+    static const QHash<QString, QString> s_map = {
+        {QStringLiteral("UK"),  QStringLiteral("A1F83G8C2ARO7P")},
+        {QStringLiteral("GB"),  QStringLiteral("A1F83G8C2ARO7P")},
+        {QStringLiteral("DE"),  QStringLiteral("A1PA6795UKMFR9")},
+        {QStringLiteral("FR"),  QStringLiteral("A13V1IB3VIYZZH")},
+        {QStringLiteral("ES"),  QStringLiteral("A1RKKUPIHCS9HS")},
+        {QStringLiteral("IT"),  QStringLiteral("APJ6JRA9NG5V4")},
+        {QStringLiteral("NL"),  QStringLiteral("A1805IZSGTT6HS")},
+        {QStringLiteral("SE"),  QStringLiteral("A2NODRKZP88ZB9")},
+        {QStringLiteral("PL"),  QStringLiteral("A1C3SOZRARQ6R3")},
+        {QStringLiteral("BE"),  QStringLiteral("AMEN7PMS3EDWL")},
+        {QStringLiteral("IE"),  QStringLiteral("A28R8C7NBKEWEA")},
+        {QStringLiteral("TR"),  QStringLiteral("A33AVAJ2PDY3EV")},
+        {QStringLiteral("AE"),  QStringLiteral("A2VIGQ35RCS4UG")},
+        {QStringLiteral("SA"),  QStringLiteral("A17E79C6D8DWNP")},
+        {QStringLiteral("COM"), QStringLiteral("ATVPDKIKX0DER")},
+        {QStringLiteral("US"),  QStringLiteral("ATVPDKIKX0DER")},
+        {QStringLiteral("CA"),  QStringLiteral("A2EUQ1WTGCTBG2")},
+        {QStringLiteral("MX"),  QStringLiteral("A1AM78C64UM0Y8")},
+        {QStringLiteral("JP"),  QStringLiteral("A1VC38T7YXB528")},
+        {QStringLiteral("AU"),  QStringLiteral("A39IBJ37TRP1C6")},
+        {QStringLiteral("SG"),  QStringLiteral("A19VAU5U5O7RUS")},
+    };
+    return s_map.value(countryCode.trimmed().toUpper());
+}
+
+QStringList AmazonCatalogApi::spApiLocalesFor(const QString &countryCode, const QString &langCode)
+{
+    const QString c = countryCode.trimmed().toUpper();
+    const QString l = langCode.trimmed().toUpper();
+
+    QStringList out;
+    auto add = [&](const QString &loc) {
+        if (!loc.isEmpty() && !out.contains(loc))
+            out.append(loc);
+    };
+
+    if (l == QLatin1String("AR")) {
+        // Amazon SP-API Definitions uses ar_AE as the Arabic locale (including for SA);
+        // keep ar_SA as fallback in case Amazon accepts/adds it.
+        add(QStringLiteral("ar_AE"));
+        add(QStringLiteral("ar_SA"));
+    } else if (l == QLatin1String("EN")) {
+        if (c == QLatin1String("COM") || c == QLatin1String("US")) {
+            add(QStringLiteral("en_US"));
+        } else if (c == QLatin1String("CA")) {
+            add(QStringLiteral("en_CA"));
+            add(QStringLiteral("en_US"));
+        } else if (c == QLatin1String("AE") || c == QLatin1String("SA")) {
+            add(QStringLiteral("en_AE"));
+            add(QStringLiteral("en_GB"));
+        } else if (c == QLatin1String("AU")) {
+            add(QStringLiteral("en_AU"));
+            add(QStringLiteral("en_GB"));
+        } else if (c == QLatin1String("SG")) {
+            add(QStringLiteral("en_SG"));
+            add(QStringLiteral("en_GB"));
+        } else if (c == QLatin1String("IE")) {
+            add(QStringLiteral("en_IE"));
+            add(QStringLiteral("en_GB"));
+        } else {
+            // UK/GB, en_DE, en_FR, etc.
+            add(QStringLiteral("en_GB"));
+            add(QStringLiteral("en_US"));
+        }
+    } else if (l == QLatin1String("FR")) {
+        if (c == QLatin1String("CA")) {
+            add(QStringLiteral("fr_CA"));
+            add(QStringLiteral("fr_FR"));
+        } else if (c == QLatin1String("BE")) {
+            add(QStringLiteral("fr_BE"));
+            add(QStringLiteral("fr_FR"));
+        } else {
+            add(QStringLiteral("fr_FR"));
+        }
+    } else if (l == QLatin1String("NL")) {
+        if (c == QLatin1String("BE")) {
+            add(QStringLiteral("nl_BE"));
+            add(QStringLiteral("nl_NL"));
+        } else {
+            add(QStringLiteral("nl_NL"));
+        }
+    } else if (l == QLatin1String("DE")) {
+        add(QStringLiteral("de_DE"));
+    } else if (l == QLatin1String("ES")) {
+        if (c == QLatin1String("MX")) {
+            add(QStringLiteral("es_MX"));
+            add(QStringLiteral("es_ES"));
+        } else {
+            add(QStringLiteral("es_ES"));
+        }
+    } else if (l == QLatin1String("IT")) {
+        add(QStringLiteral("it_IT"));
+    } else if (l == QLatin1String("SE") || l == QLatin1String("SV")) {
+        add(QStringLiteral("sv_SE"));
+    } else if (l == QLatin1String("PL")) {
+        add(QStringLiteral("pl_PL"));
+    } else if (l == QLatin1String("TR")) {
+        add(QStringLiteral("tr_TR"));
+    } else if (l == QLatin1String("JP") || l == QLatin1String("JA")) {
+        add(QStringLiteral("ja_JP"));
+    } else if (!l.isEmpty() && !c.isEmpty()) {
+        const QString isoCountry = (c == QLatin1String("UK")) ? QStringLiteral("GB")
+                                 : (c == QLatin1String("COM")) ? QStringLiteral("US")
+                                                               : c;
+        add(l.toLower() + QLatin1Char('_') + isoCountry);
+    }
+    return out;
+}
+
+namespace {
+
+QJsonObject resolveJsonRef(const QJsonObject &root, const QJsonObject &obj, int depth = 0)
+{
+    if (depth > 8)
+        return obj;
+    const QString ref = obj.value(QStringLiteral("$ref")).toString();
+    if (!ref.startsWith(QLatin1String("#/")))
+        return obj;
+    const QStringList parts = ref.mid(2).split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    QJsonValue cur(root);
+    for (const QString &p : parts) {
+        if (!cur.isObject())
+            return obj;
+        cur = cur.toObject().value(p);
+    }
+    return cur.isObject() ? resolveJsonRef(root, cur.toObject(), depth + 1) : obj;
+}
+
+// Collects every subschema node matching property `propName` directly reachable from `node`
+// (crossing `items`, `$ref`, `allOf`, `anyOf`, `oneOf`, `then`, `else`, but never `if` or unrelated properties).
+void collectDirectPropertyNodes(const QJsonObject &root,
+                                const QJsonObject &rawNode,
+                                const QString &propName,
+                                QList<QJsonObject> *out,
+                                int depth = 0)
+{
+    if (depth > 16 || rawNode.isEmpty())
+        return;
+    const QJsonObject node = resolveJsonRef(root, rawNode);
+
+    const QJsonObject props = node.value(QStringLiteral("properties")).toObject();
+    if (props.contains(propName)) {
+        const QJsonValue v = props.value(propName);
+        if (v.isObject())
+            out->append(resolveJsonRef(root, v.toObject()));
+    }
+
+    const QJsonValue itemsVal = node.value(QStringLiteral("items"));
+    if (itemsVal.isObject()) {
+        collectDirectPropertyNodes(root, itemsVal.toObject(), propName, out, depth + 1);
+    } else if (itemsVal.isArray()) {
+        for (const QJsonValue &iv : itemsVal.toArray()) {
+            if (iv.isObject())
+                collectDirectPropertyNodes(root, iv.toObject(), propName, out, depth + 1);
+        }
+    }
+
+    for (const char *combiner : {"allOf", "anyOf", "oneOf"}) {
+        const QJsonArray arr = node.value(QLatin1String(combiner)).toArray();
+        for (const QJsonValue &branch : arr) {
+            if (branch.isObject())
+                collectDirectPropertyNodes(root, branch.toObject(), propName, out, depth + 1);
+        }
+    }
+    for (const char *condKey : {"then", "else"}) {
+        const QJsonValue branch = node.value(QLatin1String(condKey));
+        if (branch.isObject())
+            collectDirectPropertyNodes(root, branch.toObject(), propName, out, depth + 1);
+    }
+}
+
+// Collects localized display names (enumNames, falling back to enum) on a target leaf schema node
+// (crossing `items`, `$ref`, `allOf`, `anyOf`, `oneOf`, `then`, `else`, but never `if` or `properties`).
+void collectLeafEnumDisplayNames(const QJsonObject &root,
+                                 const QJsonObject &rawNode,
+                                 QSet<QString> *out,
+                                 int depth = 0)
+{
+    if (depth > 16 || rawNode.isEmpty())
+        return;
+    const QJsonObject node = resolveJsonRef(root, rawNode);
+
+    const QJsonArray en = node.value(QStringLiteral("enum")).toArray();
+    const QJsonArray names = node.value(QStringLiteral("enumNames")).toArray();
+    if (!en.isEmpty()) {
+        for (int i = 0; i < en.size(); ++i) {
+            const QString display = (i < names.size() && !names.at(i).toString().trimmed().isEmpty())
+                    ? names.at(i).toString().trimmed()
+                    : en.at(i).toVariant().toString().trimmed();
+            if (!display.isEmpty())
+                out->insert(display);
+        }
+    }
+
+    const QJsonValue itemsVal = node.value(QStringLiteral("items"));
+    if (itemsVal.isObject()) {
+        collectLeafEnumDisplayNames(root, itemsVal.toObject(), out, depth + 1);
+    } else if (itemsVal.isArray()) {
+        for (const QJsonValue &iv : itemsVal.toArray()) {
+            if (iv.isObject())
+                collectLeafEnumDisplayNames(root, iv.toObject(), out, depth + 1);
+        }
+    }
+
+    for (const char *combiner : {"allOf", "anyOf", "oneOf"}) {
+        const QJsonArray arr = node.value(QLatin1String(combiner)).toArray();
+        for (const QJsonValue &branch : arr) {
+            if (branch.isObject())
+                collectLeafEnumDisplayNames(root, branch.toObject(), out, depth + 1);
+        }
+    }
+    for (const char *condKey : {"then", "else"}) {
+        const QJsonValue branch = node.value(QLatin1String(condKey));
+        if (branch.isObject())
+            collectLeafEnumDisplayNames(root, branch.toObject(), out, depth + 1);
+    }
+}
+
+} // namespace
+
+QStringList AmazonCatalogApi::extractAttributePossibleValuesFromSchema(
+    const QByteArray &schemaData, const QString &fieldId)
+{
+    if (schemaData.isEmpty() || fieldId.trimmed().isEmpty())
+        return {};
+    const QJsonDocument doc = QJsonDocument::fromJson(schemaData);
+    if (!doc.isObject())
+        return {};
+    const QJsonObject root = doc.object();
+
+    // Normalize V02 field ID into schema property path segments:
+    //   "shaft#1.height#1.value"         -> {"shaft", "height", "value"}
+    //   "color#1.standardized_values#1"  -> {"color", "standardized_values"}
+    //   "style[marketplace_id=...]#1.value" -> {"style", "value"}
+    static const QRegularExpression bracketsRe(QStringLiteral(R"(\[[^\]]*\])"));
+    static const QRegularExpression hashNumRe(QStringLiteral(R"(#\d+$)"));
+    QString clean = fieldId.trimmed();
+    clean.remove(bracketsRe);
+    if (clean.contains(QLatin1Char(' ')))
+        clean = clean.section(QLatin1Char(' '), 0, 0);
+
+    const QStringList rawSegments = clean.split(QLatin1Char('.'), Qt::SkipEmptyParts);
+    QStringList segments;
+    segments.reserve(rawSegments.size());
+    for (QString seg : rawSegments) {
+        seg.remove(hashNumRe);
+        if (!seg.isEmpty())
+            segments.append(seg);
+    }
+    if (segments.isEmpty())
+        return {};
+
+    QList<QJsonObject> frontier = {root};
+    for (const QString &seg : segments) {
+        QList<QJsonObject> next;
+        for (const QJsonObject &node : frontier) {
+            collectDirectPropertyNodes(root, node, seg, &next);
+        }
+        frontier = std::move(next);
+        if (frontier.isEmpty())
+            return {};
+    }
+
+    QSet<QString> valuesSet;
+    for (const QJsonObject &leaf : frontier) {
+        collectLeafEnumDisplayNames(root, leaf, &valuesSet);
+    }
+
+    QStringList values(valuesSet.begin(), valuesSet.end());
+    std::sort(values.begin(), values.end(), [](const QString &a, const QString &b) {
+        return a.compare(b, Qt::CaseInsensitive) < 0;
+    });
+    return values;
+}
+
+QCoro::Task<void> AmazonCatalogApi::fetchAttributePossibleValues(
+    QString countryCode,
+    QString langCode,
+    QString productType,
+    QStringList fieldIds,
+    QHash<QString, QStringList>* fieldIdToValuesOut,
+    QString* errorOut)
+{
+    fieldIdToValuesOut->clear();
+    if (errorOut) errorOut->clear();
+
+    const QString mpId = marketplaceIdForCountry(countryCode);
+    if (mpId.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Unknown marketplace for country '%1'").arg(countryCode);
+        co_return;
+    }
+
+    QStringList locales = spApiLocalesFor(countryCode, langCode);
+    if (locales.isEmpty()) {
+        locales.append(QString());
+    }
+
+    QByteArray schemaData;
+    QString lastErr;
+    for (const QString &loc : std::as_const(locales)) {
+        co_await _fetchPtSchema(mpId, productType, &schemaData, loc, &lastErr);
+        if (!schemaData.isEmpty()) {
+            break;
+        }
+    }
+    // Final fallback without explicit locale if all locale attempts returned HTTP 400.
+    if (schemaData.isEmpty() && !locales.contains(QString())) {
+        co_await _fetchPtSchema(mpId, productType, &schemaData, QString(), &lastErr);
+    }
+
+    if (schemaData.isEmpty()) {
+        if (errorOut) {
+            *errorOut = lastErr.isEmpty()
+                    ? QStringLiteral("Could not fetch SP-API schema for %1/%2 (%3)")
+                          .arg(countryCode, langCode, productType)
+                    : lastErr;
+        }
+        co_return;
+    }
+
+    for (const QString &fid : std::as_const(fieldIds)) {
+        const QStringList vals = extractAttributePossibleValuesFromSchema(schemaData, fid);
+        if (!vals.isEmpty()) {
+            fieldIdToValuesOut->insert(fid, vals);
+        }
+    }
     co_return;
 }
 

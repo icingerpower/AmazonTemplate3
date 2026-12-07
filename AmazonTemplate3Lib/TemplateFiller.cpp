@@ -96,11 +96,29 @@ void TemplateFiller::setTemplates(
     m_productType = productType;
     m_templateFromPath = templateFromPath;
     m_templateToPaths = templateToPaths;
-    if (m_templateToPaths.contains(m_templateFromPath))
+    const bool hadFromPath = m_templateToPaths.contains(m_templateFromPath);
+    if (hadFromPath)
     {
         m_templateToPaths.removeAll(m_templateFromPath);
+    }
+    // Prioritize target workbooks that already have a *FILLED* output on disk
+    // (e.g. COM/UK/DE) ahead of newly added countries (e.g. AE/SA) so in-memory
+    // same-language caches are populated from existing countries first.
+    std::stable_sort(m_templateToPaths.begin(), m_templateToPaths.end(),
+                     [](const QString &a, const QString &b) {
+        QString filledA = a;
+        filledA.replace(QStringLiteral("TOFILL"), QStringLiteral("FILLED"));
+        QString filledB = b;
+        filledB.replace(QStringLiteral("TOFILL"), QStringLiteral("FILLED"));
+        const bool existsA = (filledA != a) && QFileInfo::exists(filledA);
+        const bool existsB = (filledB != b) && QFileInfo::exists(filledB);
+        return existsA && !existsB;
+    });
+    if (hadFromPath)
+    {
         m_templateToPaths.insert(0, m_templateFromPath);
     }
+    m_aiIniCache.clear();
     m_templateSourcePaths = templateSourcePaths;
     m_countryCodeFrom = _get_countryCode(templateFromPath);
     m_langCodeFrom = _get_langCode(templateFromPath);
@@ -622,6 +640,107 @@ TemplateFiller::checkPossibleValues()
     return marketplace_countryCode_langCode_productType_fieldId_possibleValues;
 }
 
+QMap<QString, QHash<QString, QStringList>> TemplateFiller::collectAvailablePossibleValuesByCountry(
+        const QString &marketplace,
+        const QString &productType) const
+{
+    QMap<QString, QHash<QString, QStringList>> result;
+    QStringList filePaths;
+    if (!m_templateFromPath.isEmpty())
+        filePaths << m_templateFromPath;
+    for (const QString &p : m_templateToPaths)
+    {
+        if (!p.isEmpty() && !filePaths.contains(p))
+            filePaths << p;
+    }
+
+    auto sortValues = [](const QSet<QString> &vals) -> QStringList {
+        QStringList list(vals.begin(), vals.end());
+        std::sort(list.begin(), list.end(), [](const QString &a, const QString &b) {
+            return a.compare(b, Qt::CaseInsensitive) < 0;
+        });
+        return list;
+    };
+
+    for (const QString &filePath : std::as_const(filePaths))
+    {
+        QXlsx::Document doc(filePath);
+        if (!doc.load())
+            continue;
+        if (_get_marketplace(doc) != marketplace)
+            continue;
+        const QString docProductType = _get_productType(doc);
+        if (docProductType.compare(productType, Qt::CaseInsensitive) != 0)
+            continue;
+
+        const QString countryCode = _get_countryCode(filePath);
+        const QString langCode = _get_langCode(filePath);
+        const QString localeKey = countryCode + QLatin1Char('|') + langCode;
+
+        const auto fieldId_possibleValues = _get_fieldId_possibleValues(doc);
+        for (auto it = fieldId_possibleValues.cbegin(); it != fieldId_possibleValues.cend(); ++it)
+        {
+            QSet<QString> vals = it.value();
+            if (vals.isEmpty())
+                continue;
+            if (m_attributeValueReplacedTable)
+            {
+                m_attributeValueReplacedTable->replaceIfContains(
+                            marketplace, countryCode, langCode, docProductType, it.key(), vals);
+            }
+            if (!vals.isEmpty())
+            {
+                result[localeKey][it.key()] = sortValues(vals);
+            }
+        }
+    }
+
+    if (m_attributePossibleMissingTable)
+    {
+        const int rows = m_attributePossibleMissingTable->rowCount();
+        for (int r = 0; r < rows; ++r)
+        {
+            const QString rowMkt = m_attributePossibleMissingTable->data(
+                        m_attributePossibleMissingTable->index(r, 0)).toString().trimmed();
+            const QString rowCountry = m_attributePossibleMissingTable->data(
+                        m_attributePossibleMissingTable->index(r, 1)).toString().trimmed();
+            const QString rowLang = m_attributePossibleMissingTable->data(
+                        m_attributePossibleMissingTable->index(r, 2)).toString().trimmed();
+            const QString rowPt = m_attributePossibleMissingTable->data(
+                        m_attributePossibleMissingTable->index(r, 3)).toString().trimmed();
+            const QString rowAttr = m_attributePossibleMissingTable->data(
+                        m_attributePossibleMissingTable->index(r, 4)).toString().trimmed();
+            const QString rowValsRaw = m_attributePossibleMissingTable->data(
+                        m_attributePossibleMissingTable->index(r, 5)).toString().trimmed();
+
+            if (rowMkt != marketplace
+                    || rowPt.compare(productType, Qt::CaseInsensitive) != 0
+                    || rowValsRaw.isEmpty()
+                    || rowValsRaw.compare(QStringLiteral("TODO"), Qt::CaseInsensitive) == 0)
+            {
+                continue;
+            }
+            const QString localeKey = rowCountry + QLatin1Char('|') + rowLang;
+            if (result[localeKey].contains(rowAttr))
+                continue;
+
+            QSet<QString> vals;
+            for (const QString &part : rowValsRaw.split(CELL_SEP, Qt::SkipEmptyParts))
+            {
+                const QString trimmed = part.trimmed();
+                if (!trimmed.isEmpty() && trimmed.compare(QStringLiteral("TODO"), Qt::CaseInsensitive) != 0)
+                    vals.insert(trimmed);
+            }
+            if (!vals.isEmpty())
+            {
+                result[localeKey][rowAttr] = sortValues(vals);
+            }
+        }
+    }
+
+    return result;
+}
+
 QSet<QString> TemplateFiller::_getFieldIdsToProcess(
         const QHash<QString, int> &fieldId_index_from) const
 {
@@ -860,8 +979,10 @@ QCoro::Task<void> TemplateFiller::prepareForValidation()
 QCoro::Task<void> TemplateFiller::fillValues()
 {
     m_aiFailureTable->clear();
+    _reportProgress(QObject::tr("Preparing validation..."));
     co_await prepareForValidation();
     m_sku_imagePreviewFilePath = checkPreviewImages();
+    _reportProgress(QObject::tr("Checking age/gender equivalences..."));
     co_await _readAgeGender();
     _fillValuesSources();
     m_sku_fieldId_fromValues = _get_sku_fieldId_fromValues(m_templateFromPath);
@@ -877,6 +998,7 @@ QCoro::Task<void> TemplateFiller::fillValues()
     const auto &langCodeFrom = _get_langCode(m_templateFromPath);
     const auto &countryCodeFrom = _get_countryCode(m_templateFromPath);
 
+    _reportProgress(QObject::tr("Describing product images..."));
     co_await AbstractFiller::fillValuesForAi(this
                                              , parentSku_variation_skus
                                              , productTypeFrom
@@ -889,8 +1011,11 @@ QCoro::Task<void> TemplateFiller::fillValues()
                                              , m_sku_attribute_valuesForAi);
     Q_ASSERT(m_sku_attribute_valuesForAi.begin().value().size() > 0);
 
-    for (const auto &targetPath : m_templateToPaths) // TODO check order and make sure from is made first for possible values
+    const int totalTargets = m_templateToPaths.size();
+    for (int targetIdx = 0; targetIdx < totalTargets; ++targetIdx)
     {
+        const auto &targetPath = m_templateToPaths[targetIdx];
+        const QString targetFileName = QFileInfo(targetPath).fileName();
         QXlsx::Document docTo{targetPath};
         const auto &countryCodeTo = _get_countryCode(targetPath);
         const auto &langCodeTo = _get_langCode(targetPath);
@@ -898,6 +1023,10 @@ QCoro::Task<void> TemplateFiller::fillValues()
         const auto &productTypeTo = _get_productType(docTo);
         const auto &fieldId_index = _get_fieldId_index(docTo);
 
+        _reportProgress(QObject::tr("[%1/%2] %3 (%4/%5)")
+                            .arg(targetIdx + 1)
+                            .arg(totalTargets)
+                            .arg(targetFileName, countryCodeTo, langCodeTo));
 
         for (const auto &filler : AbstractFiller::ALL_FILLERS_SORTED)
         {
@@ -924,6 +1053,10 @@ QCoro::Task<void> TemplateFiller::fillValues()
                         if (!anySkuHasValue)
                             continue;
                     }
+                    _reportProgress(QObject::tr("[%1/%2] %3 (%4/%5) — %6")
+                                        .arg(targetIdx + 1)
+                                        .arg(totalTargets)
+                                        .arg(targetFileName, countryCodeTo, langCodeTo, fieldIdFrom));
                     qDebug() << "TemplateFiller Loop. Filler:" << filler << countryCodeTo << langCodeTo << "Field:" << fieldIdFrom << "START";
                     try
                     {
@@ -970,6 +1103,7 @@ QCoro::Task<void> TemplateFiller::fillValues()
         }
 
     }
+    _reportProgress(QObject::tr("Saving filled templates..."));
     _saveTemplates();
     co_return;
 }
@@ -1135,15 +1269,65 @@ void TemplateFiller::_saveTemplates()
     }
 }
 
+void TemplateFiller::setProgressCallback(ProgressCallback callback)
+{
+    m_progressCallback = std::move(callback);
+}
+
+void TemplateFiller::_reportProgress(const QString &status) const
+{
+    if (m_progressCallback)
+    {
+        m_progressCallback(status);
+    }
+}
+
 const QHash<QString, QString> &TemplateFiller::sku_imagePreviewFilePath() const
 {
     return m_sku_imagePreviewFilePath;
 }
 
+static QMutex s_aiIniMutex;
+
+const QHash<QString, QString> &TemplateFiller::_aiIniValues(const QString &settingsFileName) const
+{
+    Q_ASSERT(settingsFileName.endsWith(".ini"));
+    const QString settingsFilePath = m_workingDir.absoluteFilePath(settingsFileName);
+    const QFileInfo fi(settingsFilePath);
+    const QDateTime mtime = fi.exists() ? fi.lastModified() : QDateTime();
+    const qint64 fsize = fi.exists() ? fi.size() : -1;
+
+    auto it = m_aiIniCache.find(settingsFileName);
+    if (it != m_aiIniCache.end() && it->lastModified == mtime && it->fileSize == fsize)
+    {
+        return it->values;
+    }
+
+    AiIniCacheEntry entry;
+    entry.lastModified = mtime;
+    entry.fileSize = fsize;
+    if (fi.exists())
+    {
+        QSettings settings{settingsFilePath, QSettings::IniFormat};
+        const QStringList keys = settings.allKeys();
+        entry.values.reserve(keys.size());
+        for (const QString &key : keys)
+        {
+            entry.values.insert(key, settings.value(key).toString());
+        }
+    }
+    return m_aiIniCache.insert(settingsFileName, std::move(entry)).value().values;
+}
+
 void TemplateFiller::saveAiValue(
         const QString &settingsFileName, const QHash<QString, QString> &id_values) const
 {
-    const QString &settingsFilePath = m_workingDir.absoluteFilePath(settingsFileName);
+    Q_ASSERT(settingsFileName.endsWith(".ini"));
+    if (id_values.isEmpty())
+        return;
+
+    const QString settingsFilePath = m_workingDir.absoluteFilePath(settingsFileName);
+    QMutexLocker locker(&s_aiIniMutex);
     QSettings settings{settingsFilePath, QSettings::IniFormat};
     for (auto it = id_values.begin();
          it != id_values.end(); ++it)
@@ -1151,27 +1335,46 @@ void TemplateFiller::saveAiValue(
         settings.setValue(it.key(), it.value());
     }
     settings.sync();
+
+    auto itCache = m_aiIniCache.find(settingsFileName);
+    if (itCache != m_aiIniCache.end())
+    {
+        for (auto it = id_values.begin(); it != id_values.end(); ++it)
+        {
+            itCache->values.insert(it.key(), it.value());
+        }
+        const QFileInfo fi(settingsFilePath);
+        itCache->lastModified = fi.lastModified();
+        itCache->fileSize = fi.size();
+    }
 }
 
 void TemplateFiller::saveAiValue(const QString &settingsFileName, const QString &id, const QString &value) const
 {
     Q_ASSERT(settingsFileName.endsWith(".ini"));
-    const QString &settingsFilePath = m_workingDir.absoluteFilePath(settingsFileName);
+    const QString settingsFilePath = m_workingDir.absoluteFilePath(settingsFileName);
 
-    static QMutex settingsWriteMutex;
-    QMutexLocker locker(&settingsWriteMutex);
+    QMutexLocker locker(&s_aiIniMutex);
     QSettings settings{settingsFilePath, QSettings::IniFormat};
     settings.setValue(id, value);
     settings.sync();
+
+    auto itCache = m_aiIniCache.find(settingsFileName);
+    if (itCache != m_aiIniCache.end())
+    {
+        itCache->values.insert(id, value);
+        const QFileInfo fi(settingsFilePath);
+        itCache->lastModified = fi.lastModified();
+        itCache->fileSize = fi.size();
+    }
     qDebug() << "saveAiValue:" << id << "ok=" << settings.contains(id);
 }
 
 bool TemplateFiller::hasAiValue(const QString &settingsFileName, const QString &id) const
 {
-    Q_ASSERT(settingsFileName.endsWith(".ini"));
-    const QString &settingsFilePath = m_workingDir.absoluteFilePath(settingsFileName);
-    QSettings settings{settingsFilePath, QSettings::IniFormat};
-    const bool result = settings.contains(id);
+    QMutexLocker locker(&s_aiIniMutex);
+    const auto &values = _aiIniValues(settingsFileName);
+    const bool result = values.contains(id);
     if (!result)
         qDebug() << "hasAiValue MISS:" << id;
     return result;
@@ -1179,10 +1382,65 @@ bool TemplateFiller::hasAiValue(const QString &settingsFileName, const QString &
 
 QString TemplateFiller::getAiReply(const QString &settingsFileName, const QString &id) const
 {
-    Q_ASSERT(settingsFileName.endsWith(".ini"));
-    const QString &settingsFilePath = m_workingDir.absoluteFilePath(settingsFileName);
-    QSettings settings{settingsFilePath, QSettings::IniFormat};
-    return settings.value(id).toString();
+    QMutexLocker locker(&s_aiIniMutex);
+    const auto &values = _aiIniValues(settingsFileName);
+    return values.value(id);
+}
+
+QString TemplateFiller::findAiReplyForLanguage(const QString &settingsFileName,
+                                               const QString &valueId,
+                                               const QString &marketplaceTo,
+                                               const QString &countryCodeTo,
+                                               const QString &langCodeTo) const
+{
+    QMutexLocker locker(&s_aiIniMutex);
+    const auto &values = _aiIniValues(settingsFileName);
+    auto exactIt = values.constFind(valueId);
+    if (exactIt != values.constEnd() && !exactIt.value().isEmpty())
+    {
+        return exactIt.value();
+    }
+
+    const QString exactPrefix = QStringLiteral("all_%1_%2_%3_")
+                                    .arg(marketplaceTo, countryCodeTo, langCodeTo);
+    if (!valueId.startsWith(exactPrefix))
+    {
+        return {};
+    }
+
+    const QString suffix = valueId.mid(exactPrefix.size());
+    const QString mktPrefix = QStringLiteral("all_%1_").arg(marketplaceTo);
+    const QString langSuffix = QStringLiteral("_%1_%2").arg(langCodeTo, suffix);
+
+    static const QStringList kPreferredCountries = {
+        QStringLiteral("COM"), QStringLiteral("UK"), QStringLiteral("FR"),
+        QStringLiteral("DE"), QStringLiteral("ES"), QStringLiteral("IT"),
+        QStringLiteral("NL"), QStringLiteral("JP"), QStringLiteral("PL"),
+        QStringLiteral("SE"), QStringLiteral("TR"), QStringLiteral("SA"),
+        QStringLiteral("AE"), QStringLiteral("CA"), QStringLiteral("IE"),
+        QStringLiteral("BE"), QStringLiteral("MX"), QStringLiteral("AU")
+    };
+    for (const QString &candCountry : kPreferredCountries)
+    {
+        if (candCountry == countryCodeTo)
+            continue;
+        const QString candKey = mktPrefix + candCountry + langSuffix;
+        auto it = values.constFind(candKey);
+        if (it != values.constEnd() && !it.value().isEmpty())
+        {
+            return it.value();
+        }
+    }
+
+    for (auto it = values.constBegin(); it != values.constEnd(); ++it)
+    {
+        const QString &key = it.key();
+        if (key.startsWith(mktPrefix) && key.endsWith(langSuffix) && !it.value().isEmpty())
+        {
+            return it.value();
+        }
+    }
+    return {};
 }
 
 QString TemplateFiller::_get_cellVal(QXlsx::Document &doc, int row, int col) const
@@ -1206,6 +1464,8 @@ QStringList TemplateFiller::findPreviousTemplatePath() const
         const QString &filePath = it.next();
         qDebug() << "TemplateFiller::findPreviousTemplatePath...reading: " << filePath;
         QXlsx::Document doc{filePath};
+        if (!doc.load())
+            continue;
         _selectTemplateSheet(doc);
 
         const auto &fieldId_index = _get_fieldId_index(doc);
@@ -1241,9 +1501,9 @@ QString TemplateFiller::_get_productType(QXlsx::Document &doc) const
     int rowData = _getRowFieldId(version) + 1;
 
     auto cellProductType = doc.cellAt(rowData + 2, indColProductType + 1); // +2 in case exemple row
-    if (cellProductType)
+    if (cellProductType && !cellProductType->value().toString().trimmed().isEmpty())
     {
-        return cellProductType->value().toString();
+        return cellProductType->value().toString().trimmed();
     }
     else
     {
@@ -1505,6 +1765,8 @@ void TemplateFiller::_selectTemplateSheet(QXlsx::Document &doc) const
         , "Şablon"
         , "Gabarit"
         , "テンプレート"
+        , "النموذج"
+        , "نموذج"
         , "القالب"
         , "قالب"
     };
@@ -1577,6 +1839,7 @@ void TemplateFiller::_selectValidValuesSheet(QXlsx::Document &doc) const
         , "Poprawne wartości"
         , "Geçerli Değerler"
         , "推奨値"
+        , "القيم الصحيحة"
         , "القيم الصالحة"
         , "القيم المعتمدة"
     };

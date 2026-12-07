@@ -12,14 +12,82 @@
   </property>
   <layout class="QVBoxLayout" name="verticalLayout_3">
    <item>
-    <layout class="QHBoxLayout" name="horizontalLayout">
+    <layout class="QHBoxLayout" name="horizontalLayoutAiBackend">
      <item>
-      <widget class="QComboBox" name="comboBoxCli">
-       <property name="toolTip">
-        <string>AI CLI used to diagnose and suggest fixes (e.g. missing equivalent values)</string>
+      <widget class="QLabel" name="labelAiMode">
+       <property name="text">
+        <string>AI engine:</string>
        </property>
       </widget>
      </item>
+     <item>
+      <widget class="QRadioButton" name="radioButtonOpenAi">
+       <property name="text">
+        <string>OpenAI API</string>
+       </property>
+       <property name="checked">
+        <bool>true</bool>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QRadioButton" name="radioButtonCli">
+       <property name="text">
+        <string>CLI</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="labelCliSimple">
+       <property name="text">
+        <string>Simple:</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QComboBox" name="comboBoxCliSimple">
+       <property name="enabled">
+        <bool>false</bool>
+       </property>
+       <property name="toolTip">
+        <string>AI CLI used for simpler/routine template queries (e.g. Medium / Flash)</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QLabel" name="labelCliHard">
+       <property name="text">
+        <string>Hard:</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="QComboBox" name="comboBoxCliHard">
+       <property name="enabled">
+        <bool>false</bool>
+       </property>
+       <property name="toolTip">
+        <string>AI CLI used for complex queries (vision, titles, bullets, descriptions, retry escalations, diagnostics)</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer name="horizontalSpacerAiBackend">
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>40</width>
+         <height>20</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+    </layout>
+   </item>
+   <item>
+    <layout class="QHBoxLayout" name="horizontalLayout">
      <item>
       <widget class="QLabel" name="label">
        <property name="text">

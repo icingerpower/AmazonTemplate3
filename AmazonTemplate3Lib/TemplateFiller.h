@@ -1,6 +1,9 @@
 #ifndef TEMPLATEFILLER_H
 #define TEMPLATEFILLER_H
 
+#include <functional>
+
+#include <QDateTime>
 #include <QString>
 #include <QStringList>
 #include <QDir>
@@ -49,6 +52,12 @@ public:
     void checkKeywords();
     QHash<QString, QString> checkPreviewImages();
     QHash<QString, QHash<QString, QHash<QString, QHash<QString, QHash<QString, QSet<QString>>>>>> checkPossibleValues();
+    // Read-only collection of available possible values per "COUNTRY|LANG" for a given
+    // (marketplace, productType) across all loaded templates plus non-TODO rows in
+    // AttributePossibleMissingTable. Used as fallback sources when SP-API has no enum.
+    QMap<QString, QHash<QString, QStringList>> collectAvailablePossibleValuesByCountry(
+            const QString &marketplace,
+            const QString &productType) const;
     void buildAttributes();
     void checkColumnsFilled();
     QCoro::Task<void> fillValues();
@@ -90,11 +99,22 @@ public:
     QList<TemplateLocale> getTargetTemplateLocales() const;
     QSet<QString> getAllFieldIds() const;
 
+    using ProgressCallback = std::function<void(const QString &status)>;
+    void setProgressCallback(ProgressCallback callback);
+
     const QHash<QString, QString> &sku_imagePreviewFilePath() const;
     void saveAiValue(const QString &settingsFileName, const QString &id, const QString &value) const;
     void saveAiValue(const QString &settingsFileName, const QHash<QString, QString> &id_values) const;
     bool hasAiValue(const QString &settingsFileName, const QString &id) const;
     QString getAiReply(const QString &settingsFileName, const QString &id) const;
+    // Returns cached reply for exact valueId, or if missing, falls back to an
+    // existing cached reply for the same (marketplaceTo, langCodeTo, suffix)
+    // from another country (e.g. reusing COM_EN bullets/texts for AE_EN / DE_EN).
+    QString findAiReplyForLanguage(const QString &settingsFileName,
+                                   const QString &valueId,
+                                   const QString &marketplaceTo,
+                                   const QString &countryCodeTo,
+                                   const QString &langCodeTo) const;
     QSharedPointer<QSettings> settingsCommon() const; // Settings of current working directory
     QSharedPointer<QSettings> settingsProducts() const; // Settings of current working directory
 
@@ -179,6 +199,15 @@ private:
     void _saveTemplates();
     QHash<QString, QString> m_sku_imagePreviewFilePath;
     QMap<QString, QString> m_skuPattern_customInstructions;
+    ProgressCallback m_progressCallback;
+    void _reportProgress(const QString &status) const;
+    struct AiIniCacheEntry {
+        QDateTime lastModified;
+        qint64 fileSize = -1;
+        QHash<QString, QString> values;
+    };
+    mutable QHash<QString, AiIniCacheEntry> m_aiIniCache;
+    const QHash<QString, QString> &_aiIniValues(const QString &settingsFileName) const;
     friend class TemplateFillerTests;
 };
 

@@ -238,9 +238,35 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
     m_catNameLabel = new QLabel(tr("(no category)"), this);
     m_catNameLabel->setStyleSheet(QStringLiteral("color: gray;"));
     m_suggestBtn = new QPushButton(tr("Suggest"), this);
+    m_suggestBtn->setToolTip(
+        tr("Step 1 (Category) — Fast option: asks Temu's API to recommend categories "
+           "from the product title and bullets.\n"
+           "• Alternative to \"Auto-pick (AI)\" and \"Browse…\" — use only one, "
+           "and skip if the category is already correct.\n"
+           "• Temu returns numeric IDs only; full names appear only for categories "
+           "previously cached via Auto-pick (AI) or Browse.\n"
+           "• Picking a category automatically loads its attributes below."));
     m_aiPickBtn  = new QPushButton(tr("Auto-pick (AI)"), this);
+    m_aiPickBtn->setToolTip(
+        tr("Step 1 (Category) — AI option: uses the AI CLI to search Temu's named "
+           "category tree and propose matching leaf categories (with full paths).\n"
+           "• Alternative to \"Suggest\" and \"Browse…\" — use only one, "
+           "and skip if the category is already correct.\n"
+           "• Slower than Suggest, but always shows full category names and caches "
+           "them for future products.\n"
+           "• Picking a category automatically loads its attributes below."));
     m_browseBtn  = new QPushButton(tr("Browse…"), this);
+    m_browseBtn->setToolTip(
+        tr("Step 1 (Category) — Manual option: drill down Temu's category tree "
+           "level by level to pick a leaf category.\n"
+           "• Alternative to \"Suggest\" and \"Auto-pick (AI)\".\n"
+           "• Picking a category automatically loads its attributes below."));
     m_loadCatBtn = new QPushButton(tr("Load attributes"), this);
+    m_loadCatBtn->setToolTip(
+        tr("Re-checks the store and reloads the attribute form for the category ID "
+           "on the left.\n"
+           "Only needed if you typed a category ID manually (Suggest, Auto-pick (AI), "
+           "and Browse load attributes automatically)."));
     auto *catRow = new QHBoxLayout;
     catRow->addWidget(new QLabel(tr("Category:"), this));
     catRow->addWidget(m_catIdEdit);
@@ -358,9 +384,14 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
     auto *attrBox = new QGroupBox(tr("Attributes (missing required ones in red)"), this);
     auto *attrBoxLay = new QVBoxLayout(attrBox);
     auto *aiPickAttrsBtn = new QPushButton(tr("Pick by AI (from images)"), this);
-    aiPickAttrsBtn->setToolTip(tr("Looks at the product images (and text) and fills the "
-                                  "attributes it can confidently determine, choosing only "
-                                  "from each attribute's allowed values. Skips the rest."));
+    aiPickAttrsBtn->setToolTip(
+        tr("Step 2 (Attributes) — Click AFTER the category is set and its "
+           "attributes are loaded.\n"
+           "• Asks the AI CLI to inspect the product photos (and title/bullets) "
+           "and fill as many attributes as it can determine.\n"
+           "• Picks only from each attribute's allowed values (uses text only "
+           "for material/fabric) and skips anything uncertain.\n"
+           "• Review the picks and manually fill any remaining red (required) fields."));
     connect(aiPickAttrsBtn, &QPushButton::clicked, this,
             [this]() { m_attrAiTask = _aiPickAttributes(); });
     attrBoxLay->addWidget(aiPickAttrsBtn);

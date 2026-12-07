@@ -139,6 +139,8 @@ QSharedPointer<OpenAi2::StepMultipleAskAi> createStep(
     step->name = "Translate product title";
     step->neededReplies = 2;
     step->gptModel = "gpt-5.2";
+    step->complexity = OpenAi2::Complexity::Simple;
+    step->bestReplyComplexity = OpenAi2::Complexity::Hard;
     step->getPrompt = [titleBody, langCodeTo, arabic, rules](int) {
         const QString casingRule = arabic
                 ? QStringLiteral("Use standard Western Arabic digits (0-9) for all numbers and measurements, "
