@@ -51,6 +51,8 @@ add_library(AmazonTemplate3Lib STATIC
   apis/AmazonInventoryApi.cpp
   apis/ImageHostUploader.h
   apis/ImageHostUploader.cpp
+  apis/CjDropshippingApi.h
+  apis/CjDropshippingApi.cpp
   pricing/AmazonPricingRepository.h
   pricing/AmazonPricingRepository.cpp
   pricing/PricingData.h
@@ -195,6 +197,8 @@ add_library(AmazonTemplate3Lib_Tests STATIC
   apis/AmazonInventoryApi.cpp
   apis/ImageHostUploader.h
   apis/ImageHostUploader.cpp
+  apis/CjDropshippingApi.h
+  apis/CjDropshippingApi.cpp
   pricing/AmazonPricingRepository.h
   pricing/AmazonPricingRepository.cpp
   pricing/PricingData.h

@@ -15,6 +15,7 @@ QT_END_NAMESPACE
 class QStandardItemModel;
 class QLabel;
 class QButtonGroup;
+class QRadioButton;
 
 class PanePricing : public QWidget {
     Q_OBJECT
@@ -30,8 +31,6 @@ class PanePricing : public QWidget {
   private:
     void changed();
     void restoreSort();
-    void saveFilters();
-    void loadFilter(int index);
     void rebuildChoices();
     void viewAllPrices();
     bool validRules() const;
@@ -49,9 +48,11 @@ class PanePricing : public QWidget {
     QStandardItemModel *m_prices;
     QLabel *m_status;
     QButtonGroup *m_modes;
+    QRadioButton *m_radioIncreaseOnly = nullptr;
+    QRadioButton *m_radioDecreaseOnly = nullptr;
+    QRadioButton *m_radioIncreaseDecrease = nullptr;
     QList<Pricing::Market> m_markets;
     QString m_region;
-    QJsonArray m_filters;
     QHash<QString, double> m_overrides;
     double m_default = -1;
     Pricing::Direction m_direction = Pricing::Direction::Increase;

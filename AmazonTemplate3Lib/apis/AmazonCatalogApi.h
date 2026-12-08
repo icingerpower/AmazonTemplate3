@@ -362,6 +362,39 @@ public:
                                             QString* detailsOut = nullptr,
                                             QStringList* missingAttrNamesOut = nullptr);
 
+    // Pure SP-API payload builders for offer-only FBM listings (no title, bullets,
+    // images, or parentage — attached to an existing ASIN via merchant_suggested_asin).
+    static QJsonObject buildOfferOnlyPutBody(const QString &marketplaceId,
+                                             const QString &asin,
+                                             const QString &productType,
+                                             const QString &currency,
+                                             double price,
+                                             int quantity);
+    static QJsonObject buildFbmQuantityPatchBody(const QString &productType,
+                                                 int quantity);
+
+    // Direct Listings Items API PUT with requirements=LISTING_OFFER_ONLY.
+    // Creates a standalone MFN/FBM offer (<fbaSku>-FBM) against an existing ASIN.
+    // GCC 13 ICE workaround: params by value.
+    QCoro::Task<void> putListingOfferOnly(QString marketplaceId,
+                                          QString sku,
+                                          QString asin,
+                                          QString productType,
+                                          QString currency,
+                                          double price,
+                                          int quantity,
+                                          bool *success,
+                                          QString *detailsOut = nullptr);
+
+    // Direct Listings Items API PATCH updating fulfillment_availability (DEFAULT)
+    // quantity on an existing FBM SKU. GCC 13 ICE workaround: params by value.
+    QCoro::Task<void> patchListingFbmQuantity(QString marketplaceId,
+                                              QString sku,
+                                              QString productType,
+                                              int quantity,
+                                              bool *success,
+                                              QString *detailsOut = nullptr);
+
     // Builds and uploads a JSON_LISTINGS_FEED variation relationship feed via the Feeds API.
     // Fetches nothing — all data is passed in. Polls until DONE (3 min max).
     // Returns a human-readable status string in *resultOut.

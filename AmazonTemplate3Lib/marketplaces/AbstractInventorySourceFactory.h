@@ -26,6 +26,15 @@ public:
     // Convenience: iterate all registered factories and collect every instance.
     static QList<AbstractInventorySource *> buildAllInstances(QSettings *settings);
 
+    // Explicit source lookup by AbstractInventorySource::id() (e.g. "amazon_fba_eu")
+    // so callers never depend on factory registration order.
+    static AbstractInventorySource *findById(const QList<AbstractInventorySource *> &sources,
+                                             const QString &sourceId);
+    // Instantiates only the source with `sourceId` (caller owns the returned object;
+    // returns nullptr if not configured).
+    static AbstractInventorySource *createSourceById(QSettings *settings,
+                                                     const QString &sourceId);
+
     static const QList<AbstractInventorySourceFactory *> &ALL_SOURCE_FACTORIES();
 
     class Recorder

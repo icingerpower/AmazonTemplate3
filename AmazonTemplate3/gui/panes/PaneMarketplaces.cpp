@@ -4,6 +4,7 @@
 
 #include "AbstractInventorySource.h"
 #include "AbstractInventorySourceFactory.h"
+#include "AmazonFbaInventorySource.h"
 #include "AbstractTargetMarketplace.h"
 #include "AbstractTargetMarketplaceFactory.h"
 #include "MarketplaceTypes.h"
@@ -319,7 +320,7 @@ void PaneMarketplaces::_rebuildPlatforms()
 
 AbstractInventorySource *PaneMarketplaces::_source() const
 {
-    return m_sources.isEmpty() ? nullptr : m_sources.first();
+    return AbstractInventorySourceFactory::findById(m_sources, AmazonFbaInventorySource::ID);
 }
 
 AbstractTargetMarketplace *PaneMarketplaces::_marketplaceById(const QString &id) const

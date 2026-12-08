@@ -21,7 +21,9 @@ public:
     ~AmazonFbaInventorySource() override;
     void setDataCache(AmazonDataCache *cache);
 
-    QString id()          const override { return QStringLiteral("amazon_fba_eu"); }
+    static inline const QString ID = QStringLiteral("amazon_fba_eu");
+
+    QString id()          const override { return ID; }
     QString displayName() const override { return QStringLiteral("Amazon FBA EU"); }
     QString lastError()   const override;
     void    clearLastError()    override;
@@ -53,7 +55,9 @@ private:
 class AmazonFbaInventorySourceFactory : public AbstractInventorySourceFactory
 {
 public:
-    QString platformId()          const override { return QStringLiteral("amazon_fba"); }
+    static inline const QString PLATFORM_ID = QStringLiteral("amazon_fba");
+
+    QString platformId()          const override { return PLATFORM_ID; }
     QString platformDisplayName() const override { return QStringLiteral("Amazon FBA"); }
     QList<AbstractInventorySource *> createInstances(QSettings *settings) const override;
 };

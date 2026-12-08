@@ -1,0 +1,752 @@
+#pragma GCC optimize("O1")
+#include "CjDropshippingApi.h"
+
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QSaveFile>
+#include <QUrl>
+#include <QUrlQuery>
+
+#include <QCoro/QCoroNetworkReply>
+
+namespace {
+
+const QString kCjBaseUrl = QStringLiteral("https://developers.cjdropshipping.com");
+
+QDateTime parseCjTimestamp(const QJsonValue &val)
+{
+    if (val.isString()) {
+        const QString s = val.toString().trimmed();
+        QDateTime dt = QDateTime::fromString(s, Qt::ISODate);
+        if (!dt.isValid())
+            dt = QDateTime::fromString(s, QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+        if (dt.isValid())
+            return dt.toUTC();
+    }
+    if (val.isDouble()) {
+        const qint64 num = static_cast<qint64>(val.toDouble());
+        if (num > 1'000'000'000'000LL)
+            return QDateTime::fromMSecsSinceEpoch(num, QTimeZone::utc());
+        if (num > 1'000'000'000LL)
+            return QDateTime::fromSecsSinceEpoch(num, QTimeZone::utc());
+    }
+    return {};
+}
+
+QString firstNonEmptyStr(const QJsonObject &obj, const QStringList &keys)
+{
+    for (const QString &k : keys) {
+        const QJsonValue v = obj.value(k);
+        if (v.isString()) {
+            const QString s = v.toString().trimmed();
+            if (!s.isEmpty()) return s;
+        } else if (v.isDouble()) {
+            return QString::number(static_cast<qint64>(v.toDouble()));
+        }
+    }
+    return {};
+}
+
+int firstInt(const QJsonObject &obj, const QStringList &keys, int fallback = 0)
+{
+    for (const QString &k : keys) {
+        const QJsonValue v = obj.value(k);
+        if (v.isDouble())
+            return static_cast<int>(v.toDouble());
+        if (v.isString()) {
+            bool ok = false;
+            const int n = v.toString().trimmed().toInt(&ok);
+            if (ok) return n;
+        }
+    }
+    return fallback;
+}
+
+double firstDouble(const QJsonObject &obj, const QStringList &keys, double fallback = 0.0)
+{
+    for (const QString &k : keys) {
+        const QJsonValue v = obj.value(k);
+        if (v.isDouble())
+            return v.toDouble();
+        if (v.isString()) {
+            bool ok = false;
+            const double d = v.toString().trimmed().toDouble(&ok);
+            if (ok) return d;
+        }
+    }
+    return fallback;
+}
+
+QString csvEscape(const QString &s)
+{
+    if (!s.contains(QLatin1Char(',')) && !s.contains(QLatin1Char('"'))
+        && !s.contains(QLatin1Char('\n')) && !s.contains(QLatin1Char('\r'))) {
+        return s;
+    }
+    QString out = s;
+    out.replace(QLatin1Char('"'), QStringLiteral("\"\""));
+    return QLatin1Char('"') + out + QLatin1Char('"');
+}
+
+} // namespace
+
+CjDropshippingApi::CjDropshippingApi(QString apiKey, QObject *parent)
+    : QObject(parent)
+    , m_apiKey(apiKey.trimmed())
+{
+}
+
+QNetworkAccessManager *CjDropshippingApi::_nam()
+{
+    if (m_nam)
+        return m_nam;
+    if (!m_ownedNam) {
+        m_ownedNam = new QNetworkAccessManager(this);
+        m_ownedNam->setTransferTimeout(30'000);
+    }
+    return m_ownedNam;
+}
+
+QString CjDropshippingApi::_tokenCachePath() const
+{
+    if (m_cacheDir.path().isEmpty() || m_cacheDir.path() == QLatin1String("."))
+        return {};
+    return m_cacheDir.filePath(QStringLiteral("cj_token_cache.json"));
+}
+
+void CjDropshippingApi::_loadTokenCache()
+{
+    if (!m_accessToken.isEmpty())
+        return;
+    const QString path = _tokenCachePath();
+    if (path.isEmpty())
+        return;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return;
+    const QJsonObject obj = QJsonDocument::fromJson(f.readAll()).object();
+    m_accessToken           = obj.value(QStringLiteral("accessToken")).toString();
+    m_accessTokenExpiryUtc  = parseCjTimestamp(obj.value(QStringLiteral("accessTokenExpiryUtc")));
+    m_refreshToken          = obj.value(QStringLiteral("refreshToken")).toString();
+    m_refreshTokenExpiryUtc = parseCjTimestamp(obj.value(QStringLiteral("refreshTokenExpiryUtc")));
+}
+
+void CjDropshippingApi::_saveTokenCache() const
+{
+    const QString path = _tokenCachePath();
+    if (path.isEmpty())
+        return;
+    QDir().mkpath(m_cacheDir.absolutePath());
+    QJsonObject obj;
+    obj.insert(QStringLiteral("accessToken"), m_accessToken);
+    obj.insert(QStringLiteral("accessTokenExpiryUtc"), m_accessTokenExpiryUtc.toString(Qt::ISODate));
+    obj.insert(QStringLiteral("refreshToken"), m_refreshToken);
+    obj.insert(QStringLiteral("refreshTokenExpiryUtc"), m_refreshTokenExpiryUtc.toString(Qt::ISODate));
+    QSaveFile f(path);
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+        f.commit();
+    }
+}
+
+QCoro::Task<void> CjDropshippingApi::_sendJson(QString method,
+                                               QString path,
+                                               QJsonObject body,
+                                               bool requireAuth,
+                                               QJsonObject *respOut)
+{
+    if (respOut) *respOut = {};
+    m_lastError.clear();
+
+    QString token;
+    if (requireAuth) {
+        co_await ensureAccessToken(&token);
+        if (token.isEmpty())
+            co_return;
+    }
+
+    QUrl url(kCjBaseUrl + path);
+    QNetworkRequest req(url);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    req.setRawHeader("Accept", "application/json");
+    if (requireAuth)
+        req.setRawHeader("CJ-Access-Token", token.toUtf8());
+
+    QNetworkReply *reply = nullptr;
+    if (method == QLatin1String("GET")) {
+        reply = _nam()->get(req);
+    } else {
+        const QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
+        reply = _nam()->post(req, payload);
+    }
+    co_await qCoro(reply).waitForFinished();
+
+    const QByteArray raw = reply->readAll();
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const QNetworkReply::NetworkError netErr = reply->error();
+    const QString netErrStr = reply->errorString();
+    reply->deleteLater();
+
+    QJsonParseError pe;
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+        m_lastError = QStringLiteral("CJ HTTP %1 (%2): %3")
+                          .arg(status)
+                          .arg(netErr != QNetworkReply::NoError ? netErrStr : QStringLiteral("invalid JSON"))
+                          .arg(QString::fromUtf8(raw.left(300)));
+        co_return;
+    }
+
+    const QJsonObject root = doc.object();
+    const int code = root.value(QStringLiteral("code")).toInt(status);
+    const bool ok = root.value(QStringLiteral("result")).toBool(code == 200) && code == 200;
+    if (!ok) {
+        const QString msg = root.value(QStringLiteral("message")).toString();
+        m_lastError = QStringLiteral("CJ API error %1 (HTTP %2): %3")
+                          .arg(code).arg(status)
+                          .arg(!msg.isEmpty() ? msg : QString::fromUtf8(raw.left(200)));
+        co_return;
+    }
+
+    if (respOut) *respOut = root;
+}
+
+QCoro::Task<void> CjDropshippingApi::ensureAccessToken(QString *tokenOut)
+{
+    if (tokenOut) tokenOut->clear();
+    _loadTokenCache();
+
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    if (!m_accessToken.isEmpty() && m_accessTokenExpiryUtc.isValid()
+        && m_accessTokenExpiryUtc > now.addSecs(300)) {
+        if (tokenOut) *tokenOut = m_accessToken;
+        co_return;
+    }
+
+    // Try refreshAccessToken first if we have a valid refresh token.
+    if (!m_refreshToken.isEmpty() && m_refreshTokenExpiryUtc.isValid()
+        && m_refreshTokenExpiryUtc > now.addSecs(300)) {
+        QJsonObject refreshBody;
+        refreshBody.insert(QStringLiteral("refreshToken"), m_refreshToken);
+        QJsonObject resp;
+        co_await _sendJson(QStringLiteral("POST"),
+                           QStringLiteral("/api2.0/v1/authentication/refreshAccessToken"),
+                           refreshBody, false, &resp);
+        const QJsonObject data = resp.value(QStringLiteral("data")).toObject();
+        const QString tok = data.value(QStringLiteral("accessToken")).toString().trimmed();
+        if (!tok.isEmpty()) {
+            m_accessToken           = tok;
+            m_accessTokenExpiryUtc  = parseCjTimestamp(data.value(QStringLiteral("accessTokenExpiryDate")));
+            if (!m_accessTokenExpiryUtc.isValid())
+                m_accessTokenExpiryUtc = now.addDays(14);
+            const QString rt = data.value(QStringLiteral("refreshToken")).toString().trimmed();
+            if (!rt.isEmpty()) {
+                m_refreshToken          = rt;
+                m_refreshTokenExpiryUtc = parseCjTimestamp(data.value(QStringLiteral("refreshTokenExpiryDate")));
+            }
+            _saveTokenCache();
+            if (tokenOut) *tokenOut = m_accessToken;
+            co_return;
+        }
+    }
+
+    if (m_apiKey.isEmpty()) {
+        m_lastError = QStringLiteral("CJ Dropshipping API key is not configured.");
+        co_return;
+    }
+
+    QJsonObject authBody;
+    authBody.insert(QStringLiteral("apiKey"), m_apiKey);
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("POST"),
+                       QStringLiteral("/api2.0/v1/authentication/getAccessToken"),
+                       authBody, false, &resp);
+    if (!m_lastError.isEmpty())
+        co_return;
+
+    const QJsonObject data = resp.value(QStringLiteral("data")).toObject();
+    const QString tok = data.value(QStringLiteral("accessToken")).toString().trimmed();
+    if (tok.isEmpty()) {
+        m_lastError = QStringLiteral("CJ getAccessToken succeeded but returned empty accessToken.");
+        co_return;
+    }
+
+    m_accessToken           = tok;
+    m_accessTokenExpiryUtc  = parseCjTimestamp(data.value(QStringLiteral("accessTokenExpiryDate")));
+    if (!m_accessTokenExpiryUtc.isValid())
+        m_accessTokenExpiryUtc = now.addDays(14);
+    m_refreshToken          = data.value(QStringLiteral("refreshToken")).toString().trimmed();
+    m_refreshTokenExpiryUtc = parseCjTimestamp(data.value(QStringLiteral("refreshTokenExpiryDate")));
+    if (!m_refreshToken.isEmpty() && !m_refreshTokenExpiryUtc.isValid())
+        m_refreshTokenExpiryUtc = now.addDays(170);
+
+    _saveTokenCache();
+    if (tokenOut) *tokenOut = m_accessToken;
+}
+
+QCoro::Task<void> CjDropshippingApi::fetchWarehouses(QList<Warehouse> *out)
+{
+    if (out) out->clear();
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("GET"),
+                       QStringLiteral("/api2.0/v1/warehouse/list"),
+                       {}, true, &resp);
+    if (!m_lastError.isEmpty() || !out)
+        co_return;
+
+    const QJsonValue dataVal = resp.value(QStringLiteral("data"));
+    QJsonArray arr;
+    if (dataVal.isArray())
+        arr = dataVal.toArray();
+    else if (dataVal.isObject())
+        arr = dataVal.toObject().value(QStringLiteral("list")).toArray();
+
+    for (const QJsonValue &v : arr) {
+        const QJsonObject o = v.toObject();
+        Warehouse w;
+        w.storageId   = firstNonEmptyStr(o, {QStringLiteral("storageId"), QStringLiteral("id"),
+                                             QStringLiteral("warehouseId"), QStringLiteral("areaId")});
+        w.name        = firstNonEmptyStr(o, {QStringLiteral("name"), QStringLiteral("warehouseName"),
+                                             QStringLiteral("areaEn"), QStringLiteral("storageName")});
+        w.countryCode = firstNonEmptyStr(o, {QStringLiteral("countryCode"), QStringLiteral("country")});
+        if (!w.storageId.isEmpty())
+            out->append(w);
+    }
+}
+
+QCoro::Task<void> CjDropshippingApi::fetchVariantsBySpu(QString spuOrPid, QList<Variant> *out)
+{
+    if (out) out->clear();
+    const QString cleaned = spuOrPid.trimmed();
+    if (cleaned.isEmpty() || !out)
+        co_return;
+
+    // Query product/query first (works with productSku like CJNS2564799 or pid).
+    QUrlQuery q;
+    const bool looksLikeUuid = cleaned.contains(QLatin1Char('-')) && cleaned.size() >= 32;
+    q.addQueryItem(looksLikeUuid ? QStringLiteral("pid") : QStringLiteral("productSku"), cleaned);
+
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("GET"),
+                       QStringLiteral("/api2.0/v1/product/query?") + q.toString(QUrl::FullyEncoded),
+                       {}, true, &resp);
+    if (!m_lastError.isEmpty())
+        co_return;
+
+    const QJsonObject data = resp.value(QStringLiteral("data")).toObject();
+    const QString pid = firstNonEmptyStr(data, {QStringLiteral("pid")});
+    QJsonArray varArr = data.value(QStringLiteral("variants")).toArray();
+
+    // Fall back to /product/variant/query?pid=... if product/query omitted variants.
+    if (varArr.isEmpty() && !pid.isEmpty()) {
+        QUrlQuery vq;
+        vq.addQueryItem(QStringLiteral("pid"), pid);
+        QJsonObject vResp;
+        co_await _sendJson(QStringLiteral("GET"),
+                           QStringLiteral("/api2.0/v1/product/variant/query?") + vq.toString(QUrl::FullyEncoded),
+                           {}, true, &vResp);
+        if (m_lastError.isEmpty()) {
+            const QJsonValue dv = vResp.value(QStringLiteral("data"));
+            if (dv.isArray())
+                varArr = dv.toArray();
+        }
+    }
+
+    for (const QJsonValue &v : varArr) {
+        const QJsonObject o = v.toObject();
+        Variant var;
+        var.vid         = firstNonEmptyStr(o, {QStringLiteral("vid"), QStringLiteral("id")});
+        var.pid         = firstNonEmptyStr(o, {QStringLiteral("pid")});
+        if (var.pid.isEmpty()) var.pid = pid;
+        var.variantSku  = firstNonEmptyStr(o, {QStringLiteral("variantSku"), QStringLiteral("sku")});
+        var.variantName = firstNonEmptyStr(o, {QStringLiteral("variantNameEn"), QStringLiteral("variantName")});
+        var.variantKey  = firstNonEmptyStr(o, {QStringLiteral("variantKey"), QStringLiteral("variantStandard")});
+        var.imageUrl    = firstNonEmptyStr(o, {QStringLiteral("variantImage"), QStringLiteral("image")});
+        var.sellPrice   = firstDouble(o, {QStringLiteral("variantSellPrice"), QStringLiteral("sellPrice")});
+        if (!var.vid.isEmpty() || !var.variantSku.isEmpty())
+            out->append(var);
+    }
+}
+
+QCoro::Task<void> CjDropshippingApi::fetchVariantBySku(QString variantSku, Variant *out)
+{
+    if (out) *out = {};
+    const QString cleaned = variantSku.trimmed();
+    if (cleaned.isEmpty() || !out)
+        co_return;
+
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("variantSku"), cleaned);
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("GET"),
+                       QStringLiteral("/api2.0/v1/product/query?") + q.toString(QUrl::FullyEncoded),
+                       {}, true, &resp);
+    if (m_lastError.isEmpty()) {
+        const QJsonObject data = resp.value(QStringLiteral("data")).toObject();
+        const QString pid = firstNonEmptyStr(data, {QStringLiteral("pid")});
+        const QJsonArray varArr = data.value(QStringLiteral("variants")).toArray();
+        for (const QJsonValue &v : varArr) {
+            const QJsonObject o = v.toObject();
+            const QString vSku = firstNonEmptyStr(o, {QStringLiteral("variantSku"), QStringLiteral("sku")});
+            if (vSku.compare(cleaned, Qt::CaseInsensitive) != 0)
+                continue;
+            out->vid         = firstNonEmptyStr(o, {QStringLiteral("vid"), QStringLiteral("id")});
+            out->pid         = firstNonEmptyStr(o, {QStringLiteral("pid")});
+            if (out->pid.isEmpty()) out->pid = pid;
+            out->variantSku  = vSku;
+            out->variantName = firstNonEmptyStr(o, {QStringLiteral("variantNameEn"), QStringLiteral("variantName")});
+            out->variantKey  = firstNonEmptyStr(o, {QStringLiteral("variantKey"), QStringLiteral("variantStandard")});
+            out->imageUrl    = firstNonEmptyStr(o, {QStringLiteral("variantImage"), QStringLiteral("image")});
+            out->sellPrice   = firstDouble(o, {QStringLiteral("variantSellPrice"), QStringLiteral("sellPrice")});
+            if (!out->vid.isEmpty())
+                co_return;
+        }
+    }
+
+    // Fallback: /api2.0/v1/product/variant/queryBySku?sku=...
+    QUrlQuery q2;
+    q2.addQueryItem(QStringLiteral("sku"), cleaned);
+    QJsonObject resp2;
+    co_await _sendJson(QStringLiteral("GET"),
+                       QStringLiteral("/api2.0/v1/product/variant/queryBySku?") + q2.toString(QUrl::FullyEncoded),
+                       {}, true, &resp2);
+    if (!m_lastError.isEmpty())
+        co_return;
+    const QJsonObject o = resp2.value(QStringLiteral("data")).toObject();
+    out->vid         = firstNonEmptyStr(o, {QStringLiteral("vid"), QStringLiteral("id")});
+    out->pid         = firstNonEmptyStr(o, {QStringLiteral("pid")});
+    out->variantSku  = firstNonEmptyStr(o, {QStringLiteral("variantSku"), QStringLiteral("sku")});
+    if (out->variantSku.isEmpty()) out->variantSku = cleaned;
+    out->variantName = firstNonEmptyStr(o, {QStringLiteral("variantNameEn"), QStringLiteral("variantName")});
+    out->variantKey  = firstNonEmptyStr(o, {QStringLiteral("variantKey"), QStringLiteral("variantStandard")});
+}
+
+QCoro::Task<void> CjDropshippingApi::fetchPrivateInventory(QString storageId,
+                                                           QString skuOrSpuFilter,
+                                                           QList<PrivateStock> *out)
+{
+    if (out) out->clear();
+    if (!out)
+        co_return;
+
+    const QString cleanedStorage = storageId.trimmed();
+    const QString cleanedFilter  = skuOrSpuFilter.trimmed();
+    if (cleanedStorage.isEmpty()) {
+        m_lastError = QStringLiteral("CJ Default Warehouse ID (storageId) is not configured in Settings.");
+        co_return;
+    }
+
+    auto appendFromResponse = [&](const QJsonObject &resp, QSet<QString> &seenUids) {
+        const QJsonValue dataVal = resp.value(QStringLiteral("data"));
+        QJsonArray arr;
+        if (dataVal.isArray()) {
+            arr = dataVal.toArray();
+        } else if (dataVal.isObject()) {
+            const QJsonObject dobj = dataVal.toObject();
+            arr = dobj.contains(QStringLiteral("list"))
+                ? dobj.value(QStringLiteral("list")).toArray()
+                : dobj.value(QStringLiteral("records")).toArray();
+        }
+        for (const QJsonValue &v : arr) {
+            const QJsonObject o = v.toObject();
+            const QString uid = firstNonEmptyStr(o, {QStringLiteral("uid"), QStringLiteral("id")});
+            if (!uid.isEmpty() && seenUids.contains(uid))
+                continue;
+            if (!uid.isEmpty())
+                seenUids.insert(uid);
+
+            PrivateStock ps;
+            ps.vid         = firstNonEmptyStr(o, {QStringLiteral("stanProductId"), QStringLiteral("vid"),
+                                                  QStringLiteral("variantId"), QStringLiteral("id")});
+            ps.pid         = firstNonEmptyStr(o, {QStringLiteral("productId"), QStringLiteral("pid")});
+            ps.sku         = firstNonEmptyStr(o, {QStringLiteral("sku"), QStringLiteral("variantSku")});
+            ps.storageId   = firstNonEmptyStr(o, {QStringLiteral("storageId"), QStringLiteral("warehouseId")});
+            if (ps.storageId.isEmpty())
+                ps.storageId = cleanedStorage;
+            ps.available   = firstInt(o, {QStringLiteral("availableQuantity"), QStringLiteral("storageNum"),
+                                          QStringLiteral("availableNum"), QStringLiteral("privateInventory"),
+                                          QStringLiteral("inventory"), QStringLiteral("quantity")}, 0);
+            ps.productName = firstNonEmptyStr(o, {QStringLiteral("productName"), QStringLiteral("name"),
+                                                  QStringLiteral("productNameEn")});
+            ps.imageUrl    = firstNonEmptyStr(o, {QStringLiteral("productImg"), QStringLiteral("image"),
+                                                  QStringLiteral("bigImg")});
+            if (!ps.vid.isEmpty() || !ps.sku.isEmpty())
+                out->append(ps);
+        }
+    };
+
+    QSet<QString> seenUids;
+
+    // Official CJ 8.3 outbound/product/query requires `storageId` AND at least one of
+    // `skuOrSpu` or `privateOrderId`.
+    if (!cleanedFilter.isEmpty()) {
+        QJsonObject body;
+        body.insert(QStringLiteral("storageId"), cleanedStorage);
+        body.insert(QStringLiteral("skuOrSpu"), cleanedFilter);
+
+        QJsonObject resp;
+        co_await _sendJson(QStringLiteral("POST"),
+                           QStringLiteral("/api2.0/v1/shopping/privateInventory/outbound/product/query"),
+                           body, true, &resp);
+        if (!m_lastError.isEmpty())
+            co_return;
+        appendFromResponse(resp, seenUids);
+        co_return;
+    }
+
+    // No skuOrSpu keyword given: discover private-inventory order numbers via 7.10 order/list
+    // (orderType=2) and query outbound/product/query for each orderCode.
+    QJsonObject listReq;
+    listReq.insert(QStringLiteral("pageNum"), 1);
+    listReq.insert(QStringLiteral("pageSize"), 200);
+    listReq.insert(QStringLiteral("orderType"), 2);
+
+    QJsonObject listResp;
+    co_await _sendJson(QStringLiteral("POST"),
+                       QStringLiteral("/api2.0/v1/shopping/privateInventory/order/list"),
+                       listReq, true, &listResp);
+    if (!m_lastError.isEmpty())
+        co_return;
+
+    const QJsonArray orders = listResp.value(QStringLiteral("data")).toObject()
+                                  .value(QStringLiteral("content")).toArray();
+    QStringList orderCodes;
+    for (const QJsonValue &ov : orders) {
+        const QJsonObject oo = ov.toObject();
+        const QString orderCode = firstNonEmptyStr(oo, {QStringLiteral("orderCode"), QStringLiteral("orderId")});
+        const QString ordStorage = oo.value(QStringLiteral("storageId")).toString().trimmed();
+        if (orderCode.isEmpty())
+            continue;
+        if (!ordStorage.isEmpty() && ordStorage != cleanedStorage)
+            continue;
+        if (!orderCodes.contains(orderCode))
+            orderCodes.append(orderCode);
+    }
+
+    for (const QString &orderCode : orderCodes) {
+        QJsonObject qBody;
+        qBody.insert(QStringLiteral("storageId"), cleanedStorage);
+        qBody.insert(QStringLiteral("privateOrderId"), orderCode);
+        QJsonObject qResp;
+        co_await _sendJson(QStringLiteral("POST"),
+                           QStringLiteral("/api2.0/v1/shopping/privateInventory/outbound/product/query"),
+                           qBody, true, &qResp);
+        if (!m_lastError.isEmpty()) {
+            // Unpaid or non-stocked orders may have no outboundable stock yet; continue scanning others.
+            m_lastError.clear();
+            continue;
+        }
+        appendFromResponse(qResp, seenUids);
+    }
+}
+
+QCoro::Task<void> CjDropshippingApi::fetchStockByVid(QString vid, QList<PrivateStock> *out)
+{
+    if (out) out->clear();
+    const QString cleaned = vid.trimmed();
+    if (cleaned.isEmpty() || !out)
+        co_return;
+
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("vid"), cleaned);
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("GET"),
+                       QStringLiteral("/api2.0/v1/product/stock/queryByVid?") + q.toString(QUrl::FullyEncoded),
+                       {}, true, &resp);
+    if (!m_lastError.isEmpty())
+        co_return;
+
+    const QJsonArray arr = resp.value(QStringLiteral("data")).toArray();
+    for (const QJsonValue &v : arr) {
+        const QJsonObject o = v.toObject();
+        PrivateStock ps;
+        ps.vid       = cleaned;
+        ps.storageId = firstNonEmptyStr(o, {QStringLiteral("areaId"), QStringLiteral("storageId"),
+                                            QStringLiteral("countryCode")});
+        ps.available = firstInt(o, {QStringLiteral("cjInventory"), QStringLiteral("totalInventory")}, 0);
+        out->append(ps);
+    }
+}
+
+QCoro::Task<void> CjDropshippingApi::createUnpaidPrivateInventoryOrder(QString storageId,
+                                                                       QList<PreOrderItem> items,
+                                                                       PreOrderResult *out)
+{
+    if (out) *out = {};
+    const QString cleanedStorageId = storageId.trimmed();
+    if (cleanedStorageId.isEmpty()) {
+        m_lastError = QStringLiteral("CJ Default Warehouse ID (storageId) is not configured in Settings.");
+        if (out) out->message = m_lastError;
+        co_return;
+    }
+    if (items.isEmpty()) {
+        m_lastError = QStringLiteral("No items selected for CJ pre-inventory order.");
+        if (out) out->message = m_lastError;
+        co_return;
+    }
+
+    // Validate items and build official CJ v2.0 Direct Mode arrays.
+    QJsonArray variantInfoList;
+    QJsonArray productList;
+    QStringList missingPidSkus;
+    for (const PreOrderItem &it : items) {
+        if (it.quantity <= 0 || it.vid.trimmed().isEmpty())
+            continue;
+        if (it.pid.trimmed().isEmpty()) {
+            missingPidSkus << (!it.variantSku.trimmed().isEmpty() ? it.variantSku.trimmed() : it.amazonSku);
+            continue;
+        }
+        variantInfoList.append(QJsonObject{
+            {QStringLiteral("id"),       it.vid.trimmed()},
+            {QStringLiteral("quantity"), it.quantity},
+        });
+        productList.append(QJsonObject{
+            {QStringLiteral("variantId"), it.vid.trimmed()},
+            {QStringLiteral("productId"), it.pid.trimmed()},
+            {QStringLiteral("sku"),       it.variantSku.trimmed()},
+            {QStringLiteral("quantity"),  it.quantity},
+        });
+    }
+    if (!missingPidSkus.isEmpty()) {
+        m_lastError = QStringLiteral("Missing CJ Product ID (pid) for: %1").arg(missingPidSkus.join(QLatin1String(", ")));
+        if (out) out->message = m_lastError;
+        co_return;
+    }
+    if (productList.isEmpty()) {
+        m_lastError = QStringLiteral("Selected items are missing CJ Variant IDs (vid) or positive quantities.");
+        if (out) out->message = m_lastError;
+        co_return;
+    }
+
+    // Step 1 (Official CJ 7.5): Query available logistics for the chosen warehouse & variants.
+    QJsonObject logReq;
+    logReq.insert(QStringLiteral("storageId"), cleanedStorageId);
+    logReq.insert(QStringLiteral("variantInfoList"), variantInfoList);
+
+    QJsonObject logResp;
+    co_await _sendJson(QStringLiteral("POST"),
+                       QStringLiteral("/api2.0/v1/shopping/privateInventory/logistics/list"),
+                       logReq, true, &logResp);
+    if (!m_lastError.isEmpty()) {
+        if (out) out->message = m_lastError;
+        co_return;
+    }
+
+    QString chosenLogistic;
+    const QJsonObject logData = logResp.value(QStringLiteral("data")).toObject();
+    const QJsonArray availLogistics = logData.value(QStringLiteral("availableLogisticList")).toArray();
+    double bestCost = 1e18;
+    for (const QJsonValue &lv : availLogistics) {
+        const QJsonObject lo = lv.toObject();
+        const QString name = firstNonEmptyStr(lo, {QStringLiteral("logisticName"), QStringLiteral("displayName")});
+        if (name.isEmpty())
+            continue;
+        if (lo.value(QStringLiteral("selected")).toBool(false)) {
+            chosenLogistic = name;
+            break;
+        }
+        const double cost = firstDouble(lo, {QStringLiteral("shippingCost")}, 1e17);
+        if (chosenLogistic.isEmpty() || cost < bestCost) {
+            bestCost = cost;
+            chosenLogistic = name;
+        }
+    }
+    if (chosenLogistic.isEmpty())
+        chosenLogistic = logData.value(QStringLiteral("selectedLogisticName")).toString().trimmed();
+    if (chosenLogistic.isEmpty()) {
+        const QString infoMsg = logData.value(QStringLiteral("logisticInfoMessage")).toString().trimmed();
+        m_lastError = infoMsg.isEmpty()
+            ? QStringLiteral("CJ returned no available logistics for warehouse '%1'. Check that the selected warehouse supports private inventory for these products.").arg(cleanedStorageId)
+            : QStringLiteral("CJ logistics unavailable for warehouse '%1': %2").arg(cleanedStorageId, infoMsg);
+        if (out) out->message = m_lastError;
+        co_return;
+    }
+
+    // Step 2 (Official CJ 7.8): Create UNPAID private inventory order with payType=1 (page payment).
+    // Intentionally NEVER calls /shopping/pay/payBalanceV2.
+    QJsonObject createBody;
+    createBody.insert(QStringLiteral("productList"), productList);
+    createBody.insert(QStringLiteral("logisticName"), chosenLogistic);
+    createBody.insert(QStringLiteral("storageId"), cleanedStorageId);
+    createBody.insert(QStringLiteral("payType"), 1);
+
+    QJsonObject orderResp;
+    co_await _sendJson(QStringLiteral("POST"),
+                       QStringLiteral("/api2.0/v1/shopping/privateInventory/createOrder"),
+                       createBody, true, &orderResp);
+    if (!m_lastError.isEmpty()) {
+        if (out) out->message = m_lastError;
+        co_return;
+    }
+
+    const QJsonValue od = orderResp.value(QStringLiteral("data"));
+    QString orderId;
+    QString payUrl;
+    double priceUsd = 0.0;
+    if (od.isString()) {
+        orderId = od.toString().trimmed();
+    } else if (od.isObject()) {
+        const QJsonObject o = od.toObject();
+        // Check orderability rejection returned inside a 200 payload.
+        const QJsonObject chk = o.value(QStringLiteral("checkPlaceOrderInfo")).toObject();
+        if (chk.contains(QStringLiteral("confirmStatus")) && !chk.value(QStringLiteral("confirmStatus")).toBool(true)) {
+            QStringList reasons;
+            for (const QJsonValue &pv : chk.value(QStringLiteral("productInfoVOList")).toArray()) {
+                const QJsonObject po = pv.toObject();
+                const QString sku = firstNonEmptyStr(po, {QStringLiteral("sku"), QStringLiteral("variantId")});
+                const QString reason = firstNonEmptyStr(po, {QStringLiteral("reason"), QStringLiteral("message"),
+                                                             QStringLiteral("failReason"), QStringLiteral("unavailableReason")});
+                reasons << (sku.isEmpty() ? reason : QStringLiteral("%1: %2").arg(sku, reason));
+            }
+            m_lastError = QStringLiteral("CJ rejected orderability check: %1")
+                              .arg(reasons.isEmpty() ? QString::fromUtf8(QJsonDocument(chk).toJson(QJsonDocument::Compact))
+                                                     : reasons.join(QStringLiteral("; ")));
+            if (out) {
+                out->message = m_lastError;
+                out->rawResponse = orderResp;
+            }
+            co_return;
+        }
+        orderId  = firstNonEmptyStr(o, {QStringLiteral("orderId"), QStringLiteral("orderCode"),
+                                        QStringLiteral("orderNum"), QStringLiteral("privateOrderId"),
+                                        QStringLiteral("id")});
+        payUrl   = firstNonEmptyStr(o, {QStringLiteral("cjPayUrl"), QStringLiteral("payUrl")});
+        priceUsd = firstDouble(o, {QStringLiteral("price"), QStringLiteral("totalAmount")}, 0.0);
+    }
+
+    if (out) {
+        out->success      = true;
+        out->orderId      = orderId;
+        out->payUrl       = payUrl;
+        out->logisticName = chosenLogistic;
+        out->priceUsd     = priceUsd;
+        out->message      = orderId.isEmpty()
+            ? QStringLiteral("Unpaid CJ pre-inventory order created (logistics: %1).").arg(chosenLogistic)
+            : QStringLiteral("Unpaid CJ pre-inventory order created: %1 (logistics: %2%3)")
+                  .arg(orderId, chosenLogistic,
+                       priceUsd > 0.0 ? QStringLiteral(", $%1 USD").arg(priceUsd, 0, 'f', 2) : QString());
+        out->rawResponse  = orderResp;
+    }
+}
+
+QString CjDropshippingApi::exportOrderCsv(const QList<PreOrderItem> &items)
+{
+    QStringList lines;
+    lines << QStringLiteral("Amazon SKU,CJ Variant SKU,CJ VID,Quantity");
+    for (const PreOrderItem &it : items) {
+        if (it.quantity <= 0)
+            continue;
+        lines << QStringList{
+            csvEscape(it.amazonSku),
+            csvEscape(it.variantSku),
+            csvEscape(it.vid),
+            QString::number(it.quantity),
+        }.join(QLatin1Char(','));
+    }
+    return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+}

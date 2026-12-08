@@ -17,6 +17,10 @@ SET(GUI_FILES
     ${CMAKE_CURRENT_LIST_DIR}/panes/PaneMarketplaces.cpp
     ${CMAKE_CURRENT_LIST_DIR}/panes/PaneMarketplaces.h
     ${CMAKE_CURRENT_LIST_DIR}/panes/PaneMarketplaces.ui
+    ${CMAKE_CURRENT_LIST_DIR}/panes/CatalogFilterWidget.h
+    ${CMAKE_CURRENT_LIST_DIR}/panes/CatalogFilterWidget.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/panes/PaneAmzFbmOffer.h
+    ${CMAKE_CURRENT_LIST_DIR}/panes/PaneAmzFbmOffer.cpp
     ${CMAKE_CURRENT_LIST_DIR}/panes/PanePricing.cpp
     ${CMAKE_CURRENT_LIST_DIR}/panes/ProductTypeSelector.h
     ${CMAKE_CURRENT_LIST_DIR}/panes/PanePricing.h

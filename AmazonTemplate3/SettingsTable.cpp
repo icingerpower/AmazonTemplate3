@@ -1,5 +1,6 @@
 #include "SettingsTable.h"
 #include "../../common/workingdirectory/WorkingDirectoryManager.h"   // (found via include-path, same trick as the rest of the project)
+#include "marketplaces/AbstractApiSettingsSection.h"
 #include "secrets/CredentialManager.h"
 
 namespace {
@@ -74,6 +75,11 @@ bool SettingsTable::isSensitiveKey(const QString &key)
             return e.sensitive;
         }
     }
+    for (const ApiSettingField &f : AbstractApiSettingsSection::allFields()) {
+        if (f.key == key) {
+            return f.sensitive;
+        }
+    }
     return false;
 }
 
@@ -115,11 +121,19 @@ void SettingsTable::setValue(const QString &key, const QString &value)
     }
     s->sync();
 
+    const QList<ApiSettingField> extra = AbstractApiSettingsSection::allFields();
     for (int row = 0; row < ENTRIES.size(); ++row) {
         if (ENTRIES[row].key == key) {
             const QModelIndex idx = index(row, 1);
             emit dataChanged(idx, idx, {Qt::DisplayRole, Qt::EditRole, Qt::UserRole});
-            break;
+            return;
+        }
+    }
+    for (int i = 0; i < extra.size(); ++i) {
+        if (extra[i].key == key) {
+            const QModelIndex idx = index(ENTRIES.size() + i, 1);
+            emit dataChanged(idx, idx, {Qt::DisplayRole, Qt::EditRole, Qt::UserRole});
+            return;
         }
     }
 }
@@ -154,7 +168,7 @@ ImageHostConfig SettingsTable::imageHostConfig() const
 
 int SettingsTable::rowCount(const QModelIndex &parent) const
 {
-    return parent.isValid() ? 0 : ENTRIES.size();
+    return parent.isValid() ? 0 : (ENTRIES.size() + AbstractApiSettingsSection::allFields().size());
 }
 
 int SettingsTable::columnCount(const QModelIndex &parent) const
@@ -164,34 +178,53 @@ int SettingsTable::columnCount(const QModelIndex &parent) const
 
 QVariant SettingsTable::data(const QModelIndex &index, int role) const
 {
-    if (!index.isValid() || index.row() >= ENTRIES.size())
+    const QList<ApiSettingField> extra = AbstractApiSettingsSection::allFields();
+    const int total = ENTRIES.size() + extra.size();
+    if (!index.isValid() || index.row() < 0 || index.row() >= total)
         return {};
 
-    const Entry &entry = ENTRIES[index.row()];
+    QString label, key;
+    bool sensitive = false;
+    if (index.row() < ENTRIES.size()) {
+        const Entry &entry = ENTRIES[index.row()];
+        label     = entry.label;
+        key       = entry.key;
+        sensitive = entry.sensitive;
+    } else {
+        const ApiSettingField &f = extra[index.row() - ENTRIES.size()];
+        label     = f.label;
+        key       = f.key;
+        sensitive = f.sensitive;
+    }
 
     if (index.column() == 0) {
         if (role == Qt::DisplayRole)
-            return entry.label;
+            return label;
         return {};
     }
 
     // column 1 — value
-    const QString val = value(entry.key);
+    const QString val = value(key);
     if (role == Qt::UserRole || role == Qt::EditRole)
         return val;
     if (role == Qt::DisplayRole)
-        return (entry.sensitive && !val.isEmpty()) ? QString("••••••••") : val;
+        return (sensitive && !val.isEmpty()) ? QString("••••••••") : val;
     return {};
 }
 
 bool SettingsTable::setData(const QModelIndex &index, const QVariant &value, int role)
 {
+    const QList<ApiSettingField> extra = AbstractApiSettingsSection::allFields();
+    const int total = ENTRIES.size() + extra.size();
     if (!index.isValid() || index.column() != 1 || role != Qt::EditRole)
         return false;
-    if (index.row() >= ENTRIES.size())
+    if (index.row() < 0 || index.row() >= total)
         return false;
 
-    setValue(ENTRIES[index.row()].key, value.toString());
+    const QString key = (index.row() < ENTRIES.size())
+        ? ENTRIES[index.row()].key
+        : extra[index.row() - ENTRIES.size()].key;
+    setValue(key, value.toString());
     return true;
 }
 

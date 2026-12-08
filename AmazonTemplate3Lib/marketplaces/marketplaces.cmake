@@ -25,4 +25,12 @@ set(MARKETPLACE_FILES
     ${CMAKE_CURRENT_LIST_DIR}/TableSuggestedProducts.cpp
     ${CMAKE_CURRENT_LIST_DIR}/MarketplaceInventoryCache.h
     ${CMAKE_CURRENT_LIST_DIR}/MarketplaceInventoryCache.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/AbstractApiSettingsSection.h
+    ${CMAKE_CURRENT_LIST_DIR}/AbstractApiSettingsSection.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/CjSkuMappingStore.h
+    ${CMAKE_CURRENT_LIST_DIR}/CjSkuMappingStore.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/CjInventorySource.h
+    ${CMAKE_CURRENT_LIST_DIR}/CjInventorySource.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/TreeAmzFbmOfferModel.h
+    ${CMAKE_CURRENT_LIST_DIR}/TreeAmzFbmOfferModel.cpp
 )

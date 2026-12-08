@@ -149,6 +149,8 @@ if(DO_REAL_AMAZON_TESTS)
 endif()
 
 add_executable(PricingEditorTests tst_pricingeditor.cpp
+    ../AmazonTemplate3/gui/panes/CatalogFilterWidget.h
+    ../AmazonTemplate3/gui/panes/CatalogFilterWidget.cpp
     ../AmazonTemplate3/gui/panes/PanePricing.cpp
     ../AmazonTemplate3/gui/panes/ProductTypeSelector.h
     ../AmazonTemplate3/gui/panes/PanePricing.h
@@ -290,6 +292,29 @@ target_include_directories(ImageHostUploaderTests PRIVATE
 target_link_libraries(ImageHostUploaderTests PRIVATE AmazonTemplate3Lib_Tests Qt6::Test Qt6::Widgets Qt6::Network QCoro6::Core)
 add_test(NAME ImageHostUploaderTests COMMAND ImageHostUploaderTests)
 set_tests_properties(ImageHostUploaderTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
+
+add_executable(AmzFbmOfferTests tst_amzfbmoffer.cpp
+    ../AmazonTemplate3/gui/panes/CatalogFilterWidget.h
+    ../AmazonTemplate3/gui/panes/CatalogFilterWidget.cpp
+    ../AmazonTemplate3/gui/panes/ProductTypeSelector.h
+    ../AmazonTemplate3/gui/panes/PaneAmzFbmOffer.h
+    ../AmazonTemplate3/gui/panes/PaneAmzFbmOffer.cpp
+    ../AmazonTemplate3/gui/panes/TableCurrencyRates.h
+    ../AmazonTemplate3/gui/panes/TableCurrencyRates.cpp
+    ../AmazonTemplate3/gui/panes/ProgressDialog.h
+    ../AmazonTemplate3/gui/panes/ProgressDialog.cpp
+    ../AmazonTemplate3/SettingsTable.h
+    ../AmazonTemplate3/SettingsTable.cpp
+    ../../common/workingdirectory/WorkingDirectoryManager.h
+    ../../common/workingdirectory/WorkingDirectoryManager.cpp)
+target_include_directories(AmzFbmOfferTests PRIVATE
+    ../AmazonTemplate3
+    ../AmazonTemplate3/gui/panes
+    ../AmazonTemplate3Lib
+    ../../common)
+target_link_libraries(AmzFbmOfferTests PRIVATE AmazonTemplate3Lib_Tests Qt6::Test Qt6::Widgets Qt6::Network QCoro6::Core)
+add_test(NAME AmzFbmOfferTests COMMAND AmzFbmOfferTests)
+set_tests_properties(AmzFbmOfferTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
 
 
 

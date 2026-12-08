@@ -9,6 +9,7 @@
 #include "AbstractCli.h"
 #include "AbstractInventorySource.h"
 #include "AbstractInventorySourceFactory.h"
+#include "AmazonFbaInventorySource.h"
 #include "MarketplaceTypes.h"
 
 #include "../../common/workingdirectory/WorkingDirectoryManager.h"
@@ -1882,11 +1883,10 @@ QCoro::Task<void> PaneStore::_onRefreshSalesStock()
     progressDlg->show();
     setEnabled(false);
 
-    QList<AbstractInventorySource *> sources =
-        AbstractInventorySourceFactory::buildAllInstances(
-            WorkingDirectoryManager::instance()->settings().data());
-    auto sourcesGuard = qScopeGuard([&sources]() { qDeleteAll(sources); });
-    AbstractInventorySource *source = sources.isEmpty() ? nullptr : sources.first();
+    std::unique_ptr<AbstractInventorySource> source(
+        AbstractInventorySourceFactory::createSourceById(
+            WorkingDirectoryManager::instance()->settings().data(),
+            AmazonFbaInventorySource::ID));
 
     if (!source) {
         appendLog(tr("✗ No fulfillment source configured — check API credentials in Settings."));

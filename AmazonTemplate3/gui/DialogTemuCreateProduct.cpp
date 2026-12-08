@@ -53,6 +53,7 @@
 #include "apis/AmazonPricingApi.h"
 #include "AbstractInventorySource.h"
 #include "AbstractInventorySourceFactory.h"
+#include "AmazonFbaInventorySource.h"
 #include "MarketplaceTypes.h"
 #include "fillers/FillerSize.h"
 #include "../../common/workingdirectory/WorkingDirectoryManager.h"
@@ -1829,14 +1830,13 @@ QCoro::Task<void> DialogTemuCreateProduct::_fetchAmazonPrices()
 QCoro::Task<void> DialogTemuCreateProduct::_fetchAmazonStock()
 {
     auto settings = WorkingDirectoryManager::instance()->settings();
-    QList<AbstractInventorySource *> sources =
-        AbstractInventorySourceFactory::buildAllInstances(settings.data());
-    auto cleanup = qScopeGuard([&] { qDeleteAll(sources); });
-    if (sources.isEmpty()) {
-        m_logEdit->appendPlainText(tr("No inventory source configured — stock left at 0."));
+    std::unique_ptr<AbstractInventorySource> src(
+        AbstractInventorySourceFactory::createSourceById(settings.data(),
+                                                         AmazonFbaInventorySource::ID));
+    if (!src) {
+        m_logEdit->appendPlainText(tr("No Amazon FBA inventory source configured — stock left at 0."));
         co_return;
     }
-    AbstractInventorySource *src = sources.first();
 
     QStringList skus;
     for (int r = 0; r < m_skuTable->rowCount(); ++r) {

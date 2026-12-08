@@ -2609,6 +2609,254 @@ QCoro::Task<void> AmazonCatalogApi::putListingProductOnly(
     co_return;
 }
 
+QJsonObject AmazonCatalogApi::buildOfferOnlyPutBody(const QString &marketplaceId,
+                                                    const QString &asin,
+                                                    const QString &productType,
+                                                    const QString &currency,
+                                                    double price,
+                                                    int quantity)
+{
+    const QString pt = productType.trimmed().isEmpty()
+        ? QStringLiteral("PRODUCT")
+        : productType.trimmed();
+    const double roundedPrice = std::round(price * 100.0) / 100.0;
+
+    const QJsonObject attrs{
+        {QStringLiteral("merchant_suggested_asin"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("value"),          asin.trimmed()},
+                {QStringLiteral("marketplace_id"), marketplaceId},
+            }
+        }},
+        {QStringLiteral("condition_type"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("value"),          QStringLiteral("new_new")},
+                {QStringLiteral("marketplace_id"), marketplaceId},
+            }
+        }},
+        {QStringLiteral("fulfillment_availability"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("fulfillment_channel_code"), QStringLiteral("DEFAULT")},
+                {QStringLiteral("quantity"),                 qMax(0, quantity)},
+            }
+        }},
+        {QStringLiteral("purchasable_offer"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("marketplace_id"), marketplaceId},
+                {QStringLiteral("currency"),       currency},
+                {QStringLiteral("audience"),       QStringLiteral("ALL")},
+                {QStringLiteral("our_price"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("schedule"), QJsonArray{
+                            QJsonObject{
+                                {QStringLiteral("value_with_tax"), roundedPrice},
+                            }
+                        }}
+                    }
+                }},
+            }
+        }},
+    };
+
+    return QJsonObject{
+        {QStringLiteral("productType"),  pt},
+        {QStringLiteral("requirements"), QStringLiteral("LISTING_OFFER_ONLY")},
+        {QStringLiteral("attributes"),   attrs},
+    };
+}
+
+QJsonObject AmazonCatalogApi::buildFbmQuantityPatchBody(const QString &productType,
+                                                        int quantity)
+{
+    const QString pt = productType.trimmed().isEmpty()
+        ? QStringLiteral("PRODUCT")
+        : productType.trimmed();
+    return QJsonObject{
+        {QStringLiteral("productType"), pt},
+        {QStringLiteral("patches"), QJsonArray{
+            QJsonObject{
+                {QStringLiteral("op"),   QStringLiteral("replace")},
+                {QStringLiteral("path"), QStringLiteral("/attributes/fulfillment_availability")},
+                {QStringLiteral("value"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("fulfillment_channel_code"), QStringLiteral("DEFAULT")},
+                        {QStringLiteral("quantity"),                 qMax(0, quantity)},
+                    }
+                }},
+            }
+        }},
+    };
+}
+
+QCoro::Task<void> AmazonCatalogApi::putListingOfferOnly(QString marketplaceId,
+                                                        QString sku,
+                                                        QString asin,
+                                                        QString productType,
+                                                        QString currency,
+                                                        double price,
+                                                        int quantity,
+                                                        bool *success,
+                                                        QString *detailsOut)
+{
+    if (success) *success = false;
+    if (detailsOut) detailsOut->clear();
+
+    const QString sellerId = sellerIdForMarketplace(marketplaceId);
+    if (sellerId.isEmpty() || sku.trimmed().isEmpty() || asin.trimmed().isEmpty()
+        || currency.trimmed().isEmpty() || price <= 0.0) {
+        if (detailsOut) *detailsOut = QStringLiteral("Missing required FBM offer parameters (sellerId/sku/asin/currency/price)");
+        co_return;
+    }
+
+    QString token;
+    co_await _getAccessToken(lwaRegionForMarketplace(marketplaceId), &token);
+    if (token.isEmpty()) {
+        if (detailsOut) *detailsOut = QStringLiteral("No SP-API access token");
+        co_return;
+    }
+
+    const QJsonObject bodyObj = buildOfferOnlyPutBody(
+        marketplaceId, asin, productType, currency, price, quantity);
+    const QByteArray jsonBody = QJsonDocument(bodyObj).toJson(QJsonDocument::Compact);
+
+    QUrl url;
+    url.setScheme(QStringLiteral("https"));
+    url.setHost(endpointForMarketplace(marketplaceId));
+    url.setPath(QStringLiteral("/listings/2021-08-01/items/%1/%2")
+                    .arg(sellerId, QString::fromLatin1(QUrl::toPercentEncoding(sku))),
+                QUrl::StrictMode);
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("marketplaceIds"), marketplaceId);
+    q.addQueryItem(QStringLiteral("issueLocale"),    QStringLiteral("en_US"));
+    url.setQuery(q);
+
+    QNetworkRequest req(url);
+    req.setRawHeader("x-amz-access-token", token.toUtf8());
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    req.setRawHeader("accept", "application/json");
+
+    QNetworkReply *reply = _nam()->sendCustomRequest(req, "PUT", jsonBody);
+    co_await qCoro(reply).waitForFinished();
+
+    const QByteArray data   = reply->readAll();
+    const int httpStatus    = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const QString requestId = rawHeaderCI(reply, "x-amzn-RequestId");
+    reply->deleteLater();
+
+    const QJsonObject respObj  = QJsonDocument::fromJson(data).object();
+    const QString amazonStatus = respObj.value(QStringLiteral("status")).toString();
+    const QString submissionId = respObj.value(QStringLiteral("submissionId")).toString();
+    const QJsonArray issues    = respObj.value(QStringLiteral("issues")).toArray();
+
+    QStringList issueSummaries;
+    for (const QJsonValue &iv : issues) {
+        const QJsonObject iobj = iv.toObject();
+        const QString msg = iobj.value(QStringLiteral("message")).toString();
+        if (!msg.isEmpty()) {
+            issueSummaries << QStringLiteral("[%1 %2] %3")
+                                  .arg(iobj.value(QStringLiteral("severity")).toString(),
+                                       iobj.value(QStringLiteral("code")).toString(), msg);
+        }
+    }
+
+    QString details = QStringLiteral("HTTP %1 | status=%2 | submissionId=%3 | reqId=%4")
+                          .arg(httpStatus)
+                          .arg(amazonStatus.isEmpty() ? QStringLiteral("(none)") : amazonStatus,
+                               submissionId.isEmpty() ? QStringLiteral("(none)") : submissionId,
+                               requestId.isEmpty() ? QStringLiteral("(none)") : requestId);
+    if (!issueSummaries.isEmpty())
+        details += QStringLiteral(" | issues: ") + issueSummaries.join(QStringLiteral(" ; "));
+    if (detailsOut) *detailsOut = details;
+
+    const bool ok = (httpStatus < 400 && (amazonStatus == QStringLiteral("ACCEPTED")
+                                          || amazonStatus == QStringLiteral("VALID")));
+    if (success) *success = ok;
+    if (!ok)
+        qWarning() << "putListingOfferOnly failed for" << sku << "on" << marketplaceId << ":" << details;
+}
+
+QCoro::Task<void> AmazonCatalogApi::patchListingFbmQuantity(QString marketplaceId,
+                                                            QString sku,
+                                                            QString productType,
+                                                            int quantity,
+                                                            bool *success,
+                                                            QString *detailsOut)
+{
+    if (success) *success = false;
+    if (detailsOut) detailsOut->clear();
+
+    const QString sellerId = sellerIdForMarketplace(marketplaceId);
+    if (sellerId.isEmpty() || sku.trimmed().isEmpty()) {
+        if (detailsOut) *detailsOut = QStringLiteral("Missing required FBM patch parameters (sellerId/sku)");
+        co_return;
+    }
+
+    QString token;
+    co_await _getAccessToken(lwaRegionForMarketplace(marketplaceId), &token);
+    if (token.isEmpty()) {
+        if (detailsOut) *detailsOut = QStringLiteral("No SP-API access token");
+        co_return;
+    }
+
+    const QJsonObject bodyObj = buildFbmQuantityPatchBody(productType, quantity);
+    const QByteArray jsonBody = QJsonDocument(bodyObj).toJson(QJsonDocument::Compact);
+
+    QUrl url;
+    url.setScheme(QStringLiteral("https"));
+    url.setHost(endpointForMarketplace(marketplaceId));
+    url.setPath(QStringLiteral("/listings/2021-08-01/items/%1/%2")
+                    .arg(sellerId, QString::fromLatin1(QUrl::toPercentEncoding(sku))),
+                QUrl::StrictMode);
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("marketplaceIds"), marketplaceId);
+    q.addQueryItem(QStringLiteral("issueLocale"),    QStringLiteral("en_US"));
+    url.setQuery(q);
+
+    QNetworkRequest req(url);
+    req.setRawHeader("x-amz-access-token", token.toUtf8());
+    req.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    req.setRawHeader("accept", "application/json");
+
+    QNetworkReply *reply = _nam()->sendCustomRequest(req, "PATCH", jsonBody);
+    co_await qCoro(reply).waitForFinished();
+
+    const QByteArray data   = reply->readAll();
+    const int httpStatus    = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const QString requestId = rawHeaderCI(reply, "x-amzn-RequestId");
+    reply->deleteLater();
+
+    const QJsonObject respObj  = QJsonDocument::fromJson(data).object();
+    const QString amazonStatus = respObj.value(QStringLiteral("status")).toString();
+    const QString submissionId = respObj.value(QStringLiteral("submissionId")).toString();
+    const QJsonArray issues    = respObj.value(QStringLiteral("issues")).toArray();
+
+    QStringList issueSummaries;
+    for (const QJsonValue &iv : issues) {
+        const QJsonObject iobj = iv.toObject();
+        const QString msg = iobj.value(QStringLiteral("message")).toString();
+        if (!msg.isEmpty()) {
+            issueSummaries << QStringLiteral("[%1 %2] %3")
+                                  .arg(iobj.value(QStringLiteral("severity")).toString(),
+                                       iobj.value(QStringLiteral("code")).toString(), msg);
+        }
+    }
+
+    QString details = QStringLiteral("HTTP %1 | status=%2 | submissionId=%3 | reqId=%4")
+                          .arg(httpStatus)
+                          .arg(amazonStatus.isEmpty() ? QStringLiteral("(none)") : amazonStatus,
+                               submissionId.isEmpty() ? QStringLiteral("(none)") : submissionId,
+                               requestId.isEmpty() ? QStringLiteral("(none)") : requestId);
+    if (!issueSummaries.isEmpty())
+        details += QStringLiteral(" | issues: ") + issueSummaries.join(QStringLiteral(" ; "));
+    if (detailsOut) *detailsOut = details;
+
+    const bool ok = (httpStatus < 400 && (amazonStatus == QStringLiteral("ACCEPTED")
+                                          || amazonStatus == QStringLiteral("VALID")));
+    if (success) *success = ok;
+    if (!ok)
+        qWarning() << "patchListingFbmQuantity failed for" << sku << "on" << marketplaceId << ":" << details;
+}
+
 // ---------------------------------------------------------------------------
 // fetchListingGtin — GET /listings/2021-08-01/items/{sellerId}/{sku}?includedData=attributes
 // Reads externally_assigned_product_identifier from the seller's own listing data.

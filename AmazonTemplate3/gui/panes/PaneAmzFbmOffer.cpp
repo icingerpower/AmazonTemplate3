@@ -1,0 +1,1593 @@
+#pragma GCC optimize("O1")
+#include "PaneAmzFbmOffer.h"
+#include "CatalogFilterWidget.h"
+#include "PricingProgressDialog.h"
+#include "SettingsTable.h"
+#include "TableCurrencyRates.h"
+#include "apis/AmazonCatalogApi.h"
+#include "marketplaces/AbstractApiSettingsSection.h"
+#include "workingdirectory/WorkingDirectoryManager.h"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDateTime>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDoubleSpinBox>
+#include <QFile>
+#include <QFileDialog>
+#include <QGroupBox>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QPointer>
+#include <QPushButton>
+#include <QSaveFile>
+#include <QScopeGuard>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QTableWidget>
+#include <QTextStream>
+#include <QTreeView>
+#include <QVBoxLayout>
+#include <QCoro/QCoroCore>
+
+namespace {
+
+QJsonArray defaultFbmPresets()
+{
+    const QJsonArray shoeTypes{
+        QStringLiteral("SHOE"),    QStringLiteral("SHOES"),   QStringLiteral("BOOT"),
+        QStringLiteral("SANDAL"),  QStringLiteral("SLIPPER"), QStringLiteral("SNEAKER"),
+    };
+    return QJsonArray{
+        QJsonObject{{QStringLiteral("name"), QStringLiteral("Default")}},
+        QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("Shoes big size (EU ≥ 44)")},
+            {QStringLiteral("types"), shoeTypes},
+            {QStringLiteral("from"), QStringLiteral("44")},
+            {QStringLiteral("to"), QString()},
+        },
+        QJsonObject{
+            {QStringLiteral("name"), QStringLiteral("Shoes small size (EU ≤ 36)")},
+            {QStringLiteral("types"), shoeTypes},
+            {QStringLiteral("from"), QString()},
+            {QStringLiteral("to"), QStringLiteral("36")},
+        },
+    };
+}
+
+QHash<QString, QString> extractParentSkusFromCache(const AmazonDataCache &cache)
+{
+    QHash<QString, QString> map;
+    for (const QJsonObject &record : cache.all(QStringLiteral("listing"))) {
+        const QJsonObject payload = record.value(QStringLiteral("payload")).toObject();
+        const QString sku = payload.value(QStringLiteral("sku")).toString().trimmed();
+        if (sku.isEmpty())
+            continue;
+        const QString skuLower = sku.toLower();
+        if (map.contains(skuLower))
+            continue;
+        const QJsonObject body = payload.value(QStringLiteral("body")).toObject();
+        const QJsonArray relGroups = body.value(QStringLiteral("relationships")).toArray();
+        for (const QJsonValue &rgv : relGroups) {
+            const QJsonArray rels = rgv.toObject().value(QStringLiteral("relationships")).toArray();
+            for (const QJsonValue &rv : rels) {
+                const QJsonArray parents = rv.toObject().value(QStringLiteral("parentSkus")).toArray();
+                if (!parents.isEmpty()) {
+                    const QString pSku = parents.first().toString().trimmed();
+                    if (!pSku.isEmpty()) {
+                        map.insert(skuLower, pSku);
+                        break;
+                    }
+                }
+            }
+            if (map.contains(skuLower))
+                break;
+        }
+    }
+    return map;
+}
+
+class DialogAssignCjVariants : public QDialog
+{
+    Q_OBJECT
+public:
+    DialogAssignCjVariants(const TreeAmzFbmOfferModel::ColorGroupNode &group,
+                           const QString &cjApiKey,
+                           const QDir &workingDir,
+                           QWidget *parent = nullptr)
+        : QDialog(parent)
+        , m_group(group)
+        , m_apiKey(cjApiKey)
+        , m_workingDir(workingDir)
+    {
+        setWindowTitle(tr("Assign CJ Variants — %1 (%2)").arg(group.cjParentSpu, group.color));
+        resize(920, 480);
+
+        auto *root = new QVBoxLayout(this);
+
+        auto *top = new QHBoxLayout;
+        top->addWidget(new QLabel(tr("CJ Parent SPU / PID:"), this));
+        m_editSpu = new QLineEdit(group.cjParentSpu, this);
+        m_editSpu->setPlaceholderText(tr("e.g. CJNS2564799"));
+        top->addWidget(m_editSpu, 1);
+
+        m_btnFetch = new QPushButton(tr("Fetch CJ Variants"), this);
+        top->addWidget(m_btnFetch);
+        root->addLayout(top);
+
+        m_status = new QLabel(tr("Click 'Fetch CJ Variants' to load available CJ variants, or edit VID/SKU directly."), this);
+        m_status->setWordWrap(true);
+        root->addWidget(m_status);
+
+        m_table = new QTableWidget(group.children.size(), 4, this);
+        m_table->setHorizontalHeaderLabels({tr("Amazon FBA SKU"), tr("Size (FR)"), tr("CJ Variant"), tr("CJ VID")});
+        m_table->horizontalHeader()->setStretchLastSection(true);
+        m_table->setColumnWidth(0, 200);
+        m_table->setColumnWidth(1, 70);
+        m_table->setColumnWidth(2, 340);
+
+        for (int r = 0; r < group.children.size(); ++r) {
+            const auto &ch = group.children[r];
+            auto *skuItem = new QTableWidgetItem(ch.sku);
+            skuItem->setFlags(skuItem->flags() & ~Qt::ItemIsEditable);
+            m_table->setItem(r, 0, skuItem);
+
+            auto *sizeItem = new QTableWidgetItem(ch.sizeFr);
+            sizeItem->setFlags(sizeItem->flags() & ~Qt::ItemIsEditable);
+            m_table->setItem(r, 1, sizeItem);
+
+            auto *combo = new QComboBox(this);
+            combo->setEditable(true);
+            combo->addItem(tr("(Unmapped)"), QVariant());
+            if (!ch.cjVariantSku.isEmpty() || !ch.cjVid.isEmpty()) {
+                const QString label = !ch.cjVariantSku.isEmpty() ? ch.cjVariantSku : ch.cjVid;
+                combo->addItem(label, ch.cjVid);
+                combo->setCurrentIndex(1);
+            }
+            m_table->setCellWidget(r, 2, combo);
+            m_combos.append(combo);
+
+            auto *vidItem = new QTableWidgetItem(ch.cjVid);
+            m_table->setItem(r, 3, vidItem);
+
+            connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this, r, combo](int idx) {
+                if (idx >= 0) {
+                    const QString vid = combo->itemData(idx).toString();
+                    if (!vid.isEmpty() && m_table->item(r, 3))
+                        m_table->item(r, 3)->setText(vid);
+                }
+            });
+        }
+        root->addWidget(m_table, 1);
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, this);
+        connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+        root->addWidget(buttons);
+
+        connect(m_btnFetch, &QPushButton::clicked, this, [this] {
+            if (!m_fetching)
+                m_fetchTask = fetchVariants();
+        });
+    }
+
+    ~DialogAssignCjVariants() override
+    {
+        m_fetchTask = {};
+    }
+
+    QList<CjSkuMapping> resultMappings() const
+    {
+        QList<CjSkuMapping> out;
+        const QString spu = m_editSpu->text().trimmed();
+        for (int r = 0; r < m_group.children.size(); ++r) {
+            const auto &ch = m_group.children[r];
+            auto *combo = m_combos[r];
+            const QString vid = m_table->item(r, 3) ? m_table->item(r, 3)->text().trimmed() : QString();
+            const int idx = combo->currentIndex();
+            QString vSku;
+            QString vName;
+            if (idx > 0 && idx - 1 < m_variants.size() && combo->itemData(idx).toString() == vid) {
+                vSku  = m_variants[idx - 1].variantSku;
+                vName = m_variants[idx - 1].variantName;
+            } else {
+                const QString text = combo->currentText().trimmed();
+                if (text != tr("(Unmapped)"))
+                    vSku = text.section(QStringLiteral(" · "), 0, 0).trimmed();
+            }
+            if (vid.isEmpty() && vSku.isEmpty())
+                continue;
+            CjSkuMapping m;
+            m.amazonSku    = ch.sku;
+            m.cjSpu        = spu.isEmpty() ? ch.cjParentSpu : spu;
+            if (idx > 0 && idx - 1 < m_variants.size() && combo->itemData(idx).toString() == vid)
+                m.cjPid    = m_variants[idx - 1].pid;
+            m.cjVid        = vid;
+            m.cjVariantSku = vSku;
+            m.variantLabel = vName;
+            out.append(m);
+        }
+        return out;
+    }
+
+private:
+    QCoro::Task<void> fetchVariants()
+    {
+        const QString spu = m_editSpu->text().trimmed();
+        if (spu.isEmpty()) {
+            m_status->setText(tr("Enter a CJ Parent SPU or PID first."));
+            co_return;
+        }
+        if (m_apiKey.isEmpty()) {
+            m_status->setText(tr("Configure your CJ Dropshipping API Key in Settings → CJ Dropshipping first."));
+            co_return;
+        }
+        m_fetching = true;
+        m_btnFetch->setEnabled(false);
+        m_status->setText(tr("Fetching CJ variants for %1…").arg(spu));
+        auto guard = qScopeGuard([this] {
+            m_fetching = false;
+            m_btnFetch->setEnabled(true);
+        });
+
+        CjDropshippingApi api(m_apiKey);
+        api.setCacheDir(QDir(m_workingDir.filePath(QStringLiteral("cache/cj"))));
+        QList<CjDropshippingApi::Variant> fetched;
+        co_await api.fetchVariantsBySpu(spu, &fetched);
+        if (!api.lastError().isEmpty()) {
+            m_status->setText(tr("Failed: %1").arg(api.lastError()));
+            co_return;
+        }
+        m_variants = fetched;
+        m_status->setText(tr("Loaded %1 CJ variant(s) for %2. Review matches below and click OK to remember them.")
+                              .arg(m_variants.size())
+                              .arg(spu));
+
+        for (int r = 0; r < m_group.children.size(); ++r) {
+            const auto &ch = m_group.children[r];
+            auto *combo = m_combos[r];
+            const QSignalBlocker b(combo);
+            const QString prevVid = m_table->item(r, 3) ? m_table->item(r, 3)->text().trimmed() : QString();
+            combo->clear();
+            combo->addItem(tr("(Unmapped)"), QVariant());
+
+            int matchIdx = 0;
+            for (int i = 0; i < m_variants.size(); ++i) {
+                const auto &v = m_variants[i];
+                const QString label = QStringLiteral("%1 · %2 · %3")
+                                          .arg(v.variantSku, v.variantKey, v.variantName);
+                combo->addItem(label, v.vid);
+
+                if (!prevVid.isEmpty() && v.vid == prevVid) {
+                    matchIdx = i + 1;
+                } else if (matchIdx == 0 && !ch.sizeFr.isEmpty()) {
+                    // Best-effort auto-suggestion: variantKey/Name contains size and color
+                    const QString hay = (v.variantKey + QLatin1Char(' ') + v.variantName + QLatin1Char(' ') + v.variantSku).toLower();
+                    const bool sizeMatch = hay.contains(ch.sizeFr.toLower());
+                    const bool colorMatch = ch.color.isEmpty() || hay.contains(ch.color.toLower());
+                    if (sizeMatch && colorMatch)
+                        matchIdx = i + 1;
+                }
+            }
+            combo->setCurrentIndex(matchIdx);
+            if (matchIdx > 0 && m_table->item(r, 3))
+                m_table->item(r, 3)->setText(m_variants[matchIdx - 1].vid);
+        }
+    }
+
+    TreeAmzFbmOfferModel::ColorGroupNode m_group;
+    QString m_apiKey;
+    QDir m_workingDir;
+    QLineEdit *m_editSpu = nullptr;
+    QPushButton *m_btnFetch = nullptr;
+    QLabel *m_status = nullptr;
+    QTableWidget *m_table = nullptr;
+    QList<QComboBox *> m_combos;
+    QList<CjDropshippingApi::Variant> m_variants;
+    bool m_fetching = false;
+    QCoro::Task<void> m_fetchTask;
+};
+
+} // namespace
+
+PaneAmzFbmOffer::PaneAmzFbmOffer(QWidget *parent)
+    : PaneAmzFbmOffer(WorkingDirectoryManager::instance()->workingDir(), parent)
+{
+}
+
+PaneAmzFbmOffer::PaneAmzFbmOffer(const QDir &workingDir, QWidget *parent)
+    : QWidget(parent)
+    , m_working(workingDir)
+    , m_settings(workingDir.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat)
+    , m_mappingStore(workingDir)
+    , m_model(new TreeAmzFbmOfferModel(this))
+{
+    setObjectName(QStringLiteral("PaneAmzFbmOffer"));
+
+    auto *root = new QVBoxLayout(this);
+
+    // 1. Shared CatalogFilterWidget
+    m_filterWidget = new CatalogFilterWidget(this);
+    m_filterWidget->configurePersistence(&m_settings, QStringLiteral("amzFbmOffer"), defaultFbmPresets());
+
+    // Extra row inside Filtering group: Max FBA stock + Check all / Uncheck all / Expand / Collapse + counter
+    auto *extraRow = new QHBoxLayout;
+    extraRow->addWidget(new QLabel(tr("Max FBA stock"), this));
+    m_spinMaxFbaStock = new QSpinBox(this);
+    m_spinMaxFbaStock->setObjectName(QStringLiteral("spinBoxMaxFbaStock"));
+    m_spinMaxFbaStock->setRange(-1, 100000);
+    m_spinMaxFbaStock->setSpecialValueText(tr("Any"));
+    m_spinMaxFbaStock->setValue(-1);
+    m_spinMaxFbaStock->setToolTip(tr("Keep only variations with FBA stock ≤ this value (e.g. 0 for out-of-stock sizes)."));
+    extraRow->addWidget(m_spinMaxFbaStock);
+
+    extraRow->addSpacing(12);
+    auto *btnCheckAll = new QPushButton(tr("Check all"), this);
+    btnCheckAll->setObjectName(QStringLiteral("buttonCheckAll"));
+    auto *btnUncheckAll = new QPushButton(tr("Uncheck all"), this);
+    btnUncheckAll->setObjectName(QStringLiteral("buttonUncheckAll"));
+    auto *btnSpecialCheck = new QPushButton(tr("Special check…"), this);
+    btnSpecialCheck->setObjectName(QStringLiteral("buttonSpecialCheck"));
+    btnSpecialCheck->setToolTip(tr("Check only variations matching selected conditions (e.g. color with sales, no FBA stock)."));
+    auto *btnExpandAll = new QPushButton(tr("Expand all"), this);
+    auto *btnCollapseAll = new QPushButton(tr("Collapse all"), this);
+    extraRow->addWidget(btnCheckAll);
+    extraRow->addWidget(btnUncheckAll);
+    extraRow->addWidget(btnSpecialCheck);
+    extraRow->addWidget(btnExpandAll);
+    extraRow->addWidget(btnCollapseAll);
+
+    extraRow->addSpacing(12);
+    m_labelSelection = new QLabel(this);
+    extraRow->addWidget(m_labelSelection);
+    extraRow->addStretch(1);
+    m_filterWidget->extraRowsLayout()->addLayout(extraRow);
+
+    m_filterWidget->setExtraPresetHooks(
+        [this](QJsonObject &o) {
+            o[QStringLiteral("maxFbaStock")] = m_spinMaxFbaStock->value();
+        },
+        [this](const QJsonObject &o) {
+            const QSignalBlocker b(m_spinMaxFbaStock);
+            m_spinMaxFbaStock->setValue(o.value(QStringLiteral("maxFbaStock")).toInt(-1));
+        });
+
+    root->addWidget(m_filterWidget);
+
+    // 2. CJ & FBM rules bar
+    auto *rulesBox = new QGroupBox(tr("CJ Pre-Inventory & Amazon FBM Settings"), this);
+    auto *rulesLayout = new QVBoxLayout(rulesBox);
+
+    auto *rulesRow1 = new QHBoxLayout;
+    rulesRow1->addWidget(new QLabel(tr("CJ Buy Qty:"), this));
+    m_spinOrderQty = new QSpinBox(this);
+    m_spinOrderQty->setObjectName(QStringLiteral("spinBoxOrderQty"));
+    m_spinOrderQty->setRange(0, 999);
+    m_spinOrderQty->setValue(m_settings.value(QStringLiteral("AmzFbmOffer/orderQty"), 1).toInt());
+    rulesRow1->addWidget(m_spinOrderQty);
+
+    rulesRow1->addWidget(new QLabel(tr("Buy when CJ stock ≤"), this));
+    m_spinTriggerMaxStock = new QSpinBox(this);
+    m_spinTriggerMaxStock->setObjectName(QStringLiteral("spinBoxTriggerMaxStock"));
+    m_spinTriggerMaxStock->setRange(0, 999);
+    m_spinTriggerMaxStock->setValue(m_settings.value(QStringLiteral("AmzFbmOffer/triggerMaxStock"), 0).toInt());
+    rulesRow1->addWidget(m_spinTriggerMaxStock);
+
+    auto *btnPriceDeltas = new QPushButton(tr("Price Deltas (+EUR by type)…"), this);
+    btnPriceDeltas->setObjectName(QStringLiteral("buttonEditPriceDeltas"));
+    rulesRow1->addWidget(btnPriceDeltas);
+
+    m_btnAssignCj = new QPushButton(tr("Assign CJ Variants…"), this);
+    m_btnAssignCj->setObjectName(QStringLiteral("buttonAssignCjVariants"));
+    m_btnAssignCj->setToolTip(tr("Fetch CJ variants for the selected (Parent, Color) group and map each size."));
+    rulesRow1->addWidget(m_btnAssignCj);
+
+    m_labelPriceDeltas = new QLabel(this);
+    m_labelPriceDeltas->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    rulesRow1->addWidget(m_labelPriceDeltas, 1);
+    rulesLayout->addLayout(rulesRow1);
+
+    // Target FBM marketplaces row
+    loadMarkets();
+    auto *marketsRow = new QHBoxLayout;
+    marketsRow->addWidget(new QLabel(tr("Target FBM Markets:"), this));
+    for (const Pricing::Market &m : m_markets) {
+        auto *cb = new QCheckBox(m.country, this);
+        cb->setObjectName(QStringLiteral("checkFbmMarket_") + m.id);
+        cb->setToolTip(QStringLiteral("%1 (%2, rate=%3)")
+                           .arg(m.id, m.currency)
+                           .arg(m.rate > 0 ? QString::number(m.rate, 'g', 6) : tr("missing")));
+        const bool defChecked = (m.continent == QLatin1String("Europe") && m.currency == QLatin1String("EUR"));
+        cb->setChecked(m_settings.value(QStringLiteral("AmzFbmOffer/fbmMarkets/") + m.id, defChecked).toBool());
+        connect(cb, &QCheckBox::toggled, this, [this, id = m.id](bool checked) {
+            m_settings.setValue(QStringLiteral("AmzFbmOffer/fbmMarkets/") + id, checked);
+        });
+        m_fbmMarketChecks.insert(m.id, cb);
+        marketsRow->addWidget(cb);
+    }
+    marketsRow->addStretch(1);
+    rulesLayout->addLayout(marketsRow);
+    root->addWidget(rulesBox);
+
+    // 3. Tree view
+    m_treeView = new QTreeView(this);
+    m_treeView->setObjectName(QStringLiteral("treeAmzFbmOffer"));
+    m_treeView->setModel(m_model);
+    m_treeView->setAlternatingRowColors(true);
+    m_treeView->setIconSize(QSize(42, 42));
+    m_treeView->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_treeView->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColImageSku, 280);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColColorSize, 120);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColSalesNa, 65);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColSalesEu, 65);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColSalesJp, 65);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColSalesTotal, 75);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColCjVariant, 175);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColFbaStock, 75);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColCjStock, 75);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColBuyQty, 70);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColFbmStatus, 260);
+    root->addWidget(m_treeView, 1);
+
+    // 4. Bottom action bar + status
+    auto *actionBar = new QHBoxLayout;
+    m_btnCreateCjOrder = new QPushButton(tr("Create CJ Pre-Inventory Order (Unpaid)"), this);
+    m_btnCreateCjOrder->setObjectName(QStringLiteral("buttonCreateCjOrder"));
+    m_btnCreateCjOrder->setToolTip(
+        tr("Creates an UNPAID CJ private inventory order for checked rows with Buy Qty > 0. Never pays automatically."));
+    actionBar->addWidget(m_btnCreateCjOrder);
+
+    m_btnExportCjCsv = new QPushButton(tr("Export CJ Order CSV"), this);
+    m_btnExportCjCsv->setObjectName(QStringLiteral("buttonExportCjCsv"));
+    actionBar->addWidget(m_btnExportCjCsv);
+
+    actionBar->addSpacing(16);
+    m_btnSyncCjAndFbm = new QPushButton(tr("Retrieve CJ Stock && Create/Update FBM Offers"), this);
+    m_btnSyncCjAndFbm->setObjectName(QStringLiteral("buttonSyncCjAndFbm"));
+    m_btnSyncCjAndFbm->setToolTip(
+        tr("Syncs CJ private inventory stock, then creates new <sku>-FBM offers (PUT LISTING_OFFER_ONLY) or updates existing FBM quantities (PATCH) for checked rows."));
+    actionBar->addWidget(m_btnSyncCjAndFbm);
+    actionBar->addStretch(1);
+    root->addLayout(actionBar);
+
+    m_labelStatus = new QLabel(this);
+    m_labelStatus->setWordWrap(true);
+    root->addWidget(m_labelStatus);
+
+    // Wire model & controls
+    m_mappingStore.load();
+    m_model->setMappingStore(&m_mappingStore);
+    m_model->setMarkets(m_markets);
+    loadPriceDeltas();
+    m_model->setOrderRules(m_spinOrderQty->value(), m_spinTriggerMaxStock->value());
+    loadCachedRegionalSales();
+    loadCachedCjStock();
+    loadCachedCatalogAndSales();
+
+    m_filterWidget->loadCurrentPreset();
+
+    connect(m_filterWidget, &CatalogFilterWidget::filterChanged, this, &PaneAmzFbmOffer::applyFilter);
+    connect(m_filterWidget, &CatalogFilterWidget::retrieveRequested, this, [this] {
+        if (!m_busy)
+            m_task = retrieveCatalogAndSales();
+    });
+    connect(m_spinMaxFbaStock, qOverload<int>(&QSpinBox::valueChanged), this, &PaneAmzFbmOffer::applyFilter);
+    connect(m_spinOrderQty, qOverload<int>(&QSpinBox::valueChanged), this, [this](int val) {
+        m_settings.setValue(QStringLiteral("AmzFbmOffer/orderQty"), val);
+        m_model->setOrderRules(m_spinOrderQty->value(), m_spinTriggerMaxStock->value());
+        m_treeView->expandAll();
+    });
+    connect(m_spinTriggerMaxStock, qOverload<int>(&QSpinBox::valueChanged), this, [this](int val) {
+        m_settings.setValue(QStringLiteral("AmzFbmOffer/triggerMaxStock"), val);
+        m_model->setOrderRules(m_spinOrderQty->value(), m_spinTriggerMaxStock->value());
+        m_treeView->expandAll();
+    });
+
+    connect(btnCheckAll, &QPushButton::clicked, m_model, &TreeAmzFbmOfferModel::checkAll);
+    connect(btnUncheckAll, &QPushButton::clicked, m_model, &TreeAmzFbmOfferModel::uncheckAll);
+    connect(btnSpecialCheck, &QPushButton::clicked, this, &PaneAmzFbmOffer::onSpecialCheck);
+    connect(btnExpandAll, &QPushButton::clicked, m_treeView, &QTreeView::expandAll);
+    connect(btnCollapseAll, &QPushButton::clicked, m_treeView, &QTreeView::collapseAll);
+    connect(m_model, &TreeAmzFbmOfferModel::selectionSummaryChanged, this, &PaneAmzFbmOffer::updateSelectionSummary);
+
+    connect(btnPriceDeltas, &QPushButton::clicked, this, &PaneAmzFbmOffer::onEditPriceDeltas);
+    connect(m_btnAssignCj, &QPushButton::clicked, this, &PaneAmzFbmOffer::onAssignCjVariants);
+    connect(m_btnExportCjCsv, &QPushButton::clicked, this, &PaneAmzFbmOffer::onExportCjCsv);
+    connect(m_btnCreateCjOrder, &QPushButton::clicked, this, [this] {
+        if (!m_busy)
+            m_task = createCjPreInventoryOrder();
+    });
+    connect(m_btnSyncCjAndFbm, &QPushButton::clicked, this, [this] {
+        if (!m_busy)
+            m_task = retrieveCjStockAndSyncFbm();
+    });
+
+    m_loading = false;
+    applyFilter();
+}
+
+PaneAmzFbmOffer::~PaneAmzFbmOffer()
+{
+    if (m_cancelled)
+        *m_cancelled = true;
+    m_task = {};
+}
+
+void PaneAmzFbmOffer::loadMarkets()
+{
+    m_markets.clear();
+    TableCurrencyRates rates;
+    QSettings legacyRates;
+    for (const auto &entry : rates.entries()) {
+        const QString continent = (entry.country == QLatin1String("US") || entry.country == QLatin1String("CA")
+                                   || entry.country == QLatin1String("MX") || entry.country == QLatin1String("BR"))
+                                      ? QStringLiteral("Americas")
+                                      : (entry.country == QLatin1String("AE") || entry.country == QLatin1String("SA"))
+                                            ? QStringLiteral("Middle East")
+                                            : QStringLiteral("Europe");
+        Pricing::Market m{entry.marketplaceId, entry.country, entry.currency, continent};
+        const QString rateKey = QStringLiteral("pricingEditor/rates/") + m.id;
+        m.rate = (m.currency == QLatin1String("EUR"))
+                     ? 1.0
+                     : m_settings.value(rateKey, legacyRates.value(QStringLiteral("pricing/rates/") + m.id + QStringLiteral("/rate"), -1)).toDouble();
+        m.enabled = true;
+        m_markets << m;
+    }
+    m_markets << Pricing::Market{
+        QStringLiteral("A1VC38T7YXB528"), QStringLiteral("JP"), QStringLiteral("JPY"), QStringLiteral("Asia"),
+        m_settings.value(QStringLiteral("pricingEditor/rates/A1VC38T7YXB528"), -1.0).toDouble(), true};
+}
+
+void PaneAmzFbmOffer::loadPriceDeltas()
+{
+    m_priceDeltasEur.clear();
+    m_settings.beginGroup(QStringLiteral("AmzFbmOffer/priceDeltaEur"));
+    const QStringList keys = m_settings.childKeys();
+    for (const QString &k : keys)
+        m_priceDeltasEur.insert(k.trimmed().toUpper(), qMax(0.0, m_settings.value(k).toDouble()));
+    m_settings.endGroup();
+
+    if (m_priceDeltasEur.isEmpty()) {
+        m_priceDeltasEur.insert(QStringLiteral("SHOE"), 10.0);
+        m_priceDeltasEur.insert(QStringLiteral("SHOES"), 10.0);
+        m_priceDeltasEur.insert(QStringLiteral("BOOT"), 15.0);
+        savePriceDeltas();
+    }
+    m_model->setPriceDeltaEurByProductType(m_priceDeltasEur);
+    updatePriceDeltasSummary();
+}
+
+void PaneAmzFbmOffer::savePriceDeltas()
+{
+    m_settings.beginGroup(QStringLiteral("AmzFbmOffer/priceDeltaEur"));
+    m_settings.remove(QString());
+    for (auto it = m_priceDeltasEur.cbegin(); it != m_priceDeltasEur.cend(); ++it)
+        m_settings.setValue(it.key().trimmed().toUpper(), it.value());
+    m_settings.endGroup();
+    m_settings.sync();
+    m_model->setPriceDeltaEurByProductType(m_priceDeltasEur);
+    updatePriceDeltasSummary();
+}
+
+void PaneAmzFbmOffer::updatePriceDeltasSummary()
+{
+    QStringList parts;
+    QStringList keys = m_priceDeltasEur.keys();
+    keys.sort();
+    for (const QString &k : keys)
+        parts << QStringLiteral("%1 +%2€").arg(k).arg(m_priceDeltasEur.value(k), 0, 'f', 0);
+    m_labelPriceDeltas->setText(parts.isEmpty() ? tr("No type deltas (+0€)") : parts.join(QStringLiteral(", ")));
+}
+
+void PaneAmzFbmOffer::loadCachedRegionalSales()
+{
+    m_regionalSalesBySkuLower.clear();
+    QFile f(m_working.filePath(QStringLiteral("fbm/regional_sales_90d.json")));
+    if (!f.open(QIODevice::ReadOnly))
+        return;
+    const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
+    const QJsonObject skus = root.value(QStringLiteral("skus")).toObject();
+    for (auto it = skus.constBegin(); it != skus.constEnd(); ++it) {
+        const QJsonObject o = it.value().toObject();
+        TreeAmzFbmOfferModel::RegionalSales rs;
+        rs.na = o.value(QStringLiteral("na")).toInt(0);
+        rs.eu = o.value(QStringLiteral("eu")).toInt(0);
+        rs.jp = o.value(QStringLiteral("jp")).toInt(0);
+        m_regionalSalesBySkuLower.insert(it.key().toLower(), rs);
+    }
+}
+
+void PaneAmzFbmOffer::saveCachedRegionalSales() const
+{
+    const QString path = m_working.filePath(QStringLiteral("fbm/regional_sales_90d.json"));
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QJsonObject skus;
+    for (auto it = m_regionalSalesBySkuLower.cbegin(); it != m_regionalSalesBySkuLower.cend(); ++it) {
+        skus.insert(it.key(), QJsonObject{
+            {QStringLiteral("na"), it.value().na},
+            {QStringLiteral("eu"), it.value().eu},
+            {QStringLiteral("jp"), it.value().jp},
+        });
+    }
+    QJsonObject root{
+        {QStringLiteral("updatedUtc"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+        {QStringLiteral("skus"), skus},
+    };
+    QSaveFile f(path);
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+        f.commit();
+    }
+}
+
+void PaneAmzFbmOffer::loadCachedCjStock()
+{
+    m_cjStockBySkuLower.clear();
+    QFile f(m_working.filePath(QStringLiteral("fbm/cj_stock_cache.json")));
+    if (!f.open(QIODevice::ReadOnly))
+        return;
+    const QJsonObject stock = QJsonDocument::fromJson(f.readAll()).object().value(QStringLiteral("stock")).toObject();
+    for (auto it = stock.constBegin(); it != stock.constEnd(); ++it)
+        m_cjStockBySkuLower.insert(it.key().toLower(), it.value().toInt(0));
+    m_model->setCjStockBySkuLower(m_cjStockBySkuLower);
+}
+
+void PaneAmzFbmOffer::saveCachedCjStock() const
+{
+    const QString path = m_working.filePath(QStringLiteral("fbm/cj_stock_cache.json"));
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QJsonObject stock;
+    for (auto it = m_cjStockBySkuLower.cbegin(); it != m_cjStockBySkuLower.cend(); ++it)
+        stock.insert(it.key(), it.value());
+    QJsonObject root{
+        {QStringLiteral("updatedUtc"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+        {QStringLiteral("stock"), stock},
+    };
+    QSaveFile f(path);
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+        f.commit();
+    }
+}
+
+void PaneAmzFbmOffer::loadCachedCatalogAndSales()
+{
+    AmazonPricingRepository repo(m_working, pricingCredentials(false));
+    m_cachedRows = repo.cachedRows(m_markets);
+    m_parentSkuBySkuLower = extractParentSkusFromCache(repo.cache());
+
+    // 1. Hydrate FBA stock when seedRows() left row.available == -1 due to scope mismatch.
+    QHash<QString, int> freshFbaAvail;
+    const QJsonArray amzCacheInv =
+        QJsonDocument::fromJson(m_settings.value(QStringLiteral("AmazonCache/inventory")).toString().toUtf8()).array();
+    for (const QJsonValue &v : amzCacheInv) {
+        const QJsonObject o = v.toObject();
+        const QString skuLower = o.value(QStringLiteral("sku")).toString().trimmed().toLower();
+        if (!skuLower.isEmpty() && o.contains(QStringLiteral("available")))
+            freshFbaAvail.insert(skuLower, o.value(QStringLiteral("available")).toInt(0));
+    }
+    QHash<QString, int> rowStatsAvail;
+    for (const QJsonObject &rec : repo.cache().all(QStringLiteral("rowStats"))) {
+        const QString skuLower = rec.value(QStringLiteral("key")).toString().trimmed().toLower();
+        const int avail = rec.value(QStringLiteral("payload")).toObject().value(QStringLiteral("available")).toInt(-1);
+        if (!skuLower.isEmpty() && avail >= 0)
+            rowStatsAvail.insert(skuLower, avail);
+    }
+    const QJsonObject legacyAvail =
+        QJsonDocument::fromJson(m_settings.value(QStringLiteral("PaneStoreStockCache/available")).toString().toUtf8()).object();
+    for (auto &row : m_cachedRows) {
+        if (row.available >= 0)
+            continue;
+        const QString skuLower = row.sku.trimmed().toLower();
+        const auto fIt = freshFbaAvail.constFind(skuLower);
+        if (fIt != freshFbaAvail.constEnd()) {
+            row.available = fIt.value();
+        } else {
+            const auto rsIt = rowStatsAvail.constFind(skuLower);
+            if (rsIt != rowStatsAvail.constEnd()) {
+                row.available = rsIt.value();
+            } else if (legacyAvail.contains(skuLower)) {
+                row.available = legacyAvail.value(skuLower).toInt(-1);
+            }
+        }
+    }
+
+    // 2. Build effective 90-day regional sales (NA / EU / JP) from cached sources:
+    //    Priority 1: fbm/regional_sales_90d.json (explicit Retrieve data on this tab)
+    //    Priority 2: AmazonDataCache "sales90Report" (bulk regional reports from Pricing)
+    //    Priority 3: stores/sales_v2.json (Store tab 30-day regional slices across NA / EU / JP)
+    //    Priority 4: PaneStoreStockCache/sales90 (legacy EU 90d sales by SKU)
+    QHash<QString, TreeAmzFbmOfferModel::RegionalSales> effectiveSales = m_regionalSalesBySkuLower;
+    QStringList sourcesUsed;
+    if (!effectiveSales.isEmpty())
+        sourcesUsed << tr("fbm/regional_sales_90d.json");
+
+    if (effectiveSales.isEmpty()) {
+        // Priority 2: sales90Report records from AmazonDataCache
+        bool anyReport = false;
+        for (const QJsonObject &rec : repo.cache().all(QStringLiteral("sales90Report"))) {
+            const QJsonObject counts = rec.value(QStringLiteral("payload")).toObject().value(QStringLiteral("counts")).toObject();
+            for (auto mpIt = counts.constBegin(); mpIt != counts.constEnd(); ++mpIt) {
+                const QString region = AmazonCatalogApi::lwaRegionForMarketplace(mpIt.key());
+                const QJsonObject bySku = mpIt.value().toObject();
+                for (auto sIt = bySku.constBegin(); sIt != bySku.constEnd(); ++sIt) {
+                    const int units = sIt.value().toInt(0);
+                    if (units <= 0)
+                        continue;
+                    const QString skuLower = sIt.key().trimmed().toLower();
+                    auto &rs = effectiveSales[skuLower];
+                    if (region == QLatin1String("NA"))      rs.na += units;
+                    else if (region == QLatin1String("JP")) rs.jp += units;
+                    else                                    rs.eu += units;
+                    anyReport = true;
+                }
+            }
+        }
+        if (anyReport)
+            sourcesUsed << tr("Pricing 90d report cache");
+
+        // Priority 3: stores/sales_v2.json (NA / EU / JP ASIN slices — mapped to primary base SKU to avoid double-counting)
+        QFile sv2(m_working.filePath(QStringLiteral("stores/sales_v2.json")));
+        if (sv2.open(QIODevice::ReadOnly)) {
+            QString endIso;
+            const auto byAsin = TreeAmzFbmOfferModel::parseStoreSalesV2Last90Days(sv2.readAll(), &endIso);
+            if (!byAsin.isEmpty()) {
+                QHash<QString, QString> primaryBaseSkuByAsinUpper;
+                for (const auto &row : m_cachedRows) {
+                    const QString sku = row.sku.trimmed();
+                    const QString asinUpper = row.asin.trimmed().toUpper();
+                    if (sku.isEmpty() || asinUpper.isEmpty()
+                        || AmazonCatalogApi::isRefurbishedSku(sku)
+                        || TreeAmzFbmOfferModel::isFbmSku(sku)) {
+                        continue;
+                    }
+                    if (!primaryBaseSkuByAsinUpper.contains(asinUpper))
+                        primaryBaseSkuByAsinUpper.insert(asinUpper, sku.toLower());
+                }
+                int mappedAsins = 0;
+                for (auto it = byAsin.constBegin(); it != byAsin.constEnd(); ++it) {
+                    const QString skuLower = primaryBaseSkuByAsinUpper.value(it.key());
+                    if (skuLower.isEmpty())
+                        continue;
+                    auto &dest = effectiveSales[skuLower];
+                    if (dest.na == 0) dest.na = it.value().na;
+                    if (dest.eu == 0) dest.eu = it.value().eu;
+                    if (dest.jp == 0) dest.jp = it.value().jp;
+                    ++mappedAsins;
+                }
+                if (mappedAsins > 0) {
+                    sourcesUsed << (endIso.isEmpty() ? tr("stores/sales_v2.json")
+                                                     : tr("stores/sales_v2.json (through %1)").arg(endIso));
+                }
+            }
+        }
+
+        // Priority 4: PaneStoreStockCache/sales90 (EU fallback for any SKU still missing EU sales)
+        const QJsonObject legacySales =
+            QJsonDocument::fromJson(m_settings.value(QStringLiteral("PaneStoreStockCache/sales90")).toString().toUtf8()).object();
+        if (!legacySales.isEmpty()) {
+            int filledLegacy = 0;
+            for (const auto &row : m_cachedRows) {
+                const QString skuLower = row.sku.trimmed().toLower();
+                if (skuLower.isEmpty() || AmazonCatalogApi::isRefurbishedSku(row.sku))
+                    continue;
+                const int eu90 = legacySales.value(skuLower).toInt(0);
+                if (eu90 > 0 && effectiveSales.value(skuLower).eu == 0) {
+                    effectiveSales[skuLower].eu = eu90;
+                    ++filledLegacy;
+                }
+            }
+            if (filledLegacy > 0)
+                sourcesUsed << tr("PaneStoreStockCache/sales90");
+        }
+    }
+
+    m_salesSourceSummary = sourcesUsed.isEmpty()
+                               ? tr("No cached 90d sales found — click Retrieve data.")
+                               : tr("90d sales loaded from: %1").arg(sourcesUsed.join(QStringLiteral(" + ")));
+
+    rebuildFilterChoices();
+    m_model->setCatalogData(m_cachedRows, m_parentSkuBySkuLower, effectiveSales);
+    m_treeView->expandAll();
+}
+
+void PaneAmzFbmOffer::rebuildFilterChoices()
+{
+    QSet<QString> brands, types;
+    for (const auto &r : m_cachedRows) {
+        if (!r.brand.isEmpty())
+            brands.insert(r.brand);
+        if (!r.productType.isEmpty())
+            types.insert(r.productType);
+    }
+    m_filterWidget->setAvailableChoices(brands, types);
+}
+
+void PaneAmzFbmOffer::applyFilter()
+{
+    if (m_loading)
+        return;
+    m_model->setFilter(m_filterWidget->currentFilter(), m_spinMaxFbaStock->value());
+    m_filterWidget->saveCurrentPreset();
+    m_treeView->expandAll();
+    updateSelectionSummary();
+}
+
+void PaneAmzFbmOffer::updateSelectionSummary()
+{
+    const int checked = m_model->checkedVariationCount();
+    const int total   = m_model->totalVariationCount();
+    const int groups  = m_model->groups().size();
+    m_labelSelection->setText(tr("%1 / %2 variations checked (%3 color groups)").arg(checked).arg(total).arg(groups));
+    m_labelStatus->setText(
+        tr("Showing %1 color group(s), %2 variation(s) (%3 checked). %4")
+            .arg(groups)
+            .arg(total)
+            .arg(checked)
+            .arg(m_salesSourceSummary));
+}
+
+QList<Pricing::Market> PaneAmzFbmOffer::enabledFbmMarkets() const
+{
+    QList<Pricing::Market> out;
+    for (Pricing::Market m : m_markets) {
+        const auto *cb = m_fbmMarketChecks.value(m.id, nullptr);
+        m.enabled = cb && cb->isChecked();
+        if (m.enabled)
+            out.append(m);
+    }
+    return out;
+}
+
+QList<CjDropshippingApi::PreOrderItem>
+PaneAmzFbmOffer::buildCheckedPreOrderItems(QStringList *missingVidSkus) const
+{
+    QList<CjDropshippingApi::PreOrderItem> items;
+    const auto checked = m_model->checkedVariations();
+    for (const auto &v : checked) {
+        if (v.suggestedBuyQty <= 0)
+            continue;
+        if ((v.cjVid.trimmed().isEmpty() || v.cjPid.trimmed().isEmpty()) && missingVidSkus)
+            missingVidSkus->append(v.sku);
+        CjDropshippingApi::PreOrderItem it;
+        it.amazonSku  = v.sku;
+        it.pid        = v.cjPid.trimmed();
+        it.vid        = v.cjVid.trimmed();
+        it.variantSku = v.cjVariantSku.trimmed();
+        it.quantity   = v.suggestedBuyQty;
+        items.append(it);
+    }
+    return items;
+}
+
+QString PaneAmzFbmOffer::cjApiKey() const
+{
+    return SettingsTable::instance()->value(CjSettingsSection::KEY_API_KEY).trimmed();
+}
+
+QString PaneAmzFbmOffer::cjStorageId() const
+{
+    return SettingsTable::instance()->value(CjSettingsSection::KEY_STORAGE_ID).trimmed();
+}
+
+AmazonPricingRepository::Credentials PaneAmzFbmOffer::pricingCredentials(bool includeSecrets) const
+{
+    AmazonPricingRepository::Credentials c;
+    c.sellerEu = m_settings.value(SettingsTable::KEY_EU_SELLER_ID).toString();
+    c.sellerNa = m_settings.value(SettingsTable::KEY_NA_SELLER_ID).toString();
+    if (includeSecrets) {
+        const auto *s = SettingsTable::instance();
+        c.client  = s->value(SettingsTable::KEY_LWA_CLIENT_ID);
+        c.secret  = s->value(SettingsTable::KEY_LWA_CLIENT_SECRET);
+        c.tokenEu = s->value(SettingsTable::KEY_EU_LWA_REFRESH_TOKEN);
+        c.tokenNa = s->value(SettingsTable::KEY_NA_LWA_REFRESH_TOKEN);
+    }
+    return c;
+}
+
+std::unique_ptr<AmazonCatalogApi> PaneAmzFbmOffer::createCatalogApi() const
+{
+    const auto *s = SettingsTable::instance();
+    return std::make_unique<AmazonCatalogApi>(
+        s->value(SettingsTable::KEY_LWA_CLIENT_ID),
+        s->value(SettingsTable::KEY_LWA_CLIENT_SECRET),
+        s->value(SettingsTable::KEY_EU_LWA_REFRESH_TOKEN),
+        s->value(SettingsTable::KEY_NA_LWA_REFRESH_TOKEN),
+        s->value(SettingsTable::KEY_JP_LWA_REFRESH_TOKEN),
+        m_settings.value(SettingsTable::KEY_EU_SELLER_ID).toString(),
+        m_settings.value(SettingsTable::KEY_NA_SELLER_ID).toString(),
+        m_settings.value(SettingsTable::KEY_JP_SELLER_ID).toString());
+}
+
+void PaneAmzFbmOffer::onSpecialCheck()
+{
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("Special check"));
+    dlg.setMinimumWidth(340);
+
+    auto *lay = new QVBoxLayout(&dlg);
+    lay->addWidget(new QLabel(
+        tr("Check only variations matching ALL selected flags (others will be unchecked):"),
+        &dlg));
+
+    auto *cbColorSales = new QCheckBox(tr("Color with sales only"), &dlg);
+    cbColorSales->setObjectName(QStringLiteral("checkSpecialColorWithSales"));
+    cbColorSales->setToolTip(tr("Parent color group has 90-day total sales > 0 across all sizes."));
+    cbColorSales->setChecked(
+        m_settings.value(QStringLiteral("AmzFbmOffer/specialCheck/colorWithSalesOnly"), true).toBool());
+    lay->addWidget(cbColorSales);
+
+    auto *cbNoFba = new QCheckBox(tr("No FBA inventory"), &dlg);
+    cbNoFba->setObjectName(QStringLiteral("checkSpecialNoFbaInventory"));
+    cbNoFba->setToolTip(tr("Variation has no FBA stock on hand (FBA Stock is 0 or —)."));
+    cbNoFba->setChecked(
+        m_settings.value(QStringLiteral("AmzFbmOffer/specialCheck/noFbaInventoryOnly"), true).toBool());
+    lay->addWidget(cbNoFba);
+
+    auto *previewLbl = new QLabel(&dlg);
+    previewLbl->setStyleSheet(QStringLiteral("color: #aaa; margin-top: 6px;"));
+    lay->addWidget(previewLbl);
+
+    auto *box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    auto *okBtn = box->button(QDialogButtonBox::Ok);
+    connect(box, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(box, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    lay->addWidget(box);
+
+    auto currentCriteria = [&]() {
+        TreeAmzFbmOfferModel::SpecialCheckCriteria c;
+        c.colorWithSalesOnly = cbColorSales->isChecked();
+        c.noFbaInventoryOnly = cbNoFba->isChecked();
+        return c;
+    };
+    auto updatePreview = [&]() {
+        const auto c = currentCriteria();
+        const bool anySelected = c.colorWithSalesOnly || c.noFbaInventoryOnly;
+        if (okBtn)
+            okBtn->setEnabled(anySelected);
+        if (!anySelected) {
+            previewLbl->setText(tr("Select at least one flag."));
+        } else {
+            const int matches = m_model->countMatchingSpecialCheck(c);
+            previewLbl->setText(tr("Matches %1 / %2 visible variation(s).")
+                                    .arg(matches)
+                                    .arg(m_model->totalVariationCount()));
+        }
+    };
+    connect(cbColorSales, &QCheckBox::toggled, &dlg, updatePreview);
+    connect(cbNoFba, &QCheckBox::toggled, &dlg, updatePreview);
+    updatePreview();
+
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+
+    const auto criteria = currentCriteria();
+    m_settings.setValue(QStringLiteral("AmzFbmOffer/specialCheck/colorWithSalesOnly"), criteria.colorWithSalesOnly);
+    m_settings.setValue(QStringLiteral("AmzFbmOffer/specialCheck/noFbaInventoryOnly"), criteria.noFbaInventoryOnly);
+    m_model->applySpecialCheck(criteria);
+}
+
+void PaneAmzFbmOffer::onEditPriceDeltas()
+{
+    QDialog dlg(this);
+    dlg.setWindowTitle(tr("FBM Price Deltas (+EUR by Product Type)"));
+    dlg.resize(420, 360);
+    auto *lay = new QVBoxLayout(&dlg);
+    lay->addWidget(new QLabel(
+        tr("Added to each FBA SKU's local price (converted via ECB EUR exchange rates for non-EUR countries) "
+           "when creating a new <sku>-FBM offer:"),
+        &dlg));
+
+    auto *table = new QTableWidget(&dlg);
+    table->setColumnCount(2);
+    table->setHorizontalHeaderLabels({tr("Product Type (e.g. SHOE, BOOT)"), tr("+Delta (EUR)")});
+    table->horizontalHeader()->setStretchLastSection(true);
+    table->setColumnWidth(0, 220);
+
+    QStringList keys = m_priceDeltasEur.keys();
+    keys.sort();
+    table->setRowCount(keys.size());
+    for (int r = 0; r < keys.size(); ++r) {
+        table->setItem(r, 0, new QTableWidgetItem(keys[r]));
+        table->setItem(r, 1, new QTableWidgetItem(QString::number(m_priceDeltasEur.value(keys[r]), 'f', 2)));
+    }
+    lay->addWidget(table, 1);
+
+    auto *btnRow = new QHBoxLayout;
+    auto *btnAdd = new QPushButton(tr("Add type"), &dlg);
+    auto *btnRemove = new QPushButton(tr("Remove selected"), &dlg);
+    btnRow->addWidget(btnAdd);
+    btnRow->addWidget(btnRemove);
+    btnRow->addStretch(1);
+    lay->addLayout(btnRow);
+
+    connect(btnAdd, &QPushButton::clicked, &dlg, [table] {
+        const int r = table->rowCount();
+        table->insertRow(r);
+        table->setItem(r, 0, new QTableWidgetItem(QStringLiteral("SANDAL")));
+        table->setItem(r, 1, new QTableWidgetItem(QStringLiteral("10.00")));
+        table->setCurrentCell(r, 0);
+    });
+    connect(btnRemove, &QPushButton::clicked, &dlg, [table] {
+        const int r = table->currentRow();
+        if (r >= 0)
+            table->removeRow(r);
+    });
+
+    auto *box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    connect(box, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(box, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    lay->addWidget(box);
+
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+
+    QHash<QString, double> updated;
+    for (int r = 0; r < table->rowCount(); ++r) {
+        const QString type = table->item(r, 0) ? table->item(r, 0)->text().trimmed().toUpper() : QString();
+        bool ok = false;
+        const double val = table->item(r, 1) ? table->item(r, 1)->text().trimmed().toDouble(&ok) : 0.0;
+        if (!type.isEmpty() && ok && val >= 0.0)
+            updated.insert(type, val);
+    }
+    m_priceDeltasEur = updated;
+    savePriceDeltas();
+}
+
+void PaneAmzFbmOffer::onAssignCjVariants()
+{
+    const auto *group = m_model->groupForIndex(m_treeView->currentIndex());
+    if (!group) {
+        QMessageBox::information(this, tr("Assign CJ Variants"),
+                                 tr("Select a product/color group (or any size inside it) first."));
+        return;
+    }
+    DialogAssignCjVariants dlg(*group, cjApiKey(), m_working, this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    for (const auto &m : dlg.resultMappings())
+        m_mappingStore.setMapping(m);
+    m_mappingStore.save();
+    m_model->refreshFromMappingStore();
+}
+
+void PaneAmzFbmOffer::onExportCjCsv()
+{
+    const auto items = buildCheckedPreOrderItems();
+    if (items.isEmpty()) {
+        QMessageBox::information(this, tr("Export CJ Order CSV"),
+                                 tr("No checked variations have Buy Qty > 0."));
+        return;
+    }
+    const QString defaultName = m_working.filePath(
+        QStringLiteral("cj-preorder-%1.csv").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))));
+    const QString path = QFileDialog::getSaveFileName(this, tr("Export CJ Pre-Inventory Order CSV"),
+                                                      defaultName, tr("CSV files (*.csv)"));
+    if (path.isEmpty())
+        return;
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) {
+        QMessageBox::warning(this, tr("Export failed"), f.errorString());
+        return;
+    }
+    f.write(CjDropshippingApi::exportOrderCsv(items).toUtf8());
+    if (!f.commit()) {
+        QMessageBox::warning(this, tr("Export failed"), f.errorString());
+        return;
+    }
+    m_labelStatus->setText(tr("Exported %1 CJ pre-order line(s) to %2.").arg(items.size()).arg(path));
+}
+
+QCoro::Task<void> PaneAmzFbmOffer::retrieveCatalogAndSales()
+{
+    const QStringList filterSummary = m_filterWidget->activeFilterSummaryLines();
+    const QString message = filterSummary.isEmpty()
+        ? tr("Retrieve Amazon catalog data and 90-day NA / EU / JP sales reports?")
+        : tr("Retrieve Amazon catalog data (scoped to current filter) and 90-day NA / EU / JP sales?\n\n%1")
+              .arg(filterSummary.join(QLatin1Char('\n')));
+    if (QMessageBox::question(this, tr("Retrieve data"), message, QMessageBox::Yes | QMessageBox::No,
+                              QMessageBox::Yes) != QMessageBox::Yes)
+        co_return;
+
+    m_busy = true;
+    setEnabled(false);
+    m_cancelled = std::make_shared<bool>(false);
+    auto guard = qScopeGuard([this] {
+        m_busy = false;
+        setEnabled(true);
+        loadMarkets();
+        m_model->setMarkets(m_markets);
+        loadCachedCatalogAndSales();
+        applyFilter();
+    });
+
+    QPointer<PricingProgressDialog> dialog = new PricingProgressDialog(this, m_cancelled);
+    dialog->setEnabled(true);
+    dialog->show();
+    auto log = [dialog](const QString &text) {
+        if (dialog)
+            dialog->appendLog(text);
+    };
+
+    // Step A: Refresh pricing/catalog/FBA cache via AmazonPricingRepository
+    QString failure;
+    try {
+        AmazonPricingRepository repo(m_working, pricingCredentials(true));
+        co_await repo.retrieve(
+            m_markets, m_filterWidget->currentFilter(), m_cancelled, log,
+            [](const Pricing::Row &) {},
+            [dialog](const QString &phase, int done, int total, const QString &detail) {
+                if (dialog)
+                    dialog->progress(phase, done, total, detail);
+            });
+    } catch (const std::exception &e) {
+        failure = QString::fromUtf8(e.what());
+    } catch (...) {
+        failure = tr("Unexpected catalog retrieval error.");
+    }
+
+    // Step B: Fetch 90-day regional sales (NA / EU / JP) in 3 x 30-day windows per configured region
+    if (!*m_cancelled) {
+        auto api = createCatalogApi();
+        QStringList euMps, naMps, jpMps;
+        for (const auto &m : m_markets) {
+            if (m.continent == QLatin1String("Americas"))
+                naMps << m.id;
+            else if (m.continent == QLatin1String("Asia"))
+                jpMps << m.id;
+            else
+                euMps << m.id;
+        }
+
+        struct RegionBatch {
+            QString label;
+            QStringList mps;
+        };
+        const QList<RegionBatch> batches{
+            {QStringLiteral("EU"), euMps},
+            {QStringLiteral("NA"), naMps},
+            {QStringLiteral("JP"), jpMps},
+        };
+
+        const QDateTime nowUtc = QDateTime::currentDateTimeUtc();
+        QHash<QString, TreeAmzFbmOfferModel::RegionalSales> freshSales = m_regionalSalesBySkuLower;
+
+        for (const auto &batch : batches) {
+            if (*m_cancelled || batch.mps.isEmpty())
+                continue;
+            if (!api->isConfiguredForMarketplace(batch.mps.first())) {
+                log(tr("Skipping %1 90-day sales report (credentials not configured).").arg(batch.label));
+                continue;
+            }
+            // Reset this region's counts before accumulating the 3 windows.
+            for (auto it = freshSales.begin(); it != freshSales.end(); ++it) {
+                if (batch.label == QLatin1String("NA")) it->na = 0;
+                else if (batch.label == QLatin1String("EU")) it->eu = 0;
+                else if (batch.label == QLatin1String("JP")) it->jp = 0;
+            }
+            bool regionOk = true;
+            for (int w = 0; w < 3 && !*m_cancelled; ++w) {
+                const QDateTime endDt   = nowUtc.addDays(-30 * w);
+                const QDateTime startDt = nowUtc.addDays(-30 * (w + 1));
+                log(tr("Fetching %1 sales report window %2/3 (%3 → %4)…")
+                        .arg(batch.label)
+                        .arg(w + 1)
+                        .arg(startDt.date().toString(Qt::ISODate), endDt.date().toString(Qt::ISODate)));
+                QHash<QString, QHash<QString, int>> mpToSkuUnits;
+                co_await api->fetchSalesReportBySku(batch.mps, startDt, endDt, &mpToSkuUnits, m_cancelled, log);
+                if (!api->lastError().isEmpty()) {
+                    log(tr("%1 sales window %2 warning: %3").arg(batch.label).arg(w + 1).arg(api->lastError()));
+                    regionOk = false;
+                    break;
+                }
+                for (auto mpIt = mpToSkuUnits.cbegin(); mpIt != mpToSkuUnits.cend(); ++mpIt) {
+                    for (auto skuIt = mpIt.value().cbegin(); skuIt != mpIt.value().cend(); ++skuIt) {
+                        const QString skuLower = skuIt.key().trimmed().toLower();
+                        if (skuLower.isEmpty())
+                            continue;
+                        if (batch.label == QLatin1String("NA"))
+                            freshSales[skuLower].na += skuIt.value();
+                        else if (batch.label == QLatin1String("EU"))
+                            freshSales[skuLower].eu += skuIt.value();
+                        else if (batch.label == QLatin1String("JP"))
+                            freshSales[skuLower].jp += skuIt.value();
+                    }
+                }
+            }
+            if (regionOk) {
+                m_regionalSalesBySkuLower = freshSales;
+                saveCachedRegionalSales();
+            }
+        }
+    }
+
+    if (dialog) {
+        const QString result =
+            *m_cancelled         ? tr("Retrieval cancelled. Completed records were kept.")
+            : !failure.isEmpty() ? tr("Finished with error: %1").arg(failure)
+                                 : tr("Catalog & 90-day regional sales retrieval finished.");
+        dialog->finish(result, !*m_cancelled && failure.isEmpty());
+    }
+}
+
+QCoro::Task<void> PaneAmzFbmOffer::createCjPreInventoryOrder()
+{
+    QStringList missingVids;
+    auto items = buildCheckedPreOrderItems(&missingVids);
+    if (items.isEmpty()) {
+        QMessageBox::information(this, tr("Create CJ Pre-Inventory Order"),
+                                 tr("No checked variations have Buy Qty > 0."));
+        co_return;
+    }
+
+    const QString apiKey = cjApiKey();
+    const QString storageId = cjStorageId();
+    if (apiKey.isEmpty() || storageId.isEmpty()) {
+        QMessageBox::warning(
+            this, tr("CJ Settings Incomplete"),
+            tr("Configure both CJ API Key and Default Warehouse ID in Settings → CJ Dropshipping first."));
+        co_return;
+    }
+
+    // Automatically resolve missing CJ VIDs whenever a CJ Variant SKU (e.g. CJNS273415116PK)
+    // was typed in the CJ Variant column or the Amazon SKU itself is a compact CJ variant SKU.
+    if (!missingVids.isEmpty()) {
+        m_busy = true;
+        setEnabled(false);
+        m_labelStatus->setText(tr("Looking up CJ Variant IDs (vid) from CJ Dropshipping…"));
+        auto resolveGuard = qScopeGuard([this] {
+            m_busy = false;
+            setEnabled(true);
+        });
+
+        CjDropshippingApi lookupApi(apiKey);
+        lookupApi.setCacheDir(QDir(m_working.filePath(QStringLiteral("cache/cj"))));
+        QHash<QString, QList<CjDropshippingApi::Variant>> spuCache;
+        bool mappingUpdated = false;
+        QStringList lookupErrors;
+
+        for (auto &it : items) {
+            if (!it.vid.isEmpty() && !it.pid.isEmpty())
+                continue;
+            QString candidateSku = it.variantSku.trimmed();
+            if (candidateSku.isEmpty()
+                && !it.amazonSku.contains(QLatin1Char('-'))
+                && !CjSkuMappingStore::extractCjSpu(it.amazonSku).isEmpty()) {
+                candidateSku = it.amazonSku.trimmed();
+            }
+            if (candidateSku.isEmpty())
+                continue;
+
+            CjDropshippingApi::Variant matched;
+            const QString spu = CjSkuMappingStore::extractCjSpu(candidateSku);
+            if (!spu.isEmpty()) {
+                if (!spuCache.contains(spu)) {
+                    QList<CjDropshippingApi::Variant> list;
+                    co_await lookupApi.fetchVariantsBySpu(spu, &list);
+                    spuCache.insert(spu, list);
+                }
+                for (const auto &v : spuCache.value(spu)) {
+                    if (v.variantSku.compare(candidateSku, Qt::CaseInsensitive) == 0 && !v.vid.isEmpty()) {
+                        matched = v;
+                        break;
+                    }
+                }
+            }
+            if (matched.vid.isEmpty() || matched.pid.isEmpty()) {
+                co_await lookupApi.fetchVariantBySku(candidateSku, &matched);
+                if ((matched.vid.isEmpty() || matched.pid.isEmpty()) && !lookupApi.lastError().isEmpty())
+                    lookupErrors << QStringLiteral("%1 (%2): %3").arg(it.amazonSku, candidateSku, lookupApi.lastError());
+            }
+            if (!matched.vid.isEmpty()) {
+                it.vid = matched.vid;
+                if (!matched.pid.isEmpty())
+                    it.pid = matched.pid;
+                if (!matched.variantSku.isEmpty())
+                    it.variantSku = matched.variantSku;
+                CjSkuMapping m = m_mappingStore.mappingFor(it.amazonSku);
+                m.amazonSku    = it.amazonSku;
+                m.cjVid        = matched.vid;
+                m.cjVariantSku = it.variantSku;
+                if (!matched.pid.isEmpty()) m.cjPid = matched.pid;
+                if (!spu.isEmpty())         m.cjSpu = spu;
+                if (!matched.variantName.isEmpty()) m.variantLabel = matched.variantName;
+                m_mappingStore.setMapping(m);
+                mappingUpdated = true;
+            }
+        }
+        if (mappingUpdated) {
+            m_mappingStore.save();
+            m_model->refreshFromMappingStore();
+        }
+
+        missingVids.clear();
+        for (const auto &it : items) {
+            if (it.vid.trimmed().isEmpty() || it.pid.trimmed().isEmpty())
+                missingVids << (it.variantSku.isEmpty()
+                                    ? it.amazonSku
+                                    : QStringLiteral("%1 (CJ SKU: %2)").arg(it.amazonSku, it.variantSku));
+        }
+        if (!missingVids.isEmpty()) {
+            QString msg = tr("%1 checked SKU(s) still have no CJ Variant ID (vid):\n%2\n\n"
+                             "CJ's API needs an internal Variant ID (vid) to add items to your private-inventory cart. "
+                             "Either type the exact CJ Variant SKU (e.g. CJNS273415116PK) in the 'CJ Variant' column "
+                             "(its VID will be looked up automatically), or click 'Assign CJ Variants…' for the product group.")
+                              .arg(missingVids.size())
+                              .arg(missingVids.mid(0, 15).join(QLatin1String(", ")));
+            if (!lookupErrors.isEmpty())
+                msg += QStringLiteral("\n\nCJ lookup details:\n") + lookupErrors.mid(0, 5).join(QLatin1Char('\n'));
+            QMessageBox::warning(this, tr("Missing CJ Variant IDs"), msg);
+            co_return;
+        }
+    }
+
+    int totalUnits = 0;
+    QStringList lines;
+    for (const auto &it : items) {
+        totalUnits += it.quantity;
+        lines << QStringLiteral("%1 | CJ=%2 | VID=%3 | Qty=%4")
+                     .arg(it.amazonSku, it.variantSku, it.vid)
+                     .arg(it.quantity);
+    }
+
+    QMessageBox confirm(
+        QMessageBox::Question, tr("Create Unpaid CJ Pre-Inventory Order"),
+        tr("Create an UNPAID CJ Dropshipping private-inventory order for %1 SKU(s) (%2 total unit(s)) "
+           "in warehouse '%3'?\n\nPayment will NOT be triggered automatically — you will review and pay "
+           "manually on CJ.")
+            .arg(items.size())
+            .arg(totalUnits)
+            .arg(storageId),
+        QMessageBox::Yes | QMessageBox::No, this);
+    confirm.setDetailedText(lines.join(QLatin1Char('\n')));
+    confirm.setDefaultButton(QMessageBox::No);
+    if (confirm.exec() != QMessageBox::Yes)
+        co_return;
+
+    m_busy = true;
+    setEnabled(false);
+    auto guard = qScopeGuard([this] {
+        m_busy = false;
+        setEnabled(true);
+    });
+
+    CjDropshippingApi api(apiKey);
+    api.setCacheDir(QDir(m_working.filePath(QStringLiteral("cache/cj"))));
+    CjDropshippingApi::PreOrderResult res;
+    co_await api.createUnpaidPrivateInventoryOrder(storageId, items, &res);
+
+    if (!res.success) {
+        QMessageBox::warning(this, tr("CJ Order Failed"), res.message);
+        m_labelStatus->setText(tr("CJ pre-inventory order failed: %1").arg(res.message));
+        co_return;
+    }
+
+    QString doneText = tr("%1\n\nRemember: the order is UNPAID. Complete review & payment inside your CJ Dropshipping dashboard.")
+                           .arg(res.message);
+    if (!res.payUrl.isEmpty())
+        doneText += QStringLiteral("\n\nPayment page URL:\n%1").arg(res.payUrl);
+    QMessageBox infoBox(QMessageBox::Information, tr("CJ Pre-Inventory Order Created"), doneText, QMessageBox::Ok, this);
+    infoBox.setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::LinksAccessibleByMouse);
+    infoBox.exec();
+    m_labelStatus->setText(res.message);
+}
+
+QCoro::Task<void> PaneAmzFbmOffer::retrieveCjStockAndSyncFbm()
+{
+    const auto targetMarkets = enabledFbmMarkets();
+    if (targetMarkets.isEmpty()) {
+        QMessageBox::warning(this, tr("No Target Marketplaces"),
+                             tr("Select at least one target FBM marketplace checkbox first."));
+        co_return;
+    }
+
+    m_busy = true;
+    setEnabled(false);
+    m_cancelled = std::make_shared<bool>(false);
+    auto guard = qScopeGuard([this] {
+        m_busy = false;
+        setEnabled(true);
+    });
+
+    // Step 1: Retrieve live CJ private inventory stock (when API key & warehouse are configured)
+    const QString apiKey = cjApiKey();
+    const QString storageId = cjStorageId();
+    if (!apiKey.isEmpty()) {
+        if (storageId.isEmpty()) {
+            QMessageBox::warning(
+                this, tr("CJ Warehouse Missing"),
+                tr("Configure your Default Warehouse ID in Settings → CJ Dropshipping first."));
+            co_return;
+        }
+        m_labelStatus->setText(tr("Fetching CJ Dropshipping private inventory stock…"));
+        CjDropshippingApi cjApi(apiKey);
+        cjApi.setCacheDir(QDir(m_working.filePath(QStringLiteral("cache/cj"))));
+
+        // Collect unique CJ SPU / variant SKU filters from checked variations so
+        // outbound/product/query always receives a required skuOrSpu keyword (or falls back
+        // to order/list when many SPUs are checked).
+        QStringList queryKeys;
+        QSet<QString> seenKeys;
+        for (const auto &v : m_model->checkedVariations()) {
+            QString key = CjSkuMappingStore::extractCjSpu(v.cjVariantSku);
+            if (key.isEmpty())
+                key = CjSkuMappingStore::extractCjSpu(v.cjParentSpu);
+            if (key.isEmpty())
+                key = v.cjVariantSku.trimmed();
+            if (!key.isEmpty() && !seenKeys.contains(key.toLower())) {
+                seenKeys.insert(key.toLower());
+                queryKeys.append(key);
+            }
+        }
+
+        QList<CjDropshippingApi::PrivateStock> cjStockList;
+        QString fetchErr;
+        if (!queryKeys.isEmpty() && queryKeys.size() <= 30) {
+            for (const QString &key : queryKeys) {
+                QList<CjDropshippingApi::PrivateStock> batch;
+                co_await cjApi.fetchPrivateInventory(storageId, key, &batch);
+                if (!cjApi.lastError().isEmpty()) {
+                    fetchErr = cjApi.lastError();
+                    break;
+                }
+                cjStockList.append(batch);
+            }
+        } else {
+            co_await cjApi.fetchPrivateInventory(storageId, QString(), &cjStockList);
+            fetchErr = cjApi.lastError();
+        }
+
+        if (!fetchErr.isEmpty()) {
+            const auto ans = QMessageBox::question(
+                this, tr("CJ Stock Retrieval Failed"),
+                tr("Could not retrieve live CJ private inventory:\n%1\n\nContinue using cached CJ stock values?")
+                    .arg(fetchErr),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (ans != QMessageBox::Yes)
+                co_return;
+        } else {
+            m_cjStockBySkuLower.clear();
+            for (const auto &ps : cjStockList) {
+                if (!ps.vid.isEmpty()) {
+                    const QString vidKey = ps.vid.toLower();
+                    m_cjStockBySkuLower[vidKey] = m_cjStockBySkuLower.value(vidKey, 0) + ps.available;
+                }
+                if (!ps.sku.isEmpty()) {
+                    const QString skuKey = ps.sku.toLower();
+                    m_cjStockBySkuLower[skuKey] = m_cjStockBySkuLower.value(skuKey, 0) + ps.available;
+                }
+                const QStringList amzSkus = m_mappingStore.amazonSkusForCj(ps.vid, ps.sku);
+                for (const QString &amzSku : amzSkus) {
+                    const QString amzKey = amzSku.toLower();
+                    m_cjStockBySkuLower[amzKey] = m_cjStockBySkuLower.value(amzKey, 0) + ps.available;
+                }
+            }
+            saveCachedCjStock();
+            m_model->setCjStockBySkuLower(m_cjStockBySkuLower);
+            m_treeView->expandAll();
+        }
+    }
+
+    // Step 2: Plan FBM PUT / PATCH actions for checked rows only
+    QStringList warnings;
+    const auto actions = m_model->plannedFbmActions(targetMarkets, &warnings);
+    if (actions.isEmpty()) {
+        QString msg = tr("No Amazon FBM PUT or PATCH actions are eligible for the currently checked rows.\n\n"
+                         "Note: new <sku>-FBM offers are only created when CJ Stock > 0 (after your CJ "
+                         "pre-inventory order is paid and stocked in the warehouse). Existing -FBM offers "
+                         "are updated to any CJ Stock ≥ 0.");
+        if (!warnings.isEmpty())
+            msg += QStringLiteral("\n\n") + warnings.mid(0, 10).join(QLatin1Char('\n'));
+        QMessageBox::information(this, tr("FBM Offer Sync"), msg);
+        co_return;
+    }
+
+    int putCount = 0, patchCount = 0;
+    QStringList details;
+    for (const auto &a : actions) {
+        if (a.kind == TreeAmzFbmOfferModel::FbmOfferAction::CreateOfferPut) {
+            ++putCount;
+            details << QStringLiteral("PUT  %1 (%2) ASIN=%3 type=%4 price=%5 %6 (FBA %7) qty=%8")
+                           .arg(a.fbmSku, a.country, a.asin, a.productType)
+                           .arg(a.fbmLocalPrice, 0, 'f', 2)
+                           .arg(a.currency)
+                           .arg(a.fbaLocalPrice, 0, 'f', 2)
+                           .arg(a.targetQuantity);
+        } else {
+            ++patchCount;
+            details << QStringLiteral("PATCH %1 (%2) type=%3 qty=%4")
+                           .arg(a.fbmSku, a.country, a.productType)
+                           .arg(a.targetQuantity);
+        }
+    }
+    if (!warnings.isEmpty()) {
+        details << QStringLiteral("--- Warnings (%1) ---").arg(warnings.size());
+        details << warnings;
+    }
+
+    QMessageBox confirm(
+        QMessageBox::Question, tr("Confirm Amazon FBM Offer Sync"),
+        tr("Submit %1 Amazon FBM action(s) for checked rows?\n"
+           "• %2 new offer(s) (PUT LISTING_OFFER_ONLY)\n"
+           "• %3 quantity update(s) (PATCH fulfillment_availability)\n"
+           "• %4 warning(s) skipped\n\n"
+           "Inspect Show Details before confirming.")
+            .arg(actions.size())
+            .arg(putCount)
+            .arg(patchCount)
+            .arg(warnings.size()),
+        QMessageBox::Yes | QMessageBox::No, this);
+    confirm.setDetailedText(details.join(QLatin1Char('\n')));
+    confirm.setDefaultButton(QMessageBox::No);
+    if (confirm.exec() != QMessageBox::Yes)
+        co_return;
+
+    // Step 3: Execute with progress dialog + timestamped audit log
+    const QString logDir = m_working.filePath(QStringLiteral("fbm-update-logs"));
+    QDir().mkpath(logDir);
+    const QString logPath = logDir + QStringLiteral("/fbm-%1.log")
+                                         .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss")));
+    QFile auditFile(logPath);
+    auditFile.open(QIODevice::WriteOnly | QIODevice::Text);
+    QTextStream audit(&auditFile);
+
+    QPointer<PricingProgressDialog> dialog = new PricingProgressDialog(this, m_cancelled, true);
+    dialog->setEnabled(true);
+    dialog->show();
+    auto logLine = [&](const QString &line) {
+        audit << line << '\n';
+        audit.flush();
+        if (dialog)
+            dialog->appendLog(line);
+    };
+
+    auto api = createCatalogApi();
+    int done = 0, succeeded = 0, failed = 0;
+
+    for (const auto &a : actions) {
+        if (*m_cancelled)
+            break;
+        bool ok = false;
+        QString detail;
+        if (a.kind == TreeAmzFbmOfferModel::FbmOfferAction::CreateOfferPut) {
+            co_await api->putListingOfferOnly(a.marketplaceId, a.fbmSku, a.asin, a.productType,
+                                              a.currency, a.fbmLocalPrice, a.targetQuantity, &ok, &detail);
+            if (ok)
+                m_model->markFbmOfferExists(a.baseSku, a.marketplaceId);
+        } else {
+            co_await api->patchListingFbmQuantity(a.marketplaceId, a.fbmSku, a.productType,
+                                                  a.targetQuantity, &ok, &detail);
+        }
+        ++done;
+        if (ok) ++succeeded; else ++failed;
+        const QString op = (a.kind == TreeAmzFbmOfferModel::FbmOfferAction::CreateOfferPut) ? QStringLiteral("PUT") : QStringLiteral("PATCH");
+        const QString line = QStringLiteral("[%1] %2 %3 (%4) qty=%5 → %6")
+                                 .arg(ok ? QStringLiteral("OK") : QStringLiteral("FAIL"), op, a.fbmSku, a.country)
+                                 .arg(a.targetQuantity)
+                                 .arg(detail);
+        logLine(line);
+        if (dialog)
+            dialog->progress(tr("Amazon FBM Sync"), done, actions.size(), a.fbmSku + QLatin1Char(' ') + a.country);
+    }
+
+    if (dialog) {
+        dialog->finish(
+            tr("FBM sync finished: %1 succeeded, %2 failed. Audit log: %3")
+                .arg(succeeded)
+                .arg(failed)
+                .arg(logPath),
+            failed == 0 && !*m_cancelled);
+    }
+    m_labelStatus->setText(
+        tr("FBM sync finished: %1 OK, %2 failed (log: %3).").arg(succeeded).arg(failed).arg(logPath));
+}
+
+#include "PaneAmzFbmOffer.moc"

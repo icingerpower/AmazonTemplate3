@@ -1,18 +1,31 @@
+#pragma GCC optimize("O1")
 #include "PaneSettings.h"
 #include "ui_PaneSettings.h"
 #include "SettingsTable.h"
 #include "TemuStoreModel.h"
 #include "OpenAi2.h"
 #include "AbstractCli.h"
+#include "apis/CjDropshippingApi.h"
 #include "apis/ImageHostUploader.h"
+#include "marketplaces/AbstractApiSettingsSection.h"
+#include "../../common/workingdirectory/WorkingDirectoryManager.h"
 
 #include <QByteArray>
 #include <QColor>
+#include <QComboBox>
+#include <QFormLayout>
+#include <QGroupBox>
+#include <QHBoxLayout>
 #include <QHeaderView>
+#include <QLabel>
+#include <QLineEdit>
 #include <QMessageBox>
 #include <QPointer>
+#include <QPushButton>
 #include <QSignalBlocker>
+#include <QSpacerItem>
 #include <QStandardItemModel>
+#include <QVBoxLayout>
 
 PaneSettings::PaneSettings(QWidget *parent)
     : QWidget(parent)
@@ -26,6 +39,7 @@ PaneSettings::PaneSettings(QWidget *parent)
     ui->buttonRefreshCliTools->setEnabled(false);
 
     _loadSettings();
+    _buildDynamicApiSections();
     _connectSlots();
 }
 
@@ -287,5 +301,139 @@ QCoro::Task<void> PaneSettings::_testImageHostUpload()
     } else {
         ui->labelTestImageHostStatus->setStyleSheet(QStringLiteral("color: #ff6b6b;"));
         ui->labelTestImageHostStatus->setText(verifyDetails);
+    }
+}
+
+void PaneSettings::_buildDynamicApiSections()
+{
+    auto *st = SettingsTable::instance();
+    for (const AbstractApiSettingsSection *sec : AbstractApiSettingsSection::ALL_SECTIONS()) {
+        auto *page = new QWidget(ui->toolBox);
+        page->setObjectName(QStringLiteral("pageApiSection_") + sec->sectionId());
+        auto *pageLay = new QVBoxLayout(page);
+
+        auto *box = new QGroupBox(sec->displayTitle(), page);
+        auto *form = new QFormLayout(box);
+
+        if (!sec->docsUrl().isEmpty()) {
+            auto *link = new QLabel(
+                QStringLiteral("<a href=\"%1\">%1</a>").arg(sec->docsUrl().toHtmlEscaped()), box);
+            link->setTextFormat(Qt::RichText);
+            link->setOpenExternalLinks(true);
+            link->setTextInteractionFlags(Qt::TextBrowserInteraction);
+            form->addRow(link);
+        }
+
+        QHash<QString, QLineEdit *> editorsByKey;
+        for (const ApiSettingField &field : sec->fields()) {
+            auto *edit = new QLineEdit(box);
+            edit->setObjectName(QStringLiteral("lineEditApi_") + field.key);
+            if (!field.placeholder.isEmpty())
+                edit->setPlaceholderText(field.placeholder);
+            if (!field.toolTip.isEmpty())
+                edit->setToolTip(field.toolTip);
+            if (field.sensitive)
+                edit->setEchoMode(QLineEdit::Password);
+            edit->setText(st->value(field.key, field.defaultValue));
+            const QString key = field.key;
+            connect(edit, &QLineEdit::textChanged, this, [st, key](const QString &v) {
+                st->setValue(key, v);
+            });
+            form->addRow(field.label, edit);
+            editorsByKey.insert(field.key, edit);
+        }
+
+        // CJ Dropshipping convenience: test API key and pick a warehouse ID from CJ's live list.
+        if (sec->sectionId() == CjSettingsSection::SECTION_ID) {
+            auto *whRow = new QHBoxLayout;
+            auto *whCombo = new QComboBox(box);
+            whCombo->setMinimumWidth(220);
+            auto *btnLoad = new QPushButton(tr("Test & Load CJ Warehouses"), box);
+            auto *statusLbl = new QLabel(box);
+            statusLbl->setWordWrap(true);
+            statusLbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            whRow->addWidget(btnLoad);
+            whRow->addWidget(whCombo, 1);
+            form->addRow(tr("Warehouses"), whRow);
+            form->addRow(QString(), statusLbl);
+
+            QPointer<QLineEdit> idEdit   = editorsByKey.value(CjSettingsSection::KEY_STORAGE_ID);
+            QPointer<QLineEdit> nameEdit = editorsByKey.value(CjSettingsSection::KEY_STORAGE_NAME);
+
+            connect(whCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                    this, [whCombo, idEdit, nameEdit](int idx) {
+                if (idx < 0) return;
+                const QString storageId = whCombo->itemData(idx).toString();
+                if (storageId.isEmpty()) return;
+                if (idEdit)   idEdit->setText(storageId);
+                if (nameEdit) nameEdit->setText(whCombo->itemText(idx));
+            });
+
+            connect(btnLoad, &QPushButton::clicked,
+                    this, [this, btnLoad, whCombo, statusLbl, idEdit]() {
+                m_cjWarehousesTask = _loadCjWarehouses(btnLoad, whCombo, statusLbl, idEdit);
+            });
+        }
+
+        pageLay->addWidget(box);
+        pageLay->addStretch(1);
+
+        // Insert before General (last page) so providers sit cleanly beside Amazon & Temu.
+        const int insertIdx = qMax(0, ui->toolBox->count() - 1);
+        ui->toolBox->insertItem(insertIdx, page, sec->displayTitle());
+    }
+}
+
+QCoro::Task<void> PaneSettings::_loadCjWarehouses(QPointer<QPushButton> btnPtr,
+                                                  QPointer<QComboBox> comboPtr,
+                                                  QPointer<QLabel> lblPtr,
+                                                  QPointer<QLineEdit> idEdit)
+{
+    const QString apiKey = SettingsTable::instance()->value(CjSettingsSection::KEY_API_KEY).trimmed();
+    if (apiKey.isEmpty()) {
+        if (lblPtr) {
+            lblPtr->setStyleSheet(QStringLiteral("color: #ff6b6b;"));
+            lblPtr->setText(tr("Enter a CJ Dropshipping API key first."));
+        }
+        co_return;
+    }
+    if (btnPtr) btnPtr->setEnabled(false);
+    if (lblPtr) {
+        lblPtr->setStyleSheet(QStringLiteral("color: #aaa;"));
+        lblPtr->setText(tr("Connecting to CJ Dropshipping API v2.0…"));
+    }
+
+    CjDropshippingApi api(apiKey);
+    api.setCacheDir(QDir(WorkingDirectoryManager::instance()->workingDir()
+                             .filePath(QStringLiteral("cache/cj"))));
+    QList<CjDropshippingApi::Warehouse> warehouses;
+    co_await api.fetchWarehouses(&warehouses);
+
+    if (btnPtr) btnPtr->setEnabled(true);
+    if (!api.lastError().isEmpty()) {
+        if (lblPtr) {
+            lblPtr->setStyleSheet(QStringLiteral("color: #ff6b6b;"));
+            lblPtr->setText(api.lastError());
+        }
+        co_return;
+    }
+    if (comboPtr) {
+        QSignalBlocker b(comboPtr);
+        comboPtr->clear();
+        comboPtr->addItem(tr("-- Select warehouse --"), QString{});
+        for (const auto &w : warehouses) {
+            const QString label = w.countryCode.isEmpty()
+                ? QStringLiteral("%1 (%2)").arg(w.name, w.storageId)
+                : QStringLiteral("[%1] %2 (%3)").arg(w.countryCode, w.name, w.storageId);
+            comboPtr->addItem(label, w.storageId);
+        }
+        if (idEdit && !idEdit->text().trimmed().isEmpty()) {
+            const int cur = comboPtr->findData(idEdit->text().trimmed());
+            if (cur >= 0) comboPtr->setCurrentIndex(cur);
+        }
+    }
+    if (lblPtr) {
+        lblPtr->setStyleSheet(QStringLiteral("color: #69db7c;"));
+        lblPtr->setText(tr("Connected! Loaded %1 CJ warehouse(s).").arg(warehouses.size()));
     }
 }

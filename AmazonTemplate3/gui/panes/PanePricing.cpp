@@ -124,13 +124,22 @@ PanePricing::PanePricing(const QDir &workingDir, QWidget *parent)
       m_prices(new QStandardItemModel(this)), m_status(new QLabel(this)), m_modes(new QButtonGroup(this)) {
     ui->setupUi(this);
     setObjectName("PanePricing");
-    ui->comboBoxRegion->addItem(tr("All regions"), QString());
-    ui->comboBoxRegion->addItem(tr("Europe"), "Europe");
-    ui->comboBoxRegion->addItem(tr("Middle East"), "Middle East");
-    ui->comboBoxRegion->addItem(tr("Americas"), "Americas");
-    ui->comboBoxRegion->addItem(tr("Asia (cache only)"), "Asia");
-    ui->comboBoxRegion->setToolTip(tr("Retrieve, preview and update only checked countries in this region. "
-                                      "All regions restores your country selections."));
+    ui->filterWidget->regionComboBox()->setToolTip(
+        tr("Retrieve, preview and update only checked countries in this region. "
+           "All regions restores your country selections."));
+    auto *directionRow = new QHBoxLayout;
+    m_radioIncreaseOnly = new QRadioButton(tr("Increase price only"), this);
+    m_radioIncreaseOnly->setObjectName("radioIncreaseOnly");
+    m_radioIncreaseOnly->setChecked(true);
+    m_radioDecreaseOnly = new QRadioButton(tr("Decrease price only"), this);
+    m_radioDecreaseOnly->setObjectName("radioDecreaseOnly");
+    m_radioIncreaseDecrease = new QRadioButton(tr("Increase or decrease"), this);
+    m_radioIncreaseDecrease->setObjectName("radioIncreaseDecrease");
+    directionRow->addWidget(m_radioIncreaseOnly);
+    directionRow->addWidget(m_radioDecreaseOnly);
+    directionRow->addWidget(m_radioIncreaseDecrease);
+    directionRow->addStretch(1);
+    ui->filterWidget->extraRowsLayout()->addLayout(directionRow);
     TableCurrencyRates rates;
     QSettings legacyRates;
     for (const auto &entry : rates.entries()) {
@@ -207,7 +216,7 @@ PanePricing::PanePricing(const QDir &workingDir, QWidget *parent)
     auto *refresh = new QPushButton(tr("Refresh exchange rates"), this);
     refresh->setObjectName("buttonRefreshExchangeRates");
     refresh->setToolTip(tr("Load ECB EUR reference rates. Rates remain editable in the table."));
-    ui->horizontalLayout->insertWidget(ui->horizontalLayout->count() - 1, refresh);
+    ui->filterWidget->insertTopBarWidgetBeforeRetrieve(refresh);
     connect(refresh, &QPushButton::clicked, this, [this] {
         if (!m_busy)
             m_task = refreshRates();
@@ -241,18 +250,6 @@ PanePricing::PanePricing(const QDir &workingDir, QWidget *parent)
         m_loading = false;
         m_settings.setValue("pricingEditor/mode", mode);
     });
-    for (auto *spin : {ui->spinBoxPriceMin, ui->spinBoxPriceMax}) {
-        spin->setRange(0, 100000000);
-        spin->setDecimals(2);
-        spin->setSpecialValueText(tr("Any"));
-        spin->setSuffix(" EUR");
-    }
-    ui->spinBoxInvLeftDays->setRange(0, 1000000);
-    ui->spinBoxInvLeftDays->setSpecialValueText(tr("Any"));
-    ui->spinBoxInvLeftDays->setToolTip(
-        tr("Include at least this many estimated inventory days. Zero sales means zero days."));
-    ui->lineEditSizeFrom->setPlaceholderText(tr("FR size / XS"));
-    ui->lineEditSizeTo->setPlaceholderText(tr("FR size / XL"));
     m_model->setMarkets(m_markets);
     m_proxy->setSourceModel(m_model);
     ui->tableViewPricesToUpdate->setModel(m_proxy);
@@ -283,94 +280,48 @@ PanePricing::PanePricing(const QDir &workingDir, QWidget *parent)
                 m_settings.setValue(prefix + "column", m_model->columnKey(column));
                 m_settings.setValue(prefix + "order", int(order));
             });
-    m_filters = QJsonDocument::fromJson(m_settings.value("pricingEditor/filters").toByteArray()).array();
-    if (m_filters.isEmpty())
-        m_filters.append(QJsonObject{{"name", "Default"}});
-    // Default is identified by position, not a user-editable translated label.
-    m_filters[0] = [&] {
-        auto f = m_filters[0].toObject();
-        f["name"] = "Default";
-        return f;
-    }();
-    for (const auto &f : m_filters)
-        ui->comboBoxFilters->addItem(f.toObject().value("name").toString());
-    int selected = qBound(0, m_settings.value("pricingEditor/filterIndex", 0).toInt(), m_filters.size() - 1);
-    ui->comboBoxFilters->setCurrentIndex(selected);
+    ui->filterWidget->configurePersistence(&m_settings, QStringLiteral("pricingEditor"));
+    ui->filterWidget->setExtraPresetHooks(
+        [this](QJsonObject &o) {
+            o["direction"] = int(m_direction);
+            o["default"] = m_prices->item(0, 0)->text();
+            QJsonObject overrides;
+            for (int j = 0; j < m_markets.size(); ++j)
+                overrides[m_markets[j].id] = m_prices->item(0, j + 1)->text();
+            o["overrides"] = overrides;
+        },
+        [this](const QJsonObject &o) {
+            const bool prevLoading = m_loading;
+            m_loading = true;
+            const QSignalBlocker priceSignals(m_prices);
+            const QSignalBlocker bInc(m_radioIncreaseOnly);
+            const QSignalBlocker bDec(m_radioDecreaseOnly);
+            const QSignalBlocker bBoth(m_radioIncreaseDecrease);
+            const int direction = o.value("direction").toInt();
+            m_radioIncreaseOnly->setChecked(direction == 0);
+            m_radioDecreaseOnly->setChecked(direction == 1);
+            m_radioIncreaseDecrease->setChecked(direction == 2);
+            m_prices->item(0, 0)->setText(o.value("default").toString());
+            for (int j = 0; j < m_markets.size(); ++j)
+                m_prices->item(0, j + 1)->setText(
+                    o.value("overrides").toObject().value(m_markets[j].id).toString());
+            m_loading = prevLoading;
+        });
     m_repository = std::make_unique<AmazonPricingRepository>(m_working, credentials(false));
     m_model->setRows(m_repository->cachedRows(m_markets));
     rebuildChoices();
-    loadFilter(selected);
-    connect(ui->comboBoxFilters, qOverload<int>(&QComboBox::currentIndexChanged), this,
-            &PanePricing::loadFilter);
+    ui->filterWidget->loadCurrentPreset();
+    connect(ui->filterWidget, &CatalogFilterWidget::filterChanged, this, &PanePricing::changed);
     connect(m_prices, &QStandardItemModel::itemChanged, this, [this] { changed(); });
-    connect(ui->comboBoxProductType, &ProductTypeSelector::selectionChanged, this, &PanePricing::changed);
-    for (auto *edit : {ui->lineEditSkuToContain, ui->lineEditTitle, ui->lineEditSizeFrom, ui->lineEditSizeTo})
-        connect(edit, &QLineEdit::textChanged, this, [this] { changed(); });
-    for (auto *combo : {ui->comboBoxBrand, ui->comboBoxRegion})
-        connect(combo, &QComboBox::currentTextChanged, this, [this] { changed(); });
-    for (auto *spin : {ui->spinBoxPriceMin, ui->spinBoxPriceMax})
-        connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this] { changed(); });
-    connect(ui->spinBoxInvLeftDays, qOverload<int>(&QSpinBox::valueChanged), this, [this] { changed(); });
-    for (auto *radio : {ui->radioIncreaseOnly, ui->radioDecreaseOnly, ui->radioIncreaseDecrease})
+    for (auto *radio : {m_radioIncreaseOnly, m_radioDecreaseOnly, m_radioIncreaseDecrease})
         connect(radio, &QRadioButton::toggled, this, [this] { changed(); });
-    connect(ui->buttonAddNewFilter, &QPushButton::clicked, this, [this] {
-        bool ok = false;
-        const QString name =
-            QInputDialog::getText(this, tr("New filter"), tr("Name"), QLineEdit::Normal, {}, &ok).trimmed();
-        if (!ok || name.isEmpty())
-            return;
-        if (ui->comboBoxFilters->findText(name) >= 0) {
-            QMessageBox::information(this, tr("Filter"), tr("That name already exists."));
-            return;
-        }
-        saveFilters();
-        auto f = m_filters[ui->comboBoxFilters->currentIndex()].toObject();
-        f["name"] = name;
-        m_filters.append(f);
-        ui->comboBoxFilters->addItem(name);
-        ui->comboBoxFilters->setCurrentIndex(m_filters.size() - 1);
-        saveFilters();
-    });
-    connect(ui->buttonEditFilters, &QPushButton::clicked, this, [this] {
-        QMenu menu;
-        auto *rename = menu.addAction(tr("Rename selected filter"));
-        auto *remove = menu.addAction(tr("Delete selected filter"));
-        const int selected = ui->comboBoxFilters->currentIndex();
-        rename->setEnabled(selected > 0);
-        remove->setEnabled(selected > 0);
-        auto *action =
-            menu.exec(ui->buttonEditFilters->mapToGlobal(QPoint(0, ui->buttonEditFilters->height())));
-        if (!action)
-            return;
-        if (action == rename) {
-            bool ok = false;
-            QString name = QInputDialog::getText(this, tr("Rename filter"), tr("Name"), QLineEdit::Normal,
-                                                 ui->comboBoxFilters->currentText(), &ok)
-                               .trimmed();
-            if (!ok || name.isEmpty() || ui->comboBoxFilters->findText(name) >= 0)
-                return;
-            auto f = m_filters[selected].toObject();
-            f["name"] = name;
-            m_filters[selected] = f;
-            ui->comboBoxFilters->setItemText(selected, name);
-        } else if (action == remove) {
-            const QSignalBlocker selectionSignals(ui->comboBoxFilters);
-            m_loading = true;
-            m_filters.removeAt(selected);
-            ui->comboBoxFilters->removeItem(selected);
-            ui->comboBoxFilters->setCurrentIndex(0);
-            m_loading = false;
-            loadFilter(0);
-        }
-        saveFilters();
-    });
     connect(ui->buttonPriceUpdateReset, &QPushButton::clicked, this, [this] {
         QSet<QString> skus;
         for (const auto &i : ui->tableViewPricesToUpdate->selectionModel()->selectedRows())
             skus.insert(i.data(TableAmazonPricing::RowKeyRole).toString());
         m_model->resetRows(skus);
     });
-    connect(ui->buttonRetrieveData, &QPushButton::clicked, this, [this] {
+    connect(ui->filterWidget, &CatalogFilterWidget::retrieveRequested, this, [this] {
         if (!m_busy)
             m_task = retrieve();
     });
@@ -409,22 +360,11 @@ AmazonPricingRepository::Credentials PanePricing::credentials(bool secrets) cons
     return c;
 }
 PricingFilterProxy::Filter PanePricing::filter() const {
-    PricingFilterProxy::Filter f;
-    f.region = ui->comboBoxRegion->currentData().toString();
-    f.sku = ui->lineEditSkuToContain->text().trimmed();
-    f.title = ui->lineEditTitle->text().trimmed();
-    f.brand = ui->comboBoxBrand->currentData().toString();
-    f.productTypes = ui->comboBoxProductType->selectedValues();
-    f.sizeFrom = ui->lineEditSizeFrom->text().trimmed();
-    f.sizeTo = ui->lineEditSizeTo->text().trimmed();
-    f.minPrice = ui->spinBoxPriceMin->value();
-    f.maxPrice = ui->spinBoxPriceMax->value();
-    f.minDays = ui->spinBoxInvLeftDays->value();
-    return f;
+    return ui->filterWidget->currentFilter();
 }
 QList<Pricing::Market> PanePricing::marketsForRegion(bool keepMetadata) const {
     QList<Pricing::Market> result;
-    const QString region = ui->comboBoxRegion->currentData().toString();
+    const QString region = ui->filterWidget->regionComboBox()->currentData().toString();
     for (auto m : m_markets) {
         if (!region.isEmpty() && m.continent != region) {
             if (!keepMetadata)
@@ -438,12 +378,8 @@ QList<Pricing::Market> PanePricing::marketsForRegion(bool keepMetadata) const {
 bool PanePricing::validRules() const {
     if (!Pricing::validPrice(m_default))
         return false;
-    const auto f = filter();
-    if (f.maxPrice > 0 && f.minPrice > f.maxPrice)
+    if (!ui->filterWidget->hasValidBounds())
         return false;
-    for (const auto &bound : {f.sizeFrom, f.sizeTo})
-        if (!bound.isEmpty() && !std::isfinite(Pricing::sizeOrder(bound)))
-            return false;
     bool enabled = false;
     for (const auto &m : marketsForRegion())
         if (m.enabled) {
@@ -471,7 +407,7 @@ void PanePricing::changed() {
     if (!ok)
         m_default = -1;
     m_overrides.clear();
-    const QString region = ui->comboBoxRegion->currentData().toString();
+    const QString region = ui->filterWidget->regionComboBox()->currentData().toString();
     bool marketsChanged = region != m_region, selectionChanged = region != m_region;
     m_region = region;
     for (int i = 0; i < m_markets.size(); ++i) {
@@ -499,12 +435,12 @@ void PanePricing::changed() {
         restoreSort();
         m_loading = false;
     }
-    m_direction = ui->radioIncreaseOnly->isChecked()   ? Pricing::Direction::Increase
-                  : ui->radioDecreaseOnly->isChecked() ? Pricing::Direction::Decrease
-                                                       : Pricing::Direction::Both;
+    m_direction = m_radioIncreaseOnly->isChecked()   ? Pricing::Direction::Increase
+                  : m_radioDecreaseOnly->isChecked() ? Pricing::Direction::Decrease
+                                                     : Pricing::Direction::Both;
     m_model->setRules(m_default, m_overrides, m_direction);
     m_proxy->setFilter(filter());
-    saveFilters();
+    ui->filterWidget->saveCurrentPreset();
     const bool valid = validRules();
     ui->pushButtonUpdatePrices->setEnabled(valid && !m_busy);
     m_prices->item(0, 0)->setBackground(Pricing::validPrice(m_default) ? QBrush()
@@ -539,76 +475,6 @@ void PanePricing::restoreSort() {
         m_settings.value(prefix + "order", 0).toInt() == 1 ? Qt::DescendingOrder : Qt::AscendingOrder);
     m_loading = was;
 }
-void PanePricing::saveFilters() {
-    if (m_loading)
-        return;
-    const int i = ui->comboBoxFilters->currentIndex();
-    if (i < 0 || i >= m_filters.size())
-        return;
-    const auto f = filter();
-    auto o = m_filters[i].toObject();
-    o["region"] = f.region;
-    o["sku"] = f.sku;
-    o["title"] = f.title;
-    o["brand"] = f.brand;
-    o.remove("type"); // migrate legacy single-choice presets on save
-    o["types"] = QJsonArray::fromStringList(f.productTypes);
-    o["from"] = f.sizeFrom;
-    o["to"] = f.sizeTo;
-    o["min"] = f.minPrice;
-    o["max"] = f.maxPrice;
-    o["days"] = f.minDays;
-    o["direction"] = int(m_direction);
-    o["default"] = m_prices->item(0, 0)->text();
-    QJsonObject overrides;
-    for (int j = 0; j < m_markets.size(); ++j)
-        overrides[m_markets[j].id] = m_prices->item(0, j + 1)->text();
-    o["overrides"] = overrides;
-    m_filters[i] = o;
-    m_settings.setValue("pricingEditor/filters", QJsonDocument(m_filters).toJson(QJsonDocument::Compact));
-    m_settings.setValue("pricingEditor/filterIndex", i);
-}
-void PanePricing::loadFilter(int i) {
-    if (i < 0 || i >= m_filters.size())
-        return;
-    m_loading = true;
-    const auto o = m_filters[i].toObject();
-    ui->comboBoxRegion->setCurrentIndex(qMax(0, ui->comboBoxRegion->findData(o.value("region").toString())));
-    ui->lineEditSkuToContain->setText(o.value("sku").toString());
-    ui->lineEditTitle->setText(o.value("title").toString());
-    ui->lineEditSizeFrom->setText(o.value("from").toString());
-    ui->lineEditSizeTo->setText(o.value("to").toString());
-    auto select = [](QComboBox *combo, const QString &text) {
-        int idx = combo->findData(text);
-        if (idx < 0 && !text.isEmpty()) {
-            combo->addItem(text, text);
-            idx = combo->count() - 1;
-        }
-        combo->setCurrentIndex(qMax(0, idx));
-    };
-    select(ui->comboBoxBrand, o.value("brand").toString());
-    QStringList types;
-    if (o.contains("types")) {
-        for (const auto &value : o.value("types").toArray())
-            if (value.isString() && !value.toString().isEmpty())
-                types << value.toString();
-    } else if (!o.value("type").toString().isEmpty()) {
-        types << o.value("type").toString();
-    }
-    ui->comboBoxProductType->setSelectedValues(types);
-    ui->spinBoxPriceMin->setValue(o.value("min").toDouble());
-    ui->spinBoxPriceMax->setValue(o.value("max").toDouble());
-    ui->spinBoxInvLeftDays->setValue(o.value("days").toInt());
-    int direction = o.value("direction").toInt();
-    ui->radioIncreaseOnly->setChecked(direction == 0);
-    ui->radioDecreaseOnly->setChecked(direction == 1);
-    ui->radioIncreaseDecrease->setChecked(direction == 2);
-    m_prices->item(0, 0)->setText(o.value("default").toString());
-    for (int j = 0; j < m_markets.size(); ++j)
-        m_prices->item(0, j + 1)->setText(o.value("overrides").toObject().value(m_markets[j].id).toString());
-    m_loading = false;
-    changed();
-}
 void PanePricing::rebuildChoices() {
     QSet<QString> brands, types;
     for (const auto &r : m_model->rows()) {
@@ -617,21 +483,7 @@ void PanePricing::rebuildChoices() {
         if (!r.productType.isEmpty())
             types.insert(r.productType);
     }
-    auto fill = [](QComboBox *combo, const QSet<QString> &choices) {
-        QSignalBlocker b(combo);
-        const QString selected = combo->currentData().toString();
-        combo->clear();
-        combo->addItem(QObject::tr("All"), QString());
-        auto names = choices.values();
-        names.sort();
-        for (const auto &name : names)
-            combo->addItem(name, name);
-        if (!selected.isEmpty() && combo->findData(selected) < 0)
-            combo->addItem(selected, selected);
-        combo->setCurrentIndex(qMax(0, combo->findData(selected)));
-    };
-    fill(ui->comboBoxBrand, brands);
-    ui->comboBoxProductType->setChoices(types);
+    ui->filterWidget->setAvailableChoices(brands, types);
 }
 void PanePricing::viewAllPrices() {
     auto *dialog = new QDialog(this);
@@ -682,30 +534,7 @@ void PanePricing::viewAllPrices() {
     dialog->show();
 }
 QCoro::Task<void> PanePricing::retrieve() {
-    const auto activeFilter = filter();
-    QStringList filterSummary;
-    if (!activeFilter.region.isEmpty())
-        filterSummary << tr("Region: %1").arg(ui->comboBoxRegion->currentText());
-    if (!activeFilter.sku.isEmpty())
-        filterSummary << tr("SKU contains: %1").arg(activeFilter.sku);
-    if (!activeFilter.title.isEmpty())
-        filterSummary << tr("Title contains: %1").arg(activeFilter.title);
-    if (!activeFilter.brand.isEmpty())
-        filterSummary << tr("Brand: %1").arg(activeFilter.brand);
-    if (!activeFilter.productTypes.isEmpty())
-        filterSummary << tr("Product type: %1").arg(activeFilter.productTypes.join(", "));
-    if (!activeFilter.sizeFrom.isEmpty() || !activeFilter.sizeTo.isEmpty())
-        filterSummary << tr("Size: %1 – %2")
-                             .arg(activeFilter.sizeFrom.isEmpty() ? tr("Any") : activeFilter.sizeFrom,
-                                  activeFilter.sizeTo.isEmpty() ? tr("Any") : activeFilter.sizeTo);
-    if (activeFilter.minPrice > 0 || activeFilter.maxPrice > 0)
-        filterSummary << tr("Price: %1 – %2 EUR")
-                             .arg(activeFilter.minPrice > 0 ? QString::number(activeFilter.minPrice, 'f', 2)
-                                                            : tr("Any"),
-                                  activeFilter.maxPrice > 0 ? QString::number(activeFilter.maxPrice, 'f', 2)
-                                                            : tr("Any"));
-    if (activeFilter.minDays > 0)
-        filterSummary << tr("Min days inv.: %1").arg(activeFilter.minDays);
+    const QStringList filterSummary = ui->filterWidget->activeFilterSummaryLines();
     const QString message =
         filterSummary.isEmpty()
             ? tr("Retrieve data for all products in the checked countries?")
@@ -790,7 +619,7 @@ QCoro::Task<void> PanePricing::update() {
            "price. "
            "Cancel during the run stops further work but cannot undo changes already sent.")
             .arg(updates.size())
-            .arg(ui->comboBoxRegion->currentText()),
+            .arg(ui->filterWidget->currentRegionText()),
         QMessageBox::Yes | QMessageBox::No, this);
     QStringList recap;
     for (const auto &u : updates)
