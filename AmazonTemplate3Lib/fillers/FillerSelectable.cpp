@@ -12,6 +12,7 @@
 #include "TemplateFiller.h"
 #include "AttributeEquivalentTable.h"
 #include "AttributeFlagsTable.h"
+#include "AttributesMandatoryTable.h"
 #include "ExceptionTemplate.h"
 
 #include "FillerPrice.h"
@@ -91,12 +92,17 @@ QCoro::Task<void> FillerSelectable::fill(
     {
         qDebug() << "FillerSelectable::fill Single Value Path. Value:" << *possibleValues.cbegin();
         const auto &uniquePossibleValue = *possibleValues.cbegin();
+        const bool childOnly = attributeFlagsTable->hasFlag(marketplaceFrom, fieldIdFrom, Attribute::ChildOnly);
+        const bool fillIfPresent = attributeFlagsTable->hasFlag(marketplaceFrom, fieldIdFrom, Attribute::FillIfPresent);
         for (auto it = sku_fieldId_fromValues.cbegin();
              it != sku_fieldId_fromValues.cend(); ++it)
         {
             const auto &sku = it.key();
             bool isParent = parentSku_variation_skus.contains(sku);
-            bool childOnly = attributeFlagsTable->hasFlag(marketplaceFrom, fieldIdFrom, Attribute::ChildOnly);
+            if (fillIfPresent && it.value().value(fieldIdFrom).isEmpty())
+            {
+                continue;
+            }
             if (!childOnly || !isParent)
             {
                 sku_fieldId_toValues[sku][fieldIdTo] = uniquePossibleValue;
@@ -189,6 +195,28 @@ QCoro::Task<void> FillerSelectable::fill(
     }
     else
     {
+        const bool fillIfPresent = attributeFlagsTable->hasFlag(
+                    marketplaceFrom, fieldIdFrom, Attribute::FillIfPresent);
+        const bool isMandatory = templateFiller->mandatoryAttributesTable()
+                    && templateFiller->mandatoryAttributesTable()->getMandatoryIds().contains(fieldIdFrom);
+        if (fillIfPresent && !isMandatory)
+        {
+            if (countryCodeFrom == countryCodeTo && langCodeFrom == langCodeTo)
+            {
+                for (auto it = sku_fieldId_fromValues.cbegin();
+                     it != sku_fieldId_fromValues.cend(); ++it)
+                {
+                    const QString val = it.value().value(fieldIdFrom);
+                    if (!val.isEmpty())
+                    {
+                        sku_fieldId_toValues[it.key()][fieldIdTo] = val;
+                    }
+                }
+            }
+            qWarning() << "FillerSelectable::fill skipping optional FillIfPresent field with no possible values:"
+                       << marketplaceTo << countryCodeTo << langCodeTo << fieldIdTo;
+            co_return;
+        }
         qDebug() << "FillerSelectable::fill No Possible Values. Raising Exception.";
         ExceptionTemplate exception;
         exception.setInfos(
@@ -858,10 +886,13 @@ QCoro::Task<void> FillerSelectable::_fillDifferentLangCountry(
          it != sku_fieldId_fromValues.cend(); ++it)
     {
         const auto &sku = it.key();
-        const auto &fieldId_toValuesFrom = sku_fieldId_toValuesFrom[sku];
-        if (fieldId_toValuesFrom.contains(fieldIdFrom) && !fieldId_toValuesFrom[fieldIdFrom].isEmpty())
+        QString fromValue = sku_fieldId_toValuesFrom.value(sku).value(fieldIdFrom);
+        if (fromValue.isEmpty())
         {
-            const auto &fromValue = fieldId_toValuesFrom[fieldIdFrom];
+            fromValue = it.value().value(fieldIdFrom);
+        }
+        if (!fromValue.isEmpty())
+        {
             if (processedValues.contains(fromValue))
             {
                 continue;
@@ -905,14 +936,16 @@ QCoro::Task<void> FillerSelectable::_fillDifferentLangCountry(
          it != sku_fieldId_fromValues.cend(); ++it)
     {
         const auto &sku = it.key();
-        const auto &fieldId_toValuesFrom = sku_fieldId_toValuesFrom[sku];
+        QString fromValue = sku_fieldId_toValuesFrom.value(sku).value(fieldIdFrom);
+        if (fromValue.isEmpty())
+        {
+            fromValue = it.value().value(fieldIdFrom);
+        }
         bool rejectedIfHelpAsked = false; // In case we ask help from the callback that will usually trigger the UI
         while (!rejectedIfHelpAsked)
         {
-            if (fieldId_toValuesFrom.contains(fieldIdFrom)
-                    && !fieldId_toValuesFrom[fieldIdFrom].isEmpty())
+            if (!fromValue.isEmpty())
             {
-                const auto &fromValue = fieldId_toValuesFrom[fieldIdFrom];
                 if (equivalentTable->hasEquivalent(fieldIdToV02, fromValue, possibleValues))
                 {
                     const QString &toValue = equivalentTable->getEquivalentValue(fieldIdToV02, fromValue, possibleValues);

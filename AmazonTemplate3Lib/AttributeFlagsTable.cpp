@@ -470,7 +470,7 @@ Qt::ItemFlags AttributeFlagsTable::flags(const QModelIndex &index) const
 void AttributeFlagsTable::_loadFromFile()
 {
     QFile file{m_filePath};
-    if (file.open(QFile::ReadOnly))
+    if (file.open(QFile::ReadOnly | QFile::Text))
     {
         QTextStream stream{&file};
         const auto &lines = stream.readAll().split("\n");
@@ -480,20 +480,21 @@ void AttributeFlagsTable::_loadFromFile()
             return;
         }
 
-        const auto &oldColNames = lines[0].split(COL_SEP);
+        const auto &oldColNames = lines[0].trimmed().split(COL_SEP);
         QHash<QString, int> oldColName_index;
         int i = 0;
         for (const auto &colName : oldColNames)
         {
-            oldColName_index[colName] = i;
+            oldColName_index[colName.trimmed()] = i;
             ++i;
         }
         for (int i=1; i<lines.size(); ++i)
         {
-            if (!lines[i].trimmed().isEmpty())
+            const QString trimmedLine = lines[i].trimmed();
+            if (!trimmedLine.isEmpty())
             {
                 QVariantList newElements;
-                const auto &oldElements = lines[i].split(COL_SEP);
+                const auto &oldElements = trimmedLine.split(COL_SEP);
                 int j=0;
                 for (const auto &newColName : m_colNames)
                 {
@@ -503,13 +504,14 @@ void AttributeFlagsTable::_loadFromFile()
                         int oldColIndex = oldColName_index[newColName];
                         if (oldColIndex < oldElements.size())
                         {
+                            const QString token = oldElements[oldColIndex].trimmed();
                             if (j < m_indFirstFlag)
                             {
-                                newElements << oldElements[oldColIndex];
+                                newElements << token;
                             }
                             else
                             {
-                                newElements << (oldElements[oldColIndex] == STR_TRUE);
+                                newElements << (token == STR_TRUE);
                             }
                             valueFound = true;
                         }

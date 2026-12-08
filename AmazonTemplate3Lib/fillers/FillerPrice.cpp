@@ -82,8 +82,8 @@ QCoro::Task<void> FillerPrice::fill(
             , {"MX", 21.6193}
             , {"JP", 170.96}
             , {"AU", 1.7775}
-            , {"AE", 4.2333}     // via USD peg: 1.1527 * 3.6725
-            , {"SA", 4.3226}     // via USD peg: 1.1527 * 3.75
+            , {"AE", 3.9920}     // via USD peg: 1.087 * 3.6725
+            , {"SA", 4.0763}     // via USD peg: 1.087 * 3.75
         };
         Q_ASSERT(country_rate.contains(countryCodeFrom));
         Q_ASSERT(country_rate.contains(countryCodeTo));

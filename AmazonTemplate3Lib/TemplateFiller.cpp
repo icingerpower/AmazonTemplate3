@@ -746,29 +746,25 @@ QSet<QString> TemplateFiller::_getFieldIdsToProcess(
 {
     auto fieldIds = m_mandatoryAttributesTable->getMandatoryIds();
     const auto &marketplaceFrom = _get_marketplaceFrom();
-    if (fieldId_index_from.isEmpty())
-    {
-        QXlsx::Document docFrom(m_templateFromPath);
-        const auto &fieldIndex = _get_fieldId_index(docFrom);
+    auto insertOptionalFlags = [&](const QHash<QString, int> &fieldIndex) {
         for (auto it = fieldIndex.cbegin(); it != fieldIndex.cend(); ++it)
         {
             const auto &fieldId = it.key();
-            if (m_attributeFlagsTable->hasFlag(marketplaceFrom, fieldId, Attribute::Copy))
+            if (m_attributeFlagsTable->hasFlag(marketplaceFrom, fieldId, Attribute::Copy)
+                || m_attributeFlagsTable->hasFlag(marketplaceFrom, fieldId, Attribute::FillIfPresent))
             {
                 fieldIds.insert(fieldId);
             }
         }
+    };
+    if (fieldId_index_from.isEmpty())
+    {
+        QXlsx::Document docFrom(m_templateFromPath);
+        insertOptionalFlags(_get_fieldId_index(docFrom));
     }
     else
     {
-        for (auto it = fieldId_index_from.cbegin(); it != fieldId_index_from.cend(); ++it)
-        {
-            const auto &fieldId = it.key();
-            if (m_attributeFlagsTable->hasFlag(marketplaceFrom, fieldId, Attribute::Copy))
-            {
-                fieldIds.insert(fieldId);
-            }
-        }
+        insertOptionalFlags(fieldId_index_from);
     }
     return fieldIds;
 }

@@ -22,6 +22,7 @@ private slots:
     void rejectsMalformedFinalReplies();
     void fillsTitleAndPreservesVariation_data();
     void fillsTitleAndPreservesVariation();
+    void handlesSizePrefixFallbackAndColorOnly();
     void cleanup() { OpenAi2::instance()->resetForTests(); }
 };
 
@@ -235,6 +236,98 @@ void FillerTitleTests::fillsTitleAndPreservesVariation()
     QTRY_VERIFY_WITH_TIMEOUT(done, 5000);
     QCOMPARE(calls, callsBeforeCache);
     QCOMPARE(output["sku"]["item_name"], expectedTitle);
+}
+
+void FillerTitleTests::handlesSizePrefixFallbackAndColorOnly()
+{
+    auto ai = OpenAi2::instance();
+    ai->resetForTests();
+    ai->init("offline-test-placeholder");
+
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString path = temp.filePath("shoes-FR.xlsx");
+    QXlsx::Document doc;
+    doc.addSheet("Template");
+    doc.selectSheet("Template");
+    doc.write(1, 1, "Settings");
+    doc.write(5, 1, "contribution_sku#1.value");
+    doc.write(5, 2, "product_type#1.value");
+    doc.write(5, 3, "item_name#1.value");
+    doc.write(7, 2, "SHOES");
+    doc.addSheet("Data Definitions");
+    doc.addSheet("Valid Values");
+    QVERIFY(doc.saveAs(path));
+
+    TemplateFiller templateFiller(temp.path(), path, {}, {}, {});
+    // Deliberately do NOT set Attribute::Size on footwear_size#1.size to test fallback behavior too
+    auto flags = templateFiller.attributeFlagsTable();
+    flags->recordAttribute({{Attribute::AMAZON_V02, "item_name#1.value"}});
+
+    const QString translatedBody = QStringLiteral("Light Beige Pumps 3.94 in (10 cm)");
+    const QString selected = QString::fromUtf8(QJsonDocument(QJsonObject{{"translation", translatedBody}})
+            .toJson(QJsonDocument::Compact));
+    ai->setTransportForTests([&](const QString &, const QString &prompt, const QList<QString> &,
+                                std::function<void(QString)> ok,
+                                std::function<void(OpenAi2::TransportError)>) {
+        const auto reply = prompt.contains("Candidate translations:") ? selected : translatedBody;
+        QTimer::singleShot(0, [ok, reply] { ok(reply); });
+    });
+
+    using Values = QHash<QString, QHash<QString, QString>>;
+    // 1. Multiple SKUs sharing the same translated body: EU-33 preserved for AE, converted for UK,
+    //    empty target size falls back to source size label (never "(Light beige, )"),
+    //    and color-only variation never appends a trailing comma or duplicates source color.
+    const Values input{
+        {"sku-same-eu",   {{"item_name#1.value", "Escarpins Beige 10 cm (Beige clair, EU-33)"}, {"footwear_size#1.size", "33"}}},
+        {"sku-missing",   {{"item_name#1.value", "Escarpins Beige 10 cm (Beige clair, EU-34)"}}},
+        {"sku-coloronly", {{"item_name#1.value", "Escarpins Beige 10 cm (Beige clair)"}}},
+    };
+    Values common{
+        {"sku-same-eu",   {{"color#1.value", "Light beige"}}},
+        {"sku-missing",   {{"color#1.value", "Light beige"}}},
+        {"sku-coloronly", {{"color#1.value", "Light beige"}}},
+    };
+    Values outputAe{
+        {"sku-same-eu", {{"footwear_size#1.size", "33"}}},
+    };
+
+    FillerTitle filler;
+    bool done = false;
+    auto runAe = [&]() -> QCoro::Task<void> {
+        co_await filler.fill(&templateFiller, {}, Attribute::AMAZON_V02, Attribute::AMAZON_V02,
+                             "item_name#1.value", "item_name#1.value", nullptr, "SHOES", "SHOES",
+                             "FR", "FR", "AE", "EN",
+                             {}, {}, AbstractFiller::Female, AbstractFiller::Adult,
+                             input, {}, {}, common, outputAe);
+        done = true;
+    };
+    auto tAe = runAe();
+    QTRY_VERIFY_WITH_TIMEOUT(done, 5000);
+    QCOMPARE(outputAe["sku-same-eu"]["item_name#1.value"],
+             QStringLiteral("Light Beige Pumps 3.94 in (10 cm) (Light beige, EU-33)"));
+    QCOMPARE(outputAe["sku-missing"]["item_name#1.value"],
+             QStringLiteral("Light Beige Pumps 3.94 in (10 cm) (Light beige, EU-34)"));
+    QCOMPARE(outputAe["sku-coloronly"]["item_name#1.value"],
+             QStringLiteral("Light Beige Pumps 3.94 in (10 cm) (Light beige)"));
+
+    // 2. Converted UK size: EU-33 -> EU-33=UK/AU-1
+    Values outputUk{
+        {"sku-same-eu", {{"footwear_size#1.size", "1"}}},
+    };
+    done = false;
+    auto runUk = [&]() -> QCoro::Task<void> {
+        co_await filler.fill(&templateFiller, {}, Attribute::AMAZON_V02, Attribute::AMAZON_V02,
+                             "item_name#1.value", "item_name#1.value", nullptr, "SHOES", "SHOES",
+                             "FR", "FR", "UK", "EN",
+                             {}, {}, AbstractFiller::Female, AbstractFiller::Adult,
+                             input, {}, {}, common, outputUk);
+        done = true;
+    };
+    auto tUk = runUk();
+    QTRY_VERIFY_WITH_TIMEOUT(done, 5000);
+    QCOMPARE(outputUk["sku-same-eu"]["item_name#1.value"],
+             QStringLiteral("Light Beige Pumps 3.94 in (10 cm) (Light beige, EU-33=UK/AU-1)"));
 }
 
 QTEST_GUILESS_MAIN(FillerTitleTests)

@@ -6,8 +6,11 @@
 #include <QSet>
 #include "xlsxdocument.h"
 #include "TemplateFiller.h"
+#include "Attribute.h"
+#include "AttributeEquivalentTable.h"
 #include "AttributesMandatoryTable.h"
 #include "fillers/FillerPrice.h"
+#include "fillers/FillerSelectable.h"
 
 class TemplateFillerTests : public QObject
 {
@@ -18,6 +21,7 @@ private slots:
     void cleanupTestCase();
     void test_getAllFieldIds();
     void test_getFieldIdsToProcess();
+    void test_fillIfPresentWithoutCopy();
     void test_middleEastLangDetectionAndPriceConversion();
 
 private:
@@ -259,6 +263,173 @@ void TemplateFillerTests::test_getFieldIdsToProcess() {
     auto cell = docFilled.cellAt(8, colOther1 + 1);
     QVERIFY(cell != nullptr);
     QCOMPARE(cell->value().toString(), QString("https://example.com/other1.jpg"));
+}
+
+void TemplateFillerTests::test_fillIfPresentWithoutCopy()
+{
+    QTemporaryDir testDir;
+    QVERIFY(testDir.isValid());
+
+    // Configure footwear_platform_height#1.unit with Copy=false, FillIfPresent=true, ChildOnly=true, NoAI=true
+    {
+        QFile flagsFile(testDir.filePath("attributeFlags.csv"));
+        QVERIFY(flagsFile.open(QIODevice::WriteOnly | QIODevice::Text));
+        QTextStream out(&flagsFile);
+        out << "Amazon V01,Amazon V02,Temu,ChildOnly,ChildSameValue,Copy,FillIfPresent,ForCustomInstructions,MandatoryAmazon,MandatoryPartialUpdate,MandatoryTemu,NoAI,ReadablePreviousTemplates,SameValue,Size\n";
+        out << ",footwear_platform_height#1.unit,,true,false,false,true,false,false,false,false,true,false,false,false\n";
+        out << ",footwear_platform_height#1.value,,true,false,true,true,false,false,false,false,true,false,false,false\n";
+        out << ",some_optional_unused,,false,false,false,false,false,false,false,false,false,false,false,false\n";
+    }
+    {
+        QFile eqFile(testDir.filePath("attributeEquivalent.csv"));
+        QVERIFY(eqFile.open(QIODevice::WriteOnly | QIODevice::Text));
+        QTextStream out(&eqFile);
+        out << "Id,Equivalent values\n";
+        out << "footwear_platform_height#1.unit,Centimeters;Centimètres\n";
+    }
+
+    const QString fromPath = testDir.filePath("SHOES-092-TOFILL-FR.xlsx");
+    {
+        QXlsx::Document doc(fromPath);
+        doc.addSheet("Template");
+        doc.selectSheet("Template");
+        doc.write(1, 1, "Settings");
+        const QStringList headers = {
+            "contribution_sku#1.value",
+            "product_type#1.value",
+            "footwear_platform_height#1.value",
+            "footwear_platform_height#1.unit",
+            "some_optional_unused"
+        };
+        for (int i = 0; i < headers.size(); ++i)
+            doc.write(5, i + 1, headers[i]);
+        doc.write(6, 1, "ABC123");
+        doc.write(7, 1, "P-PARENT");
+        doc.write(7, 2, "SHOES");
+        doc.write(8, 1, "SKU_WITH_PLATFORM");
+        doc.write(8, 2, "SHOES");
+        doc.write(8, 3, "3");
+        doc.write(8, 4, "Centimètres");
+        doc.write(9, 1, "SKU_NO_PLATFORM");
+        doc.write(9, 2, "SHOES");
+        doc.addSheet("Data Definitions");
+        doc.addSheet("Valid Values");
+        doc.selectSheet("Template");
+        doc.save();
+    }
+
+    const QString toPath = testDir.filePath("SHOES-092-TOFILL-AE.xlsx");
+    {
+        QXlsx::Document doc(toPath);
+        doc.addSheet("Template");
+        doc.selectSheet("Template");
+        doc.write(1, 1, "Settings");
+        const QStringList headers = {
+            "contribution_sku#1.value",
+            "product_type#1.value",
+            "footwear_platform_height#1.value",
+            "footwear_platform_height#1.unit"
+        };
+        for (int i = 0; i < headers.size(); ++i)
+            doc.write(5, i + 1, headers[i]);
+        doc.write(6, 1, "ABC123");
+        doc.write(7, 2, "SHOES");
+        doc.addSheet("Data Definitions");
+        doc.addSheet("Valid Values");
+        doc.selectSheet("Template");
+        doc.save();
+    }
+
+    TemplateFiller filler(testDir.path(), fromPath, {toPath}, {}, {});
+    const auto processIds = filler._getFieldIdsToProcess();
+    QVERIFY(processIds.contains("footwear_platform_height#1.value"));
+    QVERIFY(processIds.contains("footwear_platform_height#1.unit"));
+    QVERIFY(!processIds.contains("some_optional_unused"));
+
+    // Verify FillerSelectable translates FillIfPresent values ONLY for SKUs that have a source value
+    const QHash<QString, QHash<QString, QSet<QString>>> parentVars{
+        {QStringLiteral("P-PARENT"), {{QStringLiteral("Black"), {QStringLiteral("SKU_WITH_PLATFORM"), QStringLiteral("SKU_NO_PLATFORM")}}}}
+    };
+    const QHash<QString, QHash<QString, QString>> fromValues{
+        {QStringLiteral("P-PARENT"), {}},
+        {QStringLiteral("SKU_WITH_PLATFORM"), {{QStringLiteral("footwear_platform_height#1.unit"), QStringLiteral("Centimètres")}}},
+        {QStringLiteral("SKU_NO_PLATFORM"), {}}
+    };
+
+    // Case 1: multiple possible values (Centimeters, Inches), even when toValuesFrom is empty
+    Attribute attrMulti;
+    attrMulti.setPossibleValues(Attribute::AMAZON_V02, "FR", "FR", "SHOES", {"Centimètres", "Pouces"});
+    attrMulti.setPossibleValues(Attribute::AMAZON_V02, "AE", "EN", "SHOES", {"Centimeters", "Inches"});
+
+    FillerSelectable selectableFiller;
+    QHash<QString, QHash<QString, QString>> langCommon;
+    QHash<QString, QHash<QString, QString>> toValuesMulti;
+    bool doneMulti = false;
+    auto runMulti = [&]() -> QCoro::Task<void> {
+        co_await selectableFiller.fill(&filler, parentVars,
+                                       Attribute::AMAZON_V02, Attribute::AMAZON_V02,
+                                       QStringLiteral("footwear_platform_height#1.unit"),
+                                       QStringLiteral("footwear_platform_height#1.unit"),
+                                       &attrMulti, QStringLiteral("SHOES"), QStringLiteral("SHOES"),
+                                       QStringLiteral("FR"), QStringLiteral("FR"),
+                                       QStringLiteral("AE"), QStringLiteral("EN"),
+                                       {}, {}, AbstractFiller::Female, AbstractFiller::Adult,
+                                       fromValues, {}, {}, langCommon, toValuesMulti);
+        doneMulti = true;
+    };
+    auto tMulti = runMulti();
+    QTRY_VERIFY_WITH_TIMEOUT(doneMulti, 3000);
+    QCOMPARE(toValuesMulti["SKU_WITH_PLATFORM"]["footwear_platform_height#1.unit"], QString("Centimeters"));
+    QVERIFY(!toValuesMulti["SKU_NO_PLATFORM"].contains("footwear_platform_height#1.unit"));
+    QVERIFY(!toValuesMulti["P-PARENT"].contains("footwear_platform_height#1.unit"));
+
+    // Case 2: single possible value path must also respect FillIfPresent
+    Attribute attrSingle;
+    attrSingle.setPossibleValues(Attribute::AMAZON_V02, "FR", "FR", "SHOES", {"Centimètres"});
+    attrSingle.setPossibleValues(Attribute::AMAZON_V02, "AE", "EN", "SHOES", {"Centimeters"});
+
+    QHash<QString, QHash<QString, QString>> toValuesSingle;
+    bool doneSingle = false;
+    auto runSingle = [&]() -> QCoro::Task<void> {
+        co_await selectableFiller.fill(&filler, parentVars,
+                                       Attribute::AMAZON_V02, Attribute::AMAZON_V02,
+                                       QStringLiteral("footwear_platform_height#1.unit"),
+                                       QStringLiteral("footwear_platform_height#1.unit"),
+                                       &attrSingle, QStringLiteral("SHOES"), QStringLiteral("SHOES"),
+                                       QStringLiteral("FR"), QStringLiteral("FR"),
+                                       QStringLiteral("AE"), QStringLiteral("EN"),
+                                       {}, {}, AbstractFiller::Female, AbstractFiller::Adult,
+                                       fromValues, {}, {}, langCommon, toValuesSingle);
+        doneSingle = true;
+    };
+    auto tSingle = runSingle();
+    QTRY_VERIFY_WITH_TIMEOUT(doneSingle, 3000);
+    QCOMPARE(toValuesSingle["SKU_WITH_PLATFORM"]["footwear_platform_height#1.unit"], QString("Centimeters"));
+    QVERIFY(!toValuesSingle["SKU_NO_PLATFORM"].contains("footwear_platform_height#1.unit"));
+    QVERIFY(!toValuesSingle["P-PARENT"].contains("footwear_platform_height#1.unit"));
+
+    // Case 3: optional FillIfPresent field with possible values on COM only (none on FR source,
+    // like supplier_package_type#1.value) must NOT throw on FR; it preserves source values instead.
+    Attribute attrComOnly;
+    attrComOnly.setPossibleValues(Attribute::AMAZON_V02, "COM", "EN", "SHOES", {"Retail Box", "Poly Bag"});
+    QHash<QString, QHash<QString, QString>> toValuesFrEmptyPv;
+    bool doneFrEmptyPv = false;
+    auto runFrEmptyPv = [&]() -> QCoro::Task<void> {
+        co_await selectableFiller.fill(&filler, parentVars,
+                                       Attribute::AMAZON_V02, Attribute::AMAZON_V02,
+                                       QStringLiteral("footwear_platform_height#1.unit"),
+                                       QStringLiteral("footwear_platform_height#1.unit"),
+                                       &attrComOnly, QStringLiteral("SHOES"), QStringLiteral("SHOES"),
+                                       QStringLiteral("FR"), QStringLiteral("FR"),
+                                       QStringLiteral("FR"), QStringLiteral("FR"),
+                                       {}, {}, AbstractFiller::Female, AbstractFiller::Adult,
+                                       fromValues, {}, {}, langCommon, toValuesFrEmptyPv);
+        doneFrEmptyPv = true;
+    };
+    auto tFrEmptyPv = runFrEmptyPv();
+    QTRY_VERIFY_WITH_TIMEOUT(doneFrEmptyPv, 3000);
+    QCOMPARE(toValuesFrEmptyPv["SKU_WITH_PLATFORM"]["footwear_platform_height#1.unit"], QString("Centimètres"));
+    QVERIFY(!toValuesFrEmptyPv["SKU_NO_PLATFORM"].contains("footwear_platform_height#1.unit"));
 }
 
 void TemplateFillerTests::test_middleEastLangDetectionAndPriceConversion()

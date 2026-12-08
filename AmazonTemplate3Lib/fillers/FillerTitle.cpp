@@ -135,7 +135,7 @@ QCoro::Task<void> FillerTitle::fill(
                                     templateFiller
                                     , marketplaceTo
                                     , fieldIdTo
-                                    , sku_fieldId_toValueslangCommon[sku]
+                                    , sku_fieldId_toValueslangCommon[curSku]
                                     , titleTranslated);
                     }
                 }
@@ -149,7 +149,21 @@ QCoro::Task<void> FillerTitle::fill(
     FillerSize::initCatBools(settings.data(), productTypeTo, isShoes, isClothe, isNoSizeConv);
 
     auto attributeFlagTable = templateFiller->attributeFlagsTable();
-    const auto &sizeFieldIds = attributeFlagTable->getSizeFieldIds();
+    QStringList sizeFieldIds = attributeFlagTable->getSizeFieldIds();
+    // Fallback size field IDs in case Size flag was not set in attributeFlags.csv
+    static const QStringList kFallbackSizeFieldIds{
+        QStringLiteral("footwear_size#1.size"),
+        QStringLiteral("apparel_size#1.size"),
+        QStringLiteral("size#1.value"),
+        QStringLiteral("size_name"),
+    };
+    for (const auto &fallbackId : kFallbackSizeFieldIds)
+    {
+        if (!sizeFieldIds.contains(fallbackId))
+        {
+            sizeFieldIds.append(fallbackId);
+        }
+    }
     for (auto it = sku_fieldId_fromValues.cbegin();
          it != sku_fieldId_fromValues.cend(); ++it)
     {
@@ -168,88 +182,105 @@ QCoro::Task<void> FillerTitle::fill(
                 {
                     titlePart = titlePart.trimmed();
                 }
-                bool hasColor = false;
                 QString newTitle = sku_fieldId_toValueslangCommon[sku][fieldIdTo];
-                QString titleToAdd;
+                QString colorPart;
                 if (sku_fieldId_toValueslangCommon[sku].contains("color#1.value"))
                 {
-                    titleToAdd += sku_fieldId_toValueslangCommon[sku]["color#1.value"];
-                    if (!titleToAdd.isEmpty())
-                    {
-                        titleToAdd += ", ";
-                    }
+                    colorPart = sku_fieldId_toValueslangCommon[sku]["color#1.value"].trimmed();
                 }
                 else if (sku_fieldId_toValueslangCommon[sku].contains("color_name"))
                 {
-                    titleToAdd += sku_fieldId_toValueslangCommon[sku]["color_name"];
-                    if (!titleToAdd.isEmpty())
+                    colorPart = sku_fieldId_toValueslangCommon[sku]["color_name"].trimmed();
+                }
+
+                QString size;
+                QString sizeOrig;
+                for (const auto &sizeFieldId : sizeFieldIds)
+                {
+                    if (size.isEmpty()
+                            && sku_fieldId_toValues[sku].contains(sizeFieldId)
+                            && !sku_fieldId_toValues[sku][sizeFieldId].isEmpty())
                     {
-                        titleToAdd += ", ";
+                        size = sku_fieldId_toValues[sku][sizeFieldId].trimmed();
+                    }
+                    if (sizeOrig.isEmpty()
+                            && sku_fieldId_fromValues[sku].contains(sizeFieldId)
+                            && !sku_fieldId_fromValues[sku][sizeFieldId].isEmpty())
+                    {
+                        sizeOrig = sku_fieldId_fromValues[sku][sizeFieldId].trimmed();
                     }
                 }
-                if (titleSizeParts.size() > 0)
+
+                QString sizeText;
+                const bool hasSourceSizePart = (titleSizeParts.size() >= 2)
+                        || (titleSizeParts.size() == 1 && (colorPart.isEmpty() || !size.isEmpty() || !sizeOrig.isEmpty()));
+                if (hasSourceSizePart && titleSizeParts.size() > 0)
                 {
                     const QString &sizePart = titleSizeParts.last();
-                    QString labelSize;
-                    if (sizePart.contains("="))
-                    {
-                        labelSize = sizePart.split("=")[0].trimmed();
-                    }
-                    else
-                    {
-                        if (sizePart.contains("-"))
-                        {
-                            labelSize = sizePart.split("-").last().trimmed();
-                        }
-                        else
-                        {
-                            labelSize = sizePart.trimmed();
-                        }
-                    }
-                    QString size;
-                    QString sizeOrig;
-                    for (const auto &sizeFieldId : sizeFieldIds)
-                    {
-                        if (sku_fieldId_toValues[sku].contains(sizeFieldId)
-                                && !sku_fieldId_toValues[sku][sizeFieldId].isEmpty())
-                        {
-                            size = sku_fieldId_toValues[sku][sizeFieldId];
-                        }
-                        if (sku_fieldId_fromValues[sku].contains(sizeFieldId)
-                                && !sku_fieldId_fromValues[sku][sizeFieldId].isEmpty())
-                        {
-                            sizeOrig = sku_fieldId_fromValues[sku][sizeFieldId];
-                        }
-                    }
+                    const QString sourceSizeBase = sizePart.contains("=")
+                            ? sizePart.split("=")[0].trimmed()
+                            : sizePart.trimmed();
+                    const QString labelSize = sourceSizeBase.contains("-")
+                            ? sourceSizeBase.split("-").last().trimmed()
+                            : sourceSizeBase;
+
                     if (isNoSizeConv)
                     {
-                        if (sizeOrig != size)
+                        if (!sizeOrig.isEmpty() && !size.isEmpty() && sizeOrig != size)
                         {
-                            titleToAdd += sizeOrig + "=" + size;
+                            sizeText = sizeOrig + "=" + size;
+                        }
+                        else if (!size.isEmpty())
+                        {
+                            sizeText = size;
+                        }
+                        else if (!sizeOrig.isEmpty())
+                        {
+                            sizeText = sizeOrig;
                         }
                         else
                         {
-                            titleToAdd += sizeOrig;
+                            sizeText = sizePart;
                         }
                     }
                     else
                     {
-                        if (labelSize != size && !size.isEmpty())
+                        if (size.isEmpty())
                         {
-                            // label size is for instance 36
-                            // country size is converted, for instance UK
-                            // size is for instance UK size which is 4
-                            titleToAdd += labelSize + "=" + _get_sizeCountry(
-                                              templateFiller, countryCodeTo, productTypeFrom, gender, age) + "-" + size;
-                            Q_ASSERT(!titleToAdd.contains(", ="));
+                            // Size was not converted/populated for target: keep source size label instead of dropping it
+                            sizeText = !sizePart.isEmpty() ? sizePart : sizeOrig;
+                        }
+                        else if (labelSize != size)
+                        {
+                            // label size is e.g. 36 (or EU-36), country size is converted e.g. UK/AU-4
+                            const QString sizeCountry = _get_sizeCountry(
+                                    templateFiller, countryCodeTo, productTypeFrom, gender, age);
+                            const QString targetSizeStr = sizeCountry.isEmpty()
+                                    ? size
+                                    : (sizeCountry + "-" + size);
+                            const QString leftLabel = !sourceSizeBase.isEmpty() ? sourceSizeBase : labelSize;
+                            sizeText = leftLabel.isEmpty() ? targetSizeStr : (leftLabel + "=" + targetSizeStr);
                         }
                         else
                         {
-                            titleToAdd += size;
-                            Q_ASSERT(!titleToAdd.contains(", ="));
+                            // Same size system (e.g. FR EU-33 -> AE/DE/SA 33): preserve source prefix like EU-33 if present
+                            sizeText = (!sourceSizeBase.isEmpty() && sourceSizeBase.endsWith(size))
+                                    ? sourceSizeBase
+                                    : size;
                         }
                     }
                 }
+
+                QStringList variationParts;
+                if (!colorPart.isEmpty())
+                {
+                    variationParts << colorPart;
+                }
+                if (!sizeText.isEmpty())
+                {
+                    variationParts << sizeText;
+                }
+                const QString titleToAdd = variationParts.join(", ");
                 if (!titleToAdd.isEmpty())
                 {
                     newTitle += " (";
@@ -257,6 +288,7 @@ QCoro::Task<void> FillerTitle::fill(
                     newTitle += ")";
                 }
                 Q_ASSERT(!newTitle.contains(", ="));
+                Q_ASSERT(!newTitle.contains(", )"));
                 sku_fieldId_toValues[sku][fieldIdTo] = newTitle;
             }
             else

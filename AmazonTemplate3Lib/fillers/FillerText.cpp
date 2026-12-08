@@ -58,9 +58,125 @@ const QHash<QString, int> FillerText::FIELD_ID_MAX_CHAR
     {"color#1.value", 40}
     , {"item_type_name#1.value", 40}
     , {"fabric_type#1.value", 100}
+    , {"product_description#1.value", 2000}
+    , {"product_description", 2000}
 };
 
 namespace {
+bool hasValidDescriptionHtml(const QString &valFormatted)
+{
+    static const QSet<QString> allowedTags = {
+        "p", "/p",
+        "br", "br/",
+        "b", "/b",
+        "ul", "/ul",
+        "li", "/li"
+    };
+
+    static const QRegularExpression tagRe(R"(<\s*([^>]+)\s*>)");
+    auto it = tagRe.globalMatch(valFormatted);
+    while (it.hasNext())
+    {
+        const auto m = it.next();
+        QString inside = m.captured(1).trimmed();
+
+        if (inside.isEmpty())
+        {
+            return false;
+        }
+        if (inside.startsWith("!--") || inside.startsWith("!") || inside.startsWith("?"))
+        {
+            return false;
+        }
+
+        inside = inside.toLower();
+        static const QRegularExpression reg(R"(\s+)");
+        inside.replace(reg, " ");
+
+        const QString firstToken = inside.section(' ', 0, 0);
+        QString tagToken = firstToken;
+
+        if (firstToken == "br" && inside.contains(" /"))
+        {
+            if (inside != "br /")
+            {
+                return false;
+            }
+            tagToken = "br/";
+        }
+        else if (firstToken == "br/")
+        {
+            // ok
+        }
+        else if (inside.contains(' '))
+        {
+            return false;
+        }
+
+        if (!allowedTags.contains(tagToken))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+QString extractOversizedValidDescription(const QString &fieldIdTo, const QString &reply)
+{
+    if (!fieldIdTo.contains("description", Qt::CaseInsensitive)
+            || !FillerText::FIELD_ID_MAX_CHAR.contains(fieldIdTo))
+    {
+        return {};
+    }
+    QJsonParseError error;
+    const auto json = QJsonDocument::fromJson(reply.toUtf8(), &error);
+    if (error.error != QJsonParseError::NoError || !json.isObject())
+    {
+        return {};
+    }
+    const auto obj = json.object();
+    if (!obj.contains("value") || !obj["value"].isString())
+    {
+        return {};
+    }
+    const QString val = obj["value"].toString().trimmed();
+    if (val.size() <= FillerText::FIELD_ID_MAX_CHAR[fieldIdTo])
+    {
+        return {};
+    }
+    if (!hasValidDescriptionHtml(val))
+    {
+        return {};
+    }
+    return val;
+}
+
+QString buildShortenDescriptionPrompt(
+        const QString &langCodeTo
+        , const QString &productTypeTo
+        , const QString &fieldIdTo
+        , const QString &oversizedText
+        , int maxChars)
+{
+    const int targetChars = qMax(200, maxChars - 150);
+    return QString(
+               "The following Amazon product description in language '%1' (Product Type: %2, Field: %3) "
+               "is %4 characters long, which exceeds Amazon's hard limit of %5 characters.\n"
+               "Shorten it to strictly under %6 characters (and never more than %5 characters) while "
+               "keeping the same language, tone, and all key verifiable product facts.\n"
+               "Simple HTML is allowed ONLY with these tags: <p>, <br>, <b>, <ul>, <li>. "
+               "Do NOT use any other tags or any HTML attributes (no class/style/id, no inline CSS).\n"
+               "Description to shorten:\n\"%7\"\n"
+               "Output ONLY a JSON object with the key \"value\" containing the shortened HTML description.")
+            .arg(langCodeTo,
+                 productTypeTo,
+                 fieldIdTo,
+                 QString::number(oversizedText.size()),
+                 QString::number(maxChars),
+                 QString::number(targetChars),
+                 oversizedText);
+}
+
 QString buildRetryValidationReminder(const QString &fieldIdTo, bool forbidParentheses)
 {
     QString reminder = "\nIMPORTANT: Your previous reply failed validation. Reply ONLY with a valid JSON object {\"value\": \"...\"} containing a non-empty string";
@@ -115,71 +231,9 @@ bool FillerText::parseAndValidate(const QString &fieldIdTo, const QString &reply
     valFormatted[0] = valFormatted[0].toUpper();
     if (fieldIdTo.contains("description", Qt::CaseInsensitive))
     {
-        static const QSet<QString> allowedTags = {
-            "p", "/p",
-            "br", "br/",
-            "b", "/b",
-            "ul", "/ul",
-            "li", "/li"
-        };
-
-        // Find all tags like <...>
-        static const QRegularExpression tagRe(R"(<\s*([^>]+)\s*>)");
-        auto it = tagRe.globalMatch(valFormatted);
-        while (it.hasNext())
+        if (!hasValidDescriptionHtml(valFormatted))
         {
-            const auto m = it.next();
-            QString inside = m.captured(1).trimmed();
-
-            if (inside.isEmpty())
-            {
-                return false;
-            }
-
-            // Reject comments/doctype/etc.
-            if (inside.startsWith("!--") || inside.startsWith("!") || inside.startsWith("?"))
-            {
-                return false;
-            }
-
-            // Normalize: lowercase, collapse whitespace
-            inside = inside.toLower();
-            static const QRegularExpression reg(R"(\s+)");
-            inside.replace(reg, " ");
-
-            // Reject attributes: anything beyond the bare tag token (except self-closing br/)
-            // Example: "p class=x" -> reject, "br /" -> normalize to "br/"
-            const QString firstToken = inside.section(' ', 0, 0);
-            QString tagToken = firstToken;
-
-            // Handle "<br />" variants:
-            // inside could be "br /" (after whitespace collapse), or "br/" already
-            if (firstToken == "br" && inside.contains(" /"))
-            {
-                // only allow exactly "br /" (no other tokens)
-                if (inside != "br /")
-                {
-                    return false;
-                }
-                tagToken = "br/";
-            }
-            else if (firstToken == "br/" )
-            {
-                // ok
-            }
-            else
-            {
-                // If there is any space, it indicates attributes or extra tokens -> reject
-                if (inside.contains(' '))
-                {
-                    return false;
-                }
-            }
-
-            if (!allowedTags.contains(tagToken))
-            {
-                return false;
-            }
+            return false;
         }
     }
     else
@@ -250,9 +304,13 @@ QCoro::Task<void> FillerText::fill(
             if (fieldId_fromValues.contains(fieldIdFrom) && !fieldId_fromValues[fieldIdFrom].isEmpty())
             {
                 const auto &curValue = it.value()[fieldIdFrom];
-                sku_fieldId_toValues[sku][fieldIdTo] = curValue;
-                recordAllMarketplace(
-                            templateFiller, marketplaceTo, fieldIdTo, sku_fieldId_toValueslangCommon[sku], curValue);
+                if (!FIELD_ID_MAX_CHAR.contains(fieldIdTo)
+                        || curValue.size() <= FIELD_ID_MAX_CHAR[fieldIdTo])
+                {
+                    sku_fieldId_toValues[sku][fieldIdTo] = curValue;
+                    recordAllMarketplace(
+                                templateFiller, marketplaceTo, fieldIdTo, sku_fieldId_toValueslangCommon[sku], curValue);
+                }
             }
         }
     }
@@ -333,10 +391,15 @@ QCoro::Task<void> FillerText::fill(
                 const QString cachedReply = templateFiller->findAiReplyForLanguage(
                             settingsFileName, valueId, marketplaceTo, countryCodeTo, langCodeTo);
                 bool validAiValue = false;
+                QString oversizedDescriptionSeed;
                 if (!cachedReply.isEmpty())
                 {
                     QString val;
                     validAiValue = parseAndValidate(cachedReply, val);
+                    if (!validAiValue)
+                    {
+                        oversizedDescriptionSeed = extractOversizedValidDescription(fieldIdTo, cachedReply);
+                    }
                 }
 
                 if (!validAiValue)
@@ -349,6 +412,14 @@ QCoro::Task<void> FillerText::fill(
                     {
                         valueFrom = sku_fieldId_fromValues[sku][fieldIdFrom];
                     }
+                    if (oversizedDescriptionSeed.isEmpty()
+                            && langCodeFrom == langCodeTo
+                            && fieldIdTo.contains("description", Qt::CaseInsensitive)
+                            && FIELD_ID_MAX_CHAR.contains(fieldIdTo)
+                            && valueFrom.size() > FIELD_ID_MAX_CHAR[fieldIdTo])
+                    {
+                        oversizedDescriptionSeed = valueFrom;
+                    }
 
                     QMap<QString, QString> valuesForAi = sku_attribute_valuesForAi[sku];
 
@@ -359,6 +430,8 @@ QCoro::Task<void> FillerText::fill(
                         const QString vid = valueId;
                         const QString valFrom = valueFrom;
                         const QMap<QString, QString> valsForAi = valuesForAi;
+                        auto lastOversizedDesc = QSharedPointer<QString>::create(oversizedDescriptionSeed);
+                        const int descMaxChars = FIELD_ID_MAX_CHAR.value(fieldIdTo, 2000);
 
                         const auto apply = [vid, &fieldId_gptReplies](const QString &reply, const QString &valFormatted)
                         {
@@ -368,7 +441,7 @@ QCoro::Task<void> FillerText::fill(
 
                         QList<QSharedPointer<OpenAi2::StepMultipleAsk>> steps;
 
-                        if (!valFrom.isEmpty())
+                        if (!valFrom.isEmpty() && lastOversizedDesc->isEmpty())
                         {
                             QString prompt = "Translate the following text from " + langCodeFrom + " to "
                                     + langCodeTo + ".\n"
@@ -402,7 +475,17 @@ QCoro::Task<void> FillerText::fill(
                             const bool isDescTranslation = fieldIdTo.contains("description", Qt::CaseInsensitive);
                             step->complexity = isDescTranslation ? OpenAi2::Complexity::Hard : OpenAi2::Complexity::Simple;
                             qDebug() << "\n--\nFillerText getPrompt WITH valueFrom:" << prompt;
-                            step->getPrompt = [prompt, fieldIdTo](int attempt) {
+                            step->getPrompt = [prompt, fieldIdTo, langCodeTo, productTypeTo, lastOversizedDesc, descMaxChars](int attempt) {
+                                if (!lastOversizedDesc->isEmpty())
+                                {
+                                    QString shortenPrompt = buildShortenDescriptionPrompt(
+                                                langCodeTo, productTypeTo, fieldIdTo, *lastOversizedDesc, descMaxChars);
+                                    if (attempt > 0)
+                                    {
+                                        shortenPrompt += buildRetryValidationReminder(fieldIdTo, false);
+                                    }
+                                    return shortenPrompt;
+                                }
                                 if (attempt <= 0)
                                 {
                                     return prompt;
@@ -411,10 +494,19 @@ QCoro::Task<void> FillerText::fill(
                             };
                             step->maxRetries = 5;
                             step->neededReplies = 1;
-                            step->validate = [parseAndValidate](const QString &reply, const QString &)
+                            step->validate = [parseAndValidate, fieldIdTo, lastOversizedDesc](const QString &reply, const QString &)
                             {
                                 QString val;
-                                return parseAndValidate(reply, val);
+                                if (parseAndValidate(reply, val))
+                                {
+                                    return true;
+                                }
+                                const QString oversized = extractOversizedValidDescription(fieldIdTo, reply);
+                                if (!oversized.isEmpty())
+                                {
+                                    *lastOversizedDesc = oversized;
+                                }
+                                return false;
                             };
                             step->chooseBest = [](const QList<QString> &replies) -> QString
                             {
@@ -474,7 +566,17 @@ QCoro::Task<void> FillerText::fill(
                             prompt += "\nOutput ONLY a JSON object with the key \"value\" containing the generated text.";
 
                             qDebug() << "\n--\nFillerText getPrompt NO valueFrom:" << prompt;
-                            step->getPrompt = [prompt, fieldIdTo, isDescription](int attempt) {
+                            step->getPrompt = [prompt, fieldIdTo, isDescription, langCodeTo, productTypeTo, lastOversizedDesc, descMaxChars](int attempt) {
+                                if (!lastOversizedDesc->isEmpty())
+                                {
+                                    QString shortenPrompt = buildShortenDescriptionPrompt(
+                                                langCodeTo, productTypeTo, fieldIdTo, *lastOversizedDesc, descMaxChars);
+                                    if (attempt > 0)
+                                    {
+                                        shortenPrompt += buildRetryValidationReminder(fieldIdTo, false);
+                                    }
+                                    return shortenPrompt;
+                                }
                                 if (attempt <= 0)
                                 {
                                     return prompt;
@@ -484,12 +586,22 @@ QCoro::Task<void> FillerText::fill(
                             step->maxRetries = isDescription ? 8 : 5;
                             // In CLI mode (already routed to Hard CLI for descriptions), 1 validated
                             // reply avoids doubling generation latency while OpenAI API keeps 2.
-                            step->neededReplies = OpenAi2::instance()->hasCustomTransport() ? 1 : 2;
+                            // Shortening an already-drafted oversized description also only needs 1 reply.
+                            step->neededReplies = (!lastOversizedDesc->isEmpty() || OpenAi2::instance()->hasCustomTransport()) ? 1 : 2;
                             step->complexity = isDescription ? OpenAi2::Complexity::Hard : OpenAi2::Complexity::Simple;
-                            step->validate = [parseAndValidate](const QString &reply, const QString &)
+                            step->validate = [parseAndValidate, fieldIdTo, lastOversizedDesc](const QString &reply, const QString &)
                             {
                                 QString val;
-                                return parseAndValidate(reply, val);
+                                if (parseAndValidate(reply, val))
+                                {
+                                    return true;
+                                }
+                                const QString oversized = extractOversizedValidDescription(fieldIdTo, reply);
+                                if (!oversized.isEmpty())
+                                {
+                                    *lastOversizedDesc = oversized;
+                                }
+                                return false;
                             };
                             step->chooseBest = [isDescription](const QStringList &replies) -> QString
                             {
