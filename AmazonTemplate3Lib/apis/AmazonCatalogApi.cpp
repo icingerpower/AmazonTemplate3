@@ -146,7 +146,7 @@ AmazonCatalogApi::AmazonCatalogApi(const QString& lwaClientId,
     , m_sellerIdEu(sellerIdEu)
     , m_sellerIdNa(sellerIdNa)
     , m_sellerIdJp(sellerIdJp)
-    , m_imgbbApiKey(imgbbApiKey)
+    , m_imageHostConfig(ImageHostConfig::fromImgbbKey(imgbbApiKey))
 {
 }
 
@@ -4067,8 +4067,9 @@ QCoro::Task<void> AmazonCatalogApi::patchListingImage(QString marketplaceId,
         co_return;
     }
 
-    if (m_imgbbApiKey.isEmpty()) {
-        m_lastError = QStringLiteral("No ImgBB API key configured — cannot host listing image");
+    if (!m_imageHostConfig.isConfigured()) {
+        m_lastError = QStringLiteral("No image hosting configured (%1) — cannot host listing image")
+                          .arg(m_imageHostConfig.providerDisplayName());
         qWarning() << "AmazonCatalogApi:" << m_lastError;
         co_return;
     }
@@ -4080,57 +4081,27 @@ QCoro::Task<void> AmazonCatalogApi::patchListingImage(QString marketplaceId,
     QString token;
 
     // ---------------------------------------------------------------
-    // Step 1: upload the JPEG to imgbb.com to obtain a public URL
+    // Step 1: upload the JPEG to the configured image host (FTP/icinger.fr or ImgBB)
     // ---------------------------------------------------------------
-    QUrl imgbbUrl(QStringLiteral("https://api.imgbb.com/1/upload"));
+    QString publicUrl;
+    QString uploadErr;
     {
-        QUrlQuery imgbbQuery;
-        imgbbQuery.addQueryItem(QStringLiteral("key"), m_imgbbApiKey);
-        imgbbUrl.setQuery(imgbbQuery);
+        ImageHostUploader uploader(m_imageHostConfig);
+        uploader.setNetworkAccessManager(_nam());
+        qDebug() << "AmazonCatalogApi: uploading listing image via"
+                 << m_imageHostConfig.providerDisplayName()
+                 << "(" << jpegData.size() << "bytes JPEG)";
+        co_await uploader.uploadBytes(jpegData,
+                                      QStringLiteral("%1_img.jpg").arg(sku),
+                                      &publicUrl, &uploadErr);
     }
-
-    // imgbb expects the base64-encoded image in the `image` form field of an
-    // application/x-www-form-urlencoded body. The base64 bytes must themselves
-    // be percent-encoded so that '+' / '/' / '=' survive the form decoder.
-    const QByteArray imgbbBody =
-        QByteArray("image=")
-        + QUrl::toPercentEncoding(QString::fromLatin1(jpegData.toBase64()));
-
-    QNetworkRequest imgbbReq(imgbbUrl);
-    imgbbReq.setHeader(QNetworkRequest::ContentTypeHeader,
-                       "application/x-www-form-urlencoded");
-    imgbbReq.setRawHeader("accept", "application/json");
-
-    qDebug() << "AmazonCatalogApi: POST imgbb upload (" << jpegData.size()
-             << "bytes JPEG,"      << imgbbBody.size() << "bytes form body)";
-    QNetworkReply* imgbbReply = _nam()->post(imgbbReq, imgbbBody);
-    co_await qCoro(imgbbReply).waitForFinished();
-
-    const QByteArray imgbbData = imgbbReply->readAll();
-    const int imgbbStatus = imgbbReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QNetworkReply::NetworkError imgbbError = imgbbReply->error();
-    imgbbReply->deleteLater();
-
-    qDebug() << "AmazonCatalogApi: imgbb HTTP" << imgbbStatus
-             << "response:" << QString::fromUtf8(imgbbData.left(300));
-
-    if (imgbbStatus != 200 || imgbbError != QNetworkReply::NoError) {
-        m_lastError = QStringLiteral("imgbb upload HTTP %1 for SKU %2: %3")
-                          .arg(imgbbStatus).arg(sku, QString::fromUtf8(imgbbData.left(300)));
-        qWarning() << "AmazonCatalogApi:" << m_lastError;
-        co_return;
-    }
-
-    const QJsonObject imgbbDoc = QJsonDocument::fromJson(imgbbData).object();
-    const QJsonObject imgbbDataObj = imgbbDoc.value(QStringLiteral("data")).toObject();
-    const QString publicUrl = imgbbDataObj.value(QStringLiteral("url")).toString();
     if (publicUrl.isEmpty()) {
-        m_lastError = QStringLiteral("imgbb upload succeeded but no data.url in response for SKU %1: %2")
-                          .arg(sku, QString::fromUtf8(imgbbData.left(300)));
+        m_lastError = QStringLiteral("Image upload (%1) failed for SKU %2: %3")
+                          .arg(m_imageHostConfig.providerDisplayName(), sku, uploadErr);
         qWarning() << "AmazonCatalogApi:" << m_lastError;
         co_return;
     }
-    qDebug() << "AmazonCatalogApi: imgbb public URL =" << publicUrl;
+    qDebug() << "AmazonCatalogApi: hosted image public URL =" << publicUrl;
 
     // ---------------------------------------------------------------
     // Step 2: detect the target image slot (only if caller didn't pin one).
@@ -4323,8 +4294,9 @@ QCoro::Task<void> AmazonCatalogApi::patchListingMainImage(QString marketplaceId,
         co_return;
     }
 
-    if (m_imgbbApiKey.isEmpty()) {
-        m_lastError = QStringLiteral("No ImgBB API key configured — cannot host main product image");
+    if (!m_imageHostConfig.isConfigured()) {
+        m_lastError = QStringLiteral("No image hosting configured (%1) — cannot host main product image")
+                          .arg(m_imageHostConfig.providerDisplayName());
         qWarning() << "AmazonCatalogApi:" << m_lastError;
         co_return;
     }
@@ -4333,54 +4305,27 @@ QCoro::Task<void> AmazonCatalogApi::patchListingMainImage(QString marketplaceId,
     QString token;
 
     // ---------------------------------------------------------------
-    // Step 1: upload JPEG to imgBB to obtain a public URL
+    // Step 1: upload JPEG to the configured image host (FTP/icinger.fr or ImgBB)
     // ---------------------------------------------------------------
-    QUrl imgbbUrl(QStringLiteral("https://api.imgbb.com/1/upload"));
+    QString publicUrl;
+    QString uploadErr;
     {
-        QUrlQuery imgbbQuery;
-        imgbbQuery.addQueryItem(QStringLiteral("key"), m_imgbbApiKey);
-        imgbbUrl.setQuery(imgbbQuery);
+        ImageHostUploader uploader(m_imageHostConfig);
+        uploader.setNetworkAccessManager(_nam());
+        qDebug() << "AmazonCatalogApi: uploading main image via"
+                 << m_imageHostConfig.providerDisplayName()
+                 << "(" << jpegData.size() << "bytes JPEG)";
+        co_await uploader.uploadBytes(jpegData,
+                                      QStringLiteral("%1_main.jpg").arg(sku),
+                                      &publicUrl, &uploadErr);
     }
-
-    const QByteArray imgbbBody =
-        QByteArray("image=")
-        + QUrl::toPercentEncoding(QString::fromLatin1(jpegData.toBase64()));
-
-    QNetworkRequest imgbbReq(imgbbUrl);
-    imgbbReq.setHeader(QNetworkRequest::ContentTypeHeader,
-                       "application/x-www-form-urlencoded");
-    imgbbReq.setRawHeader("accept", "application/json");
-
-    qDebug() << "AmazonCatalogApi: POST imgbb upload (main, " << jpegData.size()
-             << "bytes JPEG,"      << imgbbBody.size() << "bytes form body)";
-    QNetworkReply* imgbbReply = _nam()->post(imgbbReq, imgbbBody);
-    co_await qCoro(imgbbReply).waitForFinished();
-
-    const QByteArray imgbbData = imgbbReply->readAll();
-    const int imgbbStatus = imgbbReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-    const QNetworkReply::NetworkError imgbbError = imgbbReply->error();
-    imgbbReply->deleteLater();
-
-    qDebug() << "AmazonCatalogApi: imgbb (main) HTTP" << imgbbStatus
-             << "response:" << QString::fromUtf8(imgbbData.left(300));
-
-    if (imgbbStatus != 200 || imgbbError != QNetworkReply::NoError) {
-        m_lastError = QStringLiteral("imgbb upload HTTP %1 for SKU %2: %3")
-                          .arg(imgbbStatus).arg(sku, QString::fromUtf8(imgbbData.left(300)));
-        qWarning() << "AmazonCatalogApi:" << m_lastError;
-        co_return;
-    }
-
-    const QJsonObject imgbbDoc = QJsonDocument::fromJson(imgbbData).object();
-    const QJsonObject imgbbDataObj = imgbbDoc.value(QStringLiteral("data")).toObject();
-    const QString publicUrl = imgbbDataObj.value(QStringLiteral("url")).toString();
     if (publicUrl.isEmpty()) {
-        m_lastError = QStringLiteral("imgbb upload succeeded but no data.url in response for SKU %1: %2")
-                          .arg(sku, QString::fromUtf8(imgbbData.left(300)));
+        m_lastError = QStringLiteral("Main image upload (%1) failed for SKU %2: %3")
+                          .arg(m_imageHostConfig.providerDisplayName(), sku, uploadErr);
         qWarning() << "AmazonCatalogApi:" << m_lastError;
         co_return;
     }
-    qDebug() << "AmazonCatalogApi: imgbb (main) public URL =" << publicUrl;
+    qDebug() << "AmazonCatalogApi: hosted main image public URL =" << publicUrl;
 
     // ---------------------------------------------------------------
     // Step 2: PATCH main_product_image_locator with the public URL

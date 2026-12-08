@@ -426,22 +426,221 @@
        <item>
         <widget class="QGroupBox" name="groupBoxImgbb">
          <property name="title">
-          <string>ImgBB Image Hosting</string>
+          <string>Image Hosting (Temu &amp; Amazon)</string>
          </property>
-         <layout class="QFormLayout" name="formLayoutImgbb">
-          <item row="0" column="0">
-           <widget class="QLabel" name="labelImgbbApiKey">
-            <property name="text">
-             <string>API Key</string>
-            </property>
+         <layout class="QVBoxLayout" name="verticalLayoutImageHosting">
+          <item>
+           <layout class="QFormLayout" name="formLayoutImageHostProvider">
+            <item row="0" column="0">
+             <widget class="QLabel" name="labelImageHostProvider">
+              <property name="text">
+               <string>Provider</string>
+              </property>
+             </widget>
+            </item>
+            <item row="0" column="1">
+             <widget class="QComboBox" name="comboBoxImageHostProvider"/>
+            </item>
+           </layout>
+          </item>
+          <item>
+           <widget class="QWidget" name="widgetImageHostFtp" native="true">
+            <layout class="QFormLayout" name="formLayoutImageHostFtp">
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item row="0" column="0">
+              <widget class="QLabel" name="labelImageHostFtpHost">
+               <property name="text">
+                <string>FTP Host</string>
+               </property>
+              </widget>
+             </item>
+             <item row="0" column="1">
+              <widget class="QLineEdit" name="lineEditImageHostFtpHost">
+               <property name="placeholderText">
+                <string>ftp.icinger.fr</string>
+               </property>
+              </widget>
+             </item>
+             <item row="1" column="0">
+              <widget class="QLabel" name="labelImageHostFtpPort">
+               <property name="text">
+                <string>Port / Security</string>
+               </property>
+              </widget>
+             </item>
+             <item row="1" column="1">
+              <layout class="QHBoxLayout" name="horizontalLayoutImageHostFtpPortTls">
+               <item>
+                <widget class="QSpinBox" name="spinBoxImageHostFtpPort">
+                 <property name="minimum">
+                  <number>1</number>
+                 </property>
+                 <property name="maximum">
+                  <number>65535</number>
+                 </property>
+                 <property name="value">
+                  <number>21</number>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QComboBox" name="comboBoxImageHostFtpTls"/>
+               </item>
+               <item>
+                <widget class="QCheckBox" name="checkBoxImageHostFtpInsecureTls">
+                 <property name="text">
+                  <string>Allow shared-host TLS cert</string>
+                 </property>
+                 <property name="toolTip">
+                  <string>Skip TLS certificate hostname check (curl --insecure). Needed on shared hosting where the FTP cert matches the hosting provider domain (e.g. *.inmotionhosting.com) instead of your custom domain.</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
+             </item>
+             <item row="2" column="0">
+              <widget class="QLabel" name="labelImageHostFtpUser">
+               <property name="text">
+                <string>Username</string>
+               </property>
+              </widget>
+             </item>
+             <item row="2" column="1">
+              <widget class="QLineEdit" name="lineEditImageHostFtpUser"/>
+             </item>
+             <item row="3" column="0">
+              <widget class="QLabel" name="labelImageHostFtpPassword">
+               <property name="text">
+                <string>Password</string>
+               </property>
+              </widget>
+             </item>
+             <item row="3" column="1">
+              <widget class="QLineEdit" name="lineEditImageHostFtpPassword">
+               <property name="echoMode">
+                <enum>QLineEdit::EchoMode::Password</enum>
+               </property>
+              </widget>
+             </item>
+             <item row="4" column="0">
+              <widget class="QLabel" name="labelImageHostFtpRemoteDir">
+               <property name="text">
+                <string>Remote Directory</string>
+               </property>
+              </widget>
+             </item>
+             <item row="4" column="1">
+              <widget class="QLineEdit" name="lineEditImageHostFtpRemoteDir">
+               <property name="placeholderText">
+                <string>cedricteam/images/tmp</string>
+               </property>
+               <property name="toolTip">
+                <string>FTP directory relative to your FTP login root (prefix with // for an absolute filesystem path). Created automatically if missing.</string>
+               </property>
+              </widget>
+             </item>
+             <item row="5" column="0">
+              <widget class="QLabel" name="labelImageHostFtpPublicUrl">
+               <property name="text">
+                <string>Public Base URL</string>
+               </property>
+              </widget>
+             </item>
+             <item row="5" column="1">
+              <widget class="QLineEdit" name="lineEditImageHostFtpPublicUrl">
+               <property name="placeholderText">
+                <string>https://icinger.fr/cedricteam/images/tmp/</string>
+               </property>
+               <property name="toolTip">
+                <string>Public HTTPS URL corresponding to Remote Directory. Uploaded filenames are appended here.</string>
+               </property>
+              </widget>
+             </item>
+            </layout>
            </widget>
           </item>
-          <item row="0" column="1">
-           <widget class="QLineEdit" name="lineEditImgbbApiKey">
-            <property name="echoMode">
-             <enum>QLineEdit::EchoMode::Password</enum>
-            </property>
+          <item>
+           <widget class="QWidget" name="widgetImageHostImgbb" native="true">
+            <layout class="QFormLayout" name="formLayoutImgbb">
+             <property name="leftMargin">
+              <number>0</number>
+             </property>
+             <property name="topMargin">
+              <number>0</number>
+             </property>
+             <property name="rightMargin">
+              <number>0</number>
+             </property>
+             <property name="bottomMargin">
+              <number>0</number>
+             </property>
+             <item row="0" column="0">
+              <widget class="QLabel" name="labelImgbbApiKey">
+               <property name="text">
+                <string>ImgBB API Key</string>
+               </property>
+              </widget>
+             </item>
+             <item row="0" column="1">
+              <widget class="QLineEdit" name="lineEditImgbbApiKey">
+               <property name="echoMode">
+                <enum>QLineEdit::EchoMode::Password</enum>
+               </property>
+              </widget>
+             </item>
+            </layout>
            </widget>
+          </item>
+          <item>
+           <layout class="QHBoxLayout" name="horizontalLayoutImageHostTest">
+            <item>
+             <widget class="QPushButton" name="buttonTestImageHost">
+              <property name="text">
+               <string>Test Upload</string>
+              </property>
+              <property name="toolTip">
+               <string>Uploads a 1x1 test PNG and verifies that the resulting public HTTPS URL returns HTTP 200.</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QLabel" name="labelTestImageHostStatus">
+              <property name="text">
+               <string/>
+              </property>
+              <property name="wordWrap">
+               <bool>true</bool>
+              </property>
+              <property name="textInteractionFlags">
+               <set>Qt::TextInteractionFlag::TextSelectableByMouse</set>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <spacer name="horizontalSpacerImageHostTest">
+              <property name="orientation">
+               <enum>Qt::Orientation::Horizontal</enum>
+              </property>
+              <property name="sizeHint" stdset="0">
+               <size>
+                <width>40</width>
+                <height>20</height>
+               </size>
+              </property>
+             </spacer>
+            </item>
+           </layout>
           </item>
          </layout>
         </widget>

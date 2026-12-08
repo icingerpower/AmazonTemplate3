@@ -18,10 +18,19 @@ const QString SettingsTable::KEY_JP_LWA_REFRESH_TOKEN = "AmazonApi/jp/lwaRefresh
 const QString SettingsTable::KEY_EU_SELLER_ID         = "AmazonApi/eu/sellerId";
 const QString SettingsTable::KEY_NA_SELLER_ID         = "AmazonApi/na/sellerId";
 const QString SettingsTable::KEY_JP_SELLER_ID         = "AmazonApi/jp/sellerId";
-const QString SettingsTable::KEY_IMGBB_API_KEY        = "Imgbb/apiKey";
+const QString SettingsTable::KEY_IMGBB_API_KEY            = "Imgbb/apiKey";
+const QString SettingsTable::KEY_IMAGE_HOST_PROVIDER      = "ImageHost/provider";
+const QString SettingsTable::KEY_IMAGE_HOST_FTP_HOST      = "ImageHost/ftpHost";
+const QString SettingsTable::KEY_IMAGE_HOST_FTP_PORT      = "ImageHost/ftpPort";
+const QString SettingsTable::KEY_IMAGE_HOST_FTP_TLS_MODE     = "ImageHost/ftpTlsMode";
+const QString SettingsTable::KEY_IMAGE_HOST_FTP_INSECURE_TLS = "ImageHost/ftpAllowInsecureTls";
+const QString SettingsTable::KEY_IMAGE_HOST_FTP_USER         = "ImageHost/ftpUser";
+const QString SettingsTable::KEY_IMAGE_HOST_FTP_PASSWORD  = "ImageHost/ftpPassword";
+const QString SettingsTable::KEY_IMAGE_HOST_FTP_REMOTE_DIR = "ImageHost/ftpRemoteDir";
+const QString SettingsTable::KEY_IMAGE_HOST_FTP_PUBLIC_URL = "ImageHost/ftpPublicBaseUrl";
 
-const QString SettingsTable::KEY_TEMU_APP_KEY          = "TemuApi/appKey";
-const QString SettingsTable::KEY_TEMU_APP_SECRET       = "TemuApi/appSecret";
+const QString SettingsTable::KEY_TEMU_APP_KEY             = "TemuApi/appKey";
+const QString SettingsTable::KEY_TEMU_APP_SECRET          = "TemuApi/appSecret";
 
 const QList<SettingsTable::Entry> SettingsTable::ENTRIES = {
     {"OpenAI API Key",        KEY_OPENAI_API_KEY,        true},
@@ -33,9 +42,18 @@ const QList<SettingsTable::Entry> SettingsTable::ENTRIES = {
     {"Europe – Seller ID",    KEY_EU_SELLER_ID,          false},
     {"N. America – Seller ID",KEY_NA_SELLER_ID,          false},
     {"Japan – Seller ID",     KEY_JP_SELLER_ID,          false},
-    {"ImgBB API Key",          KEY_IMGBB_API_KEY,         true},
-    {"Temu App Key",           KEY_TEMU_APP_KEY,          true},
-    {"Temu App Secret",        KEY_TEMU_APP_SECRET,       true},
+    {"ImgBB API Key",              KEY_IMGBB_API_KEY,             true},
+    {"Image Host Provider",        KEY_IMAGE_HOST_PROVIDER,       false},
+    {"Image Host FTP Host",        KEY_IMAGE_HOST_FTP_HOST,       false},
+    {"Image Host FTP Port",        KEY_IMAGE_HOST_FTP_PORT,       false},
+    {"Image Host FTP TLS Mode",       KEY_IMAGE_HOST_FTP_TLS_MODE,     false},
+    {"Image Host FTP Insecure TLS",   KEY_IMAGE_HOST_FTP_INSECURE_TLS, false},
+    {"Image Host FTP User",           KEY_IMAGE_HOST_FTP_USER,         false},
+    {"Image Host FTP Password",    KEY_IMAGE_HOST_FTP_PASSWORD,   true},
+    {"Image Host FTP Remote Dir",  KEY_IMAGE_HOST_FTP_REMOTE_DIR, false},
+    {"Image Host Public Base URL", KEY_IMAGE_HOST_FTP_PUBLIC_URL, false},
+    {"Temu App Key",               KEY_TEMU_APP_KEY,              true},
+    {"Temu App Secret",            KEY_TEMU_APP_SECRET,           true},
 };
 
 SettingsTable::SettingsTable(QObject *parent)
@@ -95,6 +113,7 @@ void SettingsTable::setValue(const QString &key, const QString &value)
     } else {
         s->setValue(key, value);
     }
+    s->sync();
 
     for (int row = 0; row < ENTRIES.size(); ++row) {
         if (ENTRIES[row].key == key) {
@@ -103,6 +122,34 @@ void SettingsTable::setValue(const QString &key, const QString &value)
             break;
         }
     }
+}
+
+ImageHostConfig SettingsTable::imageHostConfig() const
+{
+    ImageHostConfig cfg;
+    cfg.imgbbApiKey      = value(KEY_IMGBB_API_KEY).trimmed();
+    cfg.ftpHost          = value(KEY_IMAGE_HOST_FTP_HOST).trimmed();
+    bool portOk = false;
+    const int parsedPort = value(KEY_IMAGE_HOST_FTP_PORT, QStringLiteral("21")).toInt(&portOk);
+    cfg.ftpPort          = (portOk && parsedPort > 0 && parsedPort <= 65535) ? parsedPort : 21;
+    cfg.ftpTlsMode          = ImageHostConfig::tlsModeFromString(
+                                  value(KEY_IMAGE_HOST_FTP_TLS_MODE, QStringLiteral("explicit")));
+    cfg.ftpAllowInsecureTls = value(KEY_IMAGE_HOST_FTP_INSECURE_TLS, QStringLiteral("true"))
+                                  .compare(QLatin1String("false"), Qt::CaseInsensitive) != 0;
+    cfg.ftpUser             = value(KEY_IMAGE_HOST_FTP_USER).trimmed();
+    cfg.ftpPassword      = value(KEY_IMAGE_HOST_FTP_PASSWORD);
+    cfg.ftpRemoteDir     = value(KEY_IMAGE_HOST_FTP_REMOTE_DIR).trimmed();
+    cfg.ftpPublicBaseUrl = value(KEY_IMAGE_HOST_FTP_PUBLIC_URL).trimmed();
+
+    const QString providerStr = value(KEY_IMAGE_HOST_PROVIDER).trimmed();
+    if (!providerStr.isEmpty()) {
+        cfg.provider = ImageHostConfig::providerFromString(providerStr);
+    } else if (!cfg.ftpHost.isEmpty() && !cfg.ftpPublicBaseUrl.isEmpty()) {
+        cfg.provider = ImageHostConfig::Provider::Ftp;
+    } else {
+        cfg.provider = ImageHostConfig::Provider::ImgBB;
+    }
+    return cfg;
 }
 
 int SettingsTable::rowCount(const QModelIndex &parent) const

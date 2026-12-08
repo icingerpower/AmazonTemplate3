@@ -278,4 +278,18 @@ target_link_libraries(GenTemplateCliTests PRIVATE AmazonTemplate3Lib_Tests Qt6::
 add_test(NAME GenTemplateCliTests COMMAND GenTemplateCliTests)
 set_tests_properties(GenTemplateCliTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
 
+add_executable(ImageHostUploaderTests tst_imagehostuploader.cpp
+    ../AmazonTemplate3/SettingsTable.h
+    ../AmazonTemplate3/SettingsTable.cpp
+    ../../common/workingdirectory/WorkingDirectoryManager.h
+    ../../common/workingdirectory/WorkingDirectoryManager.cpp)
+target_include_directories(ImageHostUploaderTests PRIVATE
+    ../AmazonTemplate3
+    ../AmazonTemplate3Lib
+    ../../common)
+target_link_libraries(ImageHostUploaderTests PRIVATE AmazonTemplate3Lib_Tests Qt6::Test Qt6::Widgets Qt6::Network QCoro6::Core)
+add_test(NAME ImageHostUploaderTests COMMAND ImageHostUploaderTests)
+set_tests_properties(ImageHostUploaderTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
+
+
 

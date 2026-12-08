@@ -3,6 +3,7 @@
 
 #include <QList>
 #include <QWidget>
+#include <QCoro/QCoroTask>
 
 #include "AbstractCli.h"
 #include "TemuStoreModel.h"
@@ -24,9 +25,12 @@ private:
     Ui::PaneSettings    *ui;
     QList<AbstractCli *> m_availableClis;
     TemuStoreModel      *m_temuStoreModel = nullptr;
+    QCoro::Task<void>    m_testImageHostTask;
 
     void _connectSlots();
     void _loadSettings();
+    void _updateImageHostVisibility();
+    QCoro::Task<void> _testImageHostUpload();
 };
 
 #endif // PANESETTINGS_H

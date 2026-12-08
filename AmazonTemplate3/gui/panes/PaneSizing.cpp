@@ -130,6 +130,11 @@ PaneSizing::PaneSizing(QWidget *parent)
         s->value(SettingsTable::KEY_NA_SELLER_ID),
         s->value(SettingsTable::KEY_JP_SELLER_ID),
         s->value(SettingsTable::KEY_IMGBB_API_KEY));
+    m_api->setImageHostConfig(s->imageHostConfig());
+    connect(s, &QAbstractItemModel::dataChanged, this, [this]() {
+        if (m_api)
+            m_api->setImageHostConfig(SettingsTable::instance()->imageHostConfig());
+    });
     m_aplusApi = std::make_unique<AmazonAplusApi>(
         s->value(SettingsTable::KEY_LWA_CLIENT_ID),
         s->value(SettingsTable::KEY_LWA_CLIENT_SECRET),
@@ -420,6 +425,7 @@ void PaneSizing::_refreshApi()
         s->value(SettingsTable::KEY_NA_SELLER_ID),
         s->value(SettingsTable::KEY_JP_SELLER_ID),
         s->value(SettingsTable::KEY_IMGBB_API_KEY));
+    m_api->setImageHostConfig(s->imageHostConfig());
     m_aplusApi = std::make_unique<AmazonAplusApi>(
         s->value(SettingsTable::KEY_LWA_CLIENT_ID),
         s->value(SettingsTable::KEY_LWA_CLIENT_SECRET),
@@ -4849,10 +4855,10 @@ QCoro::Task<void> PaneSizing::onTemuCreateOrUpdate()
     }
 
     // --- Build the store picks with per-store manufacturer/GSPR mapping ---
-    auto settings = WorkingDirectoryManager::instance()->settings();
-    const QString appKey    = settings->value(SettingsTable::KEY_TEMU_APP_KEY).toString();
-    const QString appSecret = settings->value(SettingsTable::KEY_TEMU_APP_SECRET).toString();
-    const QString imgbbKey  = settings->value(SettingsTable::KEY_IMGBB_API_KEY).toString();
+    auto *st = SettingsTable::instance();
+    const QString appKey    = st->value(SettingsTable::KEY_TEMU_APP_KEY);
+    const QString appSecret = st->value(SettingsTable::KEY_TEMU_APP_SECRET);
+    const ImageHostConfig imageHostCfg = st->imageHostConfig();
 
     TemuStoreModel storeModel;
     QHash<QString, TemuStore> byKey;
@@ -4931,7 +4937,6 @@ QCoro::Task<void> PaneSizing::onTemuCreateOrUpdate()
 
     // Amazon pricing context — FR marketplace (EUR) to fetch the base price.
     DialogTemuCreateProduct::AmazonPricingCtx pricing;
-    auto *st = SettingsTable::instance();
     pricing.clientId      = st->value(SettingsTable::KEY_LWA_CLIENT_ID);
     pricing.secret        = st->value(SettingsTable::KEY_LWA_CLIENT_SECRET);
     pricing.refreshTokenEu = st->value(SettingsTable::KEY_EU_LWA_REFRESH_TOKEN);
@@ -4939,7 +4944,7 @@ QCoro::Task<void> PaneSizing::onTemuCreateOrUpdate()
     pricing.marketplaceId = QStringLiteral("A13V1IB3VIYZZH"); // Amazon France (EUR)
 
     AbstractCli *cli = ui->comboBoxCli->currentData().value<AbstractCli *>();
-    DialogTemuCreateProduct dlg(appKey, appSecret, imgbbKey, cli,
+    DialogTemuCreateProduct dlg(appKey, appSecret, imageHostCfg, cli,
                                 std::move(draft), std::move(picks), std::move(pricing), this);
     dlg.exec();
     // The dialog records temu/publishedCountries in settings.ini on success.

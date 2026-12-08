@@ -9,6 +9,7 @@
 #include <QHash>
 #include <QCoro/QCoroTask>
 
+#include "apis/ImageHostUploader.h"
 #include "apis/TemuInventoryApi.h"
 #include "AbstractCli.h"
 
@@ -107,7 +108,7 @@ public:
     };
 
     DialogTemuCreateProduct(const QString &appKey, const QString &appSecret,
-                            const QString &imgbbKey, AbstractCli *cli,
+                            const ImageHostConfig &imageHost, AbstractCli *cli,
                             Draft draft, QList<StorePick> stores,
                             AmazonPricingCtx pricing,
                             QWidget *parent = nullptr);
@@ -209,8 +210,8 @@ private:
     // navigating). Stored in the working directory.
     void _loadCatPathCache();
     void _saveCatPathCache();
-    // Local file → imgbb public URL. Empty on failure; errorOut then carries
-    // the reason (network error, HTTP status, imgbb's message — e.g. quota).
+    // Local file → hosted public URL (FTP/FTPS e.g. icinger.fr, or ImgBB).
+    // Empty on failure; errorOut then carries the reason.
     QCoro::Task<QString> _hostLocalImage(QString path, QString *errorOut = nullptr);
     const StorePick &_currentStore() const;
     // Caches the Temu CDN URL for each local image (per store) in the product
@@ -219,7 +220,8 @@ private:
     void    _saveImageUrlCache();
     QString _imageCacheKey(const QString &localPath) const;
 
-    QString      m_appKey, m_appSecret, m_imgbbKey;
+    QString         m_appKey, m_appSecret;
+    ImageHostConfig m_imageHost;
     AbstractCli *m_cli = nullptr;
     Draft        m_draft;
     QList<StorePick> m_stores;

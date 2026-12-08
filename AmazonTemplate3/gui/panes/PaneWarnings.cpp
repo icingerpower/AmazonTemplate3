@@ -400,6 +400,9 @@ AmazonCatalogApi *PaneWarnings::_catalogApi()
             st->value(SettingsTable::KEY_JP_SELLER_ID),
             st->value(SettingsTable::KEY_IMGBB_API_KEY),
             this);
+        m_catalogApi->setImageHostConfig(st->imageHostConfig());
+    } else {
+        m_catalogApi->setImageHostConfig(SettingsTable::instance()->imageHostConfig());
     }
     return m_catalogApi;
 }

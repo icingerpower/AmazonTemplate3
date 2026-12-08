@@ -198,11 +198,11 @@ int toMinorUnits(double euros) { return static_cast<int>(qRound(euros * 100.0));
 } // namespace
 
 DialogTemuCreateProduct::DialogTemuCreateProduct(
-    const QString &appKey, const QString &appSecret, const QString &imgbbKey,
+    const QString &appKey, const QString &appSecret, const ImageHostConfig &imageHost,
     AbstractCli *cli, Draft draft, QList<StorePick> stores,
     AmazonPricingCtx pricing, QWidget *parent)
     : QDialog(parent)
-    , m_appKey(appKey), m_appSecret(appSecret), m_imgbbKey(imgbbKey)
+    , m_appKey(appKey), m_appSecret(appSecret), m_imageHost(imageHost)
     , m_cli(cli), m_draft(std::move(draft)), m_stores(std::move(stores))
     , m_pricing(std::move(pricing))
 {
@@ -1487,86 +1487,15 @@ QCoro::Task<void> DialogTemuCreateProduct::_aiPickAttributes()
 QCoro::Task<QString> DialogTemuCreateProduct::_hostLocalImage(QString path, QString *errorOut)
 {
     if (errorOut) errorOut->clear();
-    if (m_imgbbKey.isEmpty() || !QFileInfo::exists(path)) {
-        if (errorOut) *errorOut = m_imgbbKey.isEmpty() ? tr("no imgbb API key configured")
-                                                       : tr("file not found");
-        co_return QString{};
-    }
-
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) {
-        if (errorOut) *errorOut = tr("cannot read file");
-        co_return QString{};
-    }
-    const QByteArray b64 = f.readAll().toBase64();
-    f.close();
-
-    QUrl url(QStringLiteral("https://api.imgbb.com/1/upload"));
-    QUrlQuery q;
-    q.addQueryItem(QStringLiteral("key"), m_imgbbKey);
-    url.setQuery(q);
-
-    QNetworkRequest req(url);
-    req.setHeader(QNetworkRequest::ContentTypeHeader,
-                  QStringLiteral("application/x-www-form-urlencoded"));
-    // A stalled upload must fail, not hang the publish forever at
-    // "Preparing images…" — 90 s is generous for a few-MB POST.
-    req.setTransferTimeout(90 * 1000);
-    const QByteArray body = "image=" + QUrl::toPercentEncoding(QString::fromLatin1(b64));
-
-    // Up to 3 attempts; a rate/quota rejection waits before retrying (imgbb
-    // rate limits are per-minute, so a pause usually clears them).
-    QString lastError;
-    for (int attempt = 1; attempt <= 3; ++attempt) {
-        auto *nam = new QNetworkAccessManager;
-        QNetworkReply *reply = nam->post(req, body);
-        co_await qCoro(reply).waitForFinished();
-        const QByteArray data = reply->readAll();
-        const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        const QString netErr = reply->error() != QNetworkReply::NoError
-            ? reply->errorString() : QString{};
-        reply->deleteLater();
-        nam->deleteLater();
-
-        const QJsonObject root = QJsonDocument::fromJson(data).object();
-        const QString hosted = root.value(QStringLiteral("data")).toObject()
-                                   .value(QStringLiteral("url")).toString();
-        if (!hosted.isEmpty())
-            co_return hosted;
-
-        // Surface imgbb's own message — this is where a quota/rate-limit
-        // rejection shows up ("Rate limit reached", "Upload limit", …).
-        QString apiMsg = root.value(QStringLiteral("error")).toObject()
-                             .value(QStringLiteral("message")).toString();
-        if (apiMsg.isEmpty())
-            apiMsg = root.value(QStringLiteral("status_txt")).toString();
-        QStringList parts;
-        if (!netErr.isEmpty())  parts << netErr;
-        if (httpStatus != 0)    parts << tr("HTTP %1").arg(httpStatus);
-        if (!apiMsg.isEmpty())  parts << apiMsg;
-        if (parts.isEmpty())    parts << tr("unparseable response: %1")
-                                             .arg(QString::fromUtf8(data.left(200)));
-        lastError = parts.join(QStringLiteral(" — "));
-
-        const bool rateLimited = httpStatus == 429
-            || apiMsg.contains(QLatin1String("rate"),  Qt::CaseInsensitive)
-            || apiMsg.contains(QLatin1String("limit"), Qt::CaseInsensitive)
-            || apiMsg.contains(QLatin1String("quota"), Qt::CaseInsensitive);
-        if (attempt == 3)
-            break;
-        if (m_logEdit)
-            m_logEdit->appendPlainText(rateLimited
-                ? tr("    imgbb limit hit (%1) — waiting 35 s then retrying (%2/3)…")
-                      .arg(lastError).arg(attempt + 1)
-                : tr("    imgbb upload failed (%1) — retrying (%2/3)…")
-                      .arg(lastError).arg(attempt + 1));
-        QTimer wait;
-        wait.setSingleShot(true);
-        wait.start(rateLimited ? 35 * 1000 : 3 * 1000);
-        co_await qCoro(&wait).waitForTimeout();
-    }
-    if (errorOut) *errorOut = lastError;
-    co_return QString{};
+    ImageHostUploader uploader(m_imageHost);
+    QString hostedUrl;
+    QPointer<QPlainTextEdit> logPtr(m_logEdit);
+    co_await uploader.uploadFile(path, &hostedUrl, errorOut,
+                                 [logPtr](const QString &msg) {
+                                     if (logPtr)
+                                         logPtr->appendPlainText(msg);
+                                 });
+    co_return hostedUrl;
 }
 
 void DialogTemuCreateProduct::_setCatBusy(bool busy)

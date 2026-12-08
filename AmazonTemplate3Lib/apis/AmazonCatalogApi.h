@@ -17,6 +17,8 @@
 
 #include <QCoro/QCoroTask>
 
+#include "ImageHostUploader.h"
+
 class QNetworkAccessManager;
 class QNetworkRequest;
 class QUrlQuery;
@@ -95,6 +97,9 @@ public:
 
     QString lastError() const { return m_lastError; }
     void    clearLastError()  { m_lastError.clear(); }
+
+    void setImageHostConfig(const ImageHostConfig &config) { m_imageHostConfig = config; }
+    const ImageHostConfig &imageHostConfig() const { return m_imageHostConfig; }
 
     // Returns the seller ID configured for the given marketplace's region.
     QString sellerIdForMarketplace(const QString& marketplaceId) const;
@@ -578,7 +583,7 @@ private:
     QString m_sellerIdEu;
     QString m_sellerIdNa;
     QString m_sellerIdJp;
-    QString m_imgbbApiKey;
+    ImageHostConfig m_imageHostConfig;
 
     // LWA access token cache — one entry per geographic region (EU / NA / JP)
     QString   m_accessTokenEu;   QDateTime m_accessTokenExpiryEu;

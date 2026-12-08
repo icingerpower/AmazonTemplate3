@@ -3,6 +3,8 @@
 
 #include <QAbstractTableModel>
 
+#include "apis/ImageHostUploader.h"
+
 class SettingsTable : public QAbstractTableModel
 {
     Q_OBJECT
@@ -22,6 +24,15 @@ public:
     static const QString KEY_JP_SELLER_ID;
 
     static const QString KEY_IMGBB_API_KEY;
+    static const QString KEY_IMAGE_HOST_PROVIDER;
+    static const QString KEY_IMAGE_HOST_FTP_HOST;
+    static const QString KEY_IMAGE_HOST_FTP_PORT;
+    static const QString KEY_IMAGE_HOST_FTP_TLS_MODE;
+    static const QString KEY_IMAGE_HOST_FTP_INSECURE_TLS;
+    static const QString KEY_IMAGE_HOST_FTP_USER;
+    static const QString KEY_IMAGE_HOST_FTP_PASSWORD;
+    static const QString KEY_IMAGE_HOST_FTP_REMOTE_DIR;
+    static const QString KEY_IMAGE_HOST_FTP_PUBLIC_URL;
 
     static const QString KEY_TEMU_APP_KEY;
     static const QString KEY_TEMU_APP_SECRET;
@@ -30,6 +41,7 @@ public:
 
     QString value(const QString &key, const QString &defaultValue = {}) const;
     void setValue(const QString &key, const QString &value);
+    ImageHostConfig imageHostConfig() const;
 
     // True if `key` is one of the credential entries (stored in the OS keychain).
     static bool isSensitiveKey(const QString &key);

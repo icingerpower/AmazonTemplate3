@@ -175,6 +175,7 @@ int main(int argc, char *argv[])
     auto catalogApi = std::make_unique<AmazonCatalogApi>(
         clientId, clientSecret, euRefresh, naRefresh, jpRefresh,
         euSeller, naSeller, jpSeller, imgbbKey);
+    catalogApi->setImageHostConfig(st->imageHostConfig());
     auto aplusApi = std::make_unique<AmazonAplusApi>(
         clientId, clientSecret, euRefresh, naRefresh, jpRefresh);
 

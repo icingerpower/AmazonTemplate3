@@ -363,6 +363,7 @@ QCoro::Task<void> DialogAttributes::_fillMissingPossibleTodoAsync()
         st->value(SettingsTable::KEY_JP_SELLER_ID),
         st->value(SettingsTable::KEY_IMGBB_API_KEY),
         this);
+    api.setImageHostConfig(st->imageHostConfig());
 
     auto *progress = new QProgressDialog(
                 tr("Fetching possible values from Amazon SP-API..."),

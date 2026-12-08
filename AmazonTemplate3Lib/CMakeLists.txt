@@ -49,6 +49,8 @@ add_library(AmazonTemplate3Lib STATIC
   apis/AmazonWarningsApi.cpp
   apis/AmazonInventoryApi.h
   apis/AmazonInventoryApi.cpp
+  apis/ImageHostUploader.h
+  apis/ImageHostUploader.cpp
   pricing/AmazonPricingRepository.h
   pricing/AmazonPricingRepository.cpp
   pricing/PricingData.h
@@ -191,6 +193,8 @@ add_library(AmazonTemplate3Lib_Tests STATIC
   apis/AmazonWarningsApi.cpp
   apis/AmazonInventoryApi.h
   apis/AmazonInventoryApi.cpp
+  apis/ImageHostUploader.h
+  apis/ImageHostUploader.cpp
   pricing/AmazonPricingRepository.h
   pricing/AmazonPricingRepository.cpp
   pricing/PricingData.h
