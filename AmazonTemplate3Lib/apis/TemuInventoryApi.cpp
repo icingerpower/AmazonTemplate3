@@ -716,6 +716,674 @@ QCoro::Task<QList<TemuInventoryApi::TemuOrder>> TemuInventoryApi::fetchUnshipped
     co_return out;
 }
 
+namespace {
+QDateTime parseTemuEpoch(qint64 raw)
+{
+    if (raw <= 0)
+        return {};
+    // 13-digit values are milliseconds; 10-digit values are seconds.
+    if (raw >= 100'000'000'000LL)
+        return QDateTime::fromMSecsSinceEpoch(raw, QTimeZone::UTC);
+    return QDateTime::fromSecsSinceEpoch(raw, QTimeZone::UTC);
+}
+
+QString extractSkuFromProductList(const QJsonArray &prodList)
+{
+    for (const QJsonValue &pv : prodList) {
+        const QJsonObject p = pv.toObject();
+        QString sku = p.value(QStringLiteral("extCode")).toString().trimmed();
+        if (sku.isEmpty()) sku = p.value(QStringLiteral("skuExtCode")).toString().trimmed();
+        if (!sku.isEmpty())
+            return sku;
+    }
+    return {};
+}
+} // namespace
+
+bool TemuInventoryApi::isRefundedAfterSales(int parentAfterSalesStatus, int afterSalesStatusGroup)
+{
+    return parentAfterSalesStatus == 5
+        || (parentAfterSalesStatus == 0 && afterSalesStatusGroup == 5);
+}
+
+bool TemuInventoryApi::isClosedNonRefundedAfterSales(int parentAfterSalesStatus, int afterSalesStatusGroup)
+{
+    return parentAfterSalesStatus == 6 || parentAfterSalesStatus == 7
+        || (parentAfterSalesStatus == 0 && (afterSalesStatusGroup == 6 || afterSalesStatusGroup == 7));
+}
+
+bool TemuInventoryApi::shouldDisplayReturnRequest(int parentAfterSalesStatus,
+                                                  int afterSalesStatusGroup,
+                                                  const QDateTime &updatedAtUtc,
+                                                  const QDateTime &createdAtUtc,
+                                                  const QDateTime &nowUtc)
+{
+    if (isClosedNonRefundedAfterSales(parentAfterSalesStatus, afterSalesStatusGroup))
+        return false;
+
+    if (isRefundedAfterSales(parentAfterSalesStatus, afterSalesStatusGroup)) {
+        const QDateTime ref = updatedAtUtc.isValid() ? updatedAtUtc : createdAtUtc;
+        if (!ref.isValid() || !nowUtc.isValid())
+            return false;
+        return ref.secsTo(nowUtc) <= qint64(kRefundedDisplayDays) * 86400LL;
+    }
+
+    return true;
+}
+
+bool TemuInventoryApi::isOrderFulfilled(int parentOrderStatus, int itemOrderStatus,
+                                        qint64 parentShippingTime, qint64 itemShippingTime)
+{
+    if (itemShippingTime > 0)
+        return true;
+    if (itemOrderStatus > 0) {
+        // Item status explicitly known: 1=PENDING, 2=UN_SHIPPING, 3=CANCELED,
+        // 4=SHIPPED, 5=RECEIPTED.
+        if (itemOrderStatus == 4 || itemOrderStatus == 5)
+            return true;
+        if (itemOrderStatus == 1 || itemOrderStatus == 2 || itemOrderStatus == 3)
+            return false;
+    }
+    if (parentShippingTime > 0)
+        return true;
+    // Parent status: 4=SHIPPED, 5=RECEIPTED, 41=PARTIALLY_SHIPPED, 51=PARTIALLY_RECEIVED.
+    return parentOrderStatus == 4 || parentOrderStatus == 5
+        || parentOrderStatus == 41 || parentOrderStatus == 51;
+}
+
+QString TemuInventoryApi::formatAfterSalesState(int parentAfterSalesStatus,
+                                                int afterSalesStatusGroup,
+                                                bool hasReturnLabel,
+                                                int afterSalesType)
+{
+    Q_UNUSED(afterSalesType);
+    // Official parentAfterSalesStatus values (Temu Return and Refund Guide):
+    //   1  = Buyer applied for refund, pending processing
+    //   2  = Buyer's return package has been shipped
+    //   3  = Return package received, pending merchant processing
+    //   4  = Refund initiated, system processing
+    //   5  = Refund completed
+    //   6  = Buyer canceled after-sales service
+    //   7  = Refund request denied
+    //   8  = Buyer used merchant-provided shipping label for return, pending
+    //        merchant review and upload of shipping label
+    //   9  = Refund initiated, system processing
+    //   10 = Buyer has applied for return
+    //   11 = Platform review in progress
+    switch (parentAfterSalesStatus) {
+    case 1:
+        return QStringLiteral("Refund asked");
+    case 2:
+        return QStringLiteral("Return shipped");
+    case 3:
+        return QStringLiteral("Return received");
+    case 4:
+    case 9:
+        return QStringLiteral("Refund processing");
+    case 5:
+        return QStringLiteral("Refunded");
+    case 6:
+        return QStringLiteral("Cancelled");
+    case 7:
+        return QStringLiteral("Rejected");
+    case 8:
+        return hasReturnLabel ? QStringLiteral("Return stamp sent")
+                              : QStringLiteral("Return label needed");
+    case 10:
+        return hasReturnLabel ? QStringLiteral("Return stamp sent")
+                              : QStringLiteral("Return asked");
+    case 11:
+        return QStringLiteral("Platform reviewing");
+    default:
+        break;
+    }
+
+    QString groupLabel;
+    switch (afterSalesStatusGroup) {
+    case 1: groupLabel = QStringLiteral("Pending"); break;
+    case 2: groupLabel = hasReturnLabel ? QStringLiteral("Return stamp sent")
+                                        : QStringLiteral("Return asked"); break;
+    case 3: groupLabel = QStringLiteral("Return shipped"); break;
+    case 4: groupLabel = QStringLiteral("Platform reviewing"); break;
+    case 5: groupLabel = QStringLiteral("Refunded"); break;
+    case 6: groupLabel = QStringLiteral("Rejected"); break;
+    case 7: groupLabel = QStringLiteral("Cancelled"); break;
+    default: break;
+    }
+
+    if (parentAfterSalesStatus > 11) {
+        return groupLabel.isEmpty()
+            ? QStringLiteral("Status %1").arg(parentAfterSalesStatus)
+            : QStringLiteral("%1 / status %2").arg(groupLabel).arg(parentAfterSalesStatus);
+    }
+    return groupLabel;
+}
+
+QCoro::Task<QList<TemuInventoryApi::TemuReturnOrder>> TemuInventoryApi::fetchReturnRequests(QDateTime nowUtc)
+{
+    QList<TemuReturnOrder> out;
+    m_lastError.clear();
+
+    if (!nowUtc.isValid())
+        nowUtc = QDateTime::currentDateTimeUtc();
+    else
+        nowUtc = nowUtc.toUTC();
+
+    const qint64 nowSecs = nowUtc.toSecsSinceEpoch();
+    constexpr int kLookbackDays = 90;
+    const qint64 minSecs = nowUtc.addDays(-kLookbackDays).toSecsSinceEpoch();
+
+    struct ParentAfterSalesRaw {
+        QString   parentAfterSalesSn;
+        QString   parentOrderSn;
+        int       parentAfterSalesStatus = 0;
+        int       afterSalesStatusGroup = 0;
+        int       afterSalesType = 0;
+        int       returnDeliveryType = 0;
+        QDateTime createdAt;
+        QDateTime updatedAt;
+    };
+
+    // 1. Query parent after-sales list over the last 90 days. Temu requires a
+    //    time range and may cap the span per request (130010001). Try 90d first
+    //    (1 call), then adaptively shrink to 14d / 7d chunks if rejected.
+    struct QueryStrategy {
+        QString startKey;
+        QString endKey;
+        int     chunkDays;
+    };
+    const QList<QueryStrategy> strategies = {
+        {QStringLiteral("updateAtStart"), QStringLiteral("updateAtEnd"), 90},
+        {QStringLiteral("updateAtStart"), QStringLiteral("updateAtEnd"), 14},
+        {QStringLiteral("updateAtStart"), QStringLiteral("updateAtEnd"), 7},
+        {QStringLiteral("createAtStart"), QStringLiteral("createAtEnd"), 14},
+    };
+
+    QHash<QString, ParentAfterSalesRaw> parentsBySn;
+    QStringList parentSnOrder;
+    bool listSucceeded = false;
+    QString fatalError;
+
+    constexpr int kPageSize = 100;
+    constexpr int kMaxPages = 20;
+
+    for (const QueryStrategy &strat : strategies) {
+        parentsBySn.clear();
+        parentSnOrder.clear();
+        bool paramRejected = false;
+        fatalError.clear();
+
+        qint64 cursor = nowSecs;
+        while (cursor > minSecs) {
+            const qint64 chunkEnd = cursor;
+            const qint64 chunkStart = qMax(minSecs, cursor - qint64(strat.chunkDays) * 86400LL);
+
+            for (int page = 1; page <= kMaxPages; ++page) {
+                QJsonObject params;
+                params.insert(QStringLiteral("pageNo"), page);
+                params.insert(QStringLiteral("pageSize"), kPageSize);
+                params.insert(strat.startKey, chunkStart);
+                params.insert(strat.endKey, chunkEnd);
+
+                QJsonObject result;
+                co_await _postRequest(QStringLiteral("bg.aftersales.parentaftersales.list.get"),
+                                      params, &result);
+                if (!m_lastError.isEmpty()) {
+                    if (m_lastError.contains(QLatin1String("130010001"))) {
+                        paramRejected = true;
+                    } else {
+                        fatalError = m_lastError;
+                    }
+                    break;
+                }
+
+                QJsonArray data = result.value(QStringLiteral("data")).toArray();
+                if (data.isEmpty()) data = result.value(QStringLiteral("parentAfterSalesList")).toArray();
+                if (data.isEmpty()) data = result.value(QStringLiteral("afterSalesList")).toArray();
+                if (data.isEmpty()) data = result.value(QStringLiteral("list")).toArray();
+
+                for (const QJsonValue &v : data) {
+                    const QJsonObject o = v.toObject();
+                    const QString paSn = o.value(QStringLiteral("parentAfterSalesSn")).toString().trimmed();
+                    const QString poSn = o.value(QStringLiteral("parentOrderSn")).toString().trimmed();
+                    if (paSn.isEmpty() || poSn.isEmpty())
+                        continue;
+
+                    ParentAfterSalesRaw raw;
+                    raw.parentAfterSalesSn     = paSn;
+                    raw.parentOrderSn          = poSn;
+                    raw.parentAfterSalesStatus = o.value(QStringLiteral("parentAfterSalesStatus")).toInt(0);
+                    raw.afterSalesStatusGroup  = o.value(QStringLiteral("afterSalesStatusGroup")).toInt(0);
+                    raw.afterSalesType         = o.value(QStringLiteral("afterSalesType")).toInt(0);
+                    raw.returnDeliveryType     = o.value(QStringLiteral("returnDeliveryType")).toInt(0);
+                    raw.createdAt = parseTemuEpoch(o.value(QStringLiteral("createAt")).toVariant().toLongLong());
+                    if (!raw.createdAt.isValid())
+                        raw.createdAt = parseTemuEpoch(o.value(QStringLiteral("createAtMillis")).toVariant().toLongLong());
+                    raw.updatedAt = parseTemuEpoch(o.value(QStringLiteral("updateAt")).toVariant().toLongLong());
+                    if (!raw.updatedAt.isValid())
+                        raw.updatedAt = parseTemuEpoch(o.value(QStringLiteral("lastUpdateAtMillis")).toVariant().toLongLong());
+
+                    if (!parentsBySn.contains(paSn)) {
+                        parentSnOrder.append(paSn);
+                        parentsBySn.insert(paSn, raw);
+                    } else if (raw.updatedAt.isValid()
+                               && (!parentsBySn[paSn].updatedAt.isValid()
+                                   || raw.updatedAt > parentsBySn[paSn].updatedAt)) {
+                        parentsBySn[paSn] = raw;
+                    }
+                }
+
+                const int total = result.value(QStringLiteral("total")).toInt(0);
+                if (data.size() < kPageSize || (total > 0 && page * kPageSize >= total))
+                    break;
+            }
+
+            if (paramRejected || !fatalError.isEmpty())
+                break;
+
+            if (chunkStart <= minSecs)
+                break;
+            cursor = chunkStart - 1;
+        }
+
+        if (!fatalError.isEmpty()) {
+            m_lastError = fatalError;
+            qWarning() << "Temu fetchReturnRequests failed:" << m_lastError;
+            co_return out;
+        }
+        if (!paramRejected) {
+            listSucceeded = true;
+            break;
+        }
+        qDebug() << "Temu fetchReturnRequests: window rejected (130010001) for"
+                 << strat.startKey << strat.chunkDays << "days, retrying narrower window";
+    }
+
+    if (!listSucceeded) {
+        qWarning() << "Temu fetchReturnRequests: all window strategies rejected:" << m_lastError;
+        co_return out;
+    }
+
+    // Filter out cancelled/rejected and refunded > 10 days before enrichment calls.
+    QList<ParentAfterSalesRaw> activeParents;
+    QSet<QString> uniqueParentOrderSns;
+    for (const QString &paSn : parentSnOrder) {
+        const ParentAfterSalesRaw &raw = parentsBySn[paSn];
+        if (!shouldDisplayReturnRequest(raw.parentAfterSalesStatus, raw.afterSalesStatusGroup,
+                                        raw.updatedAt, raw.createdAt, nowUtc)) {
+            continue;
+        }
+        activeParents.append(raw);
+        uniqueParentOrderSns.insert(raw.parentOrderSn);
+    }
+
+    if (activeParents.isEmpty()) {
+        m_lastError.clear();
+        co_return out;
+    }
+
+    // 2. Batch-fetch original orders via bg.order.list.v2.get so we verify each
+    //    order is fulfilled (shipped/delivered) and obtain its original orderDate
+    //    plus item fallback fields.
+    struct OrderItemInfo {
+        QString   orderSn;
+        int       orderStatus = 0;
+        qint64    shippingTime = 0;
+        qint64    goodsId = 0;
+        qint64    skuId = 0;
+        int       quantity = 0;
+        QString   sku;
+        QDateTime orderDate;
+    };
+    struct ParentOrderInfo {
+        int       parentOrderStatus = 0;
+        qint64    parentShippingTime = 0;
+        QDateTime orderDate;
+        QList<OrderItemInfo> items;
+    };
+    QHash<QString, ParentOrderInfo> orderInfoByParent;
+
+    const QStringList allParentOrderSns = uniqueParentOrderSns.values();
+    constexpr int kOrderBatchSize = 20;
+    for (int offset = 0; offset < allParentOrderSns.size(); offset += kOrderBatchSize) {
+        QJsonArray snArr;
+        for (int i = offset; i < qMin(offset + kOrderBatchSize, allParentOrderSns.size()); ++i)
+            snArr.append(allParentOrderSns.at(i));
+
+        QJsonObject orderParams;
+        orderParams.insert(QStringLiteral("pageNumber"), 1);
+        orderParams.insert(QStringLiteral("pageSize"), 100);
+        orderParams.insert(QStringLiteral("parentOrderSnList"), snArr);
+
+        QJsonObject orderResult;
+        co_await _postRequest(QStringLiteral("bg.order.list.v2.get"), orderParams, &orderResult);
+        if (!m_lastError.isEmpty()) {
+            qWarning() << "Temu fetchReturnRequests: order lookup warning:" << m_lastError;
+            m_lastError.clear();
+            continue;
+        }
+
+        QJsonArray pageItems = orderResult.value(QStringLiteral("pageItems")).toArray();
+        if (pageItems.isEmpty()) pageItems = orderResult.value(QStringLiteral("orderList")).toArray();
+        for (const QJsonValue &pv : pageItems) {
+            const QJsonObject pObj = pv.toObject();
+            const QJsonObject pMap = pObj.value(QStringLiteral("parentOrderMap")).toObject();
+            QString poSn = pMap.value(QStringLiteral("parentOrderSn")).toString().trimmed();
+            if (poSn.isEmpty())
+                poSn = pObj.value(QStringLiteral("parentOrderSn")).toString().trimmed();
+            if (poSn.isEmpty())
+                continue;
+
+            ParentOrderInfo info;
+            info.parentOrderStatus  = pMap.value(QStringLiteral("parentOrderStatus")).toInt(0);
+            info.parentShippingTime = pMap.value(QStringLiteral("parentShippingTime")).toVariant().toLongLong();
+            info.orderDate = parseTemuEpoch(pMap.value(QStringLiteral("parentOrderTime")).toVariant().toLongLong());
+
+            QJsonArray subOrders = pObj.value(QStringLiteral("orderList")).toArray();
+            if (subOrders.isEmpty()) subOrders = pObj.value(QStringLiteral("order_list")).toArray();
+            for (const QJsonValue &sv : subOrders) {
+                const QJsonObject itemObj = sv.toObject();
+                OrderItemInfo it;
+                it.orderSn      = itemObj.value(QStringLiteral("orderSn")).toString().trimmed();
+                it.orderStatus  = itemObj.value(QStringLiteral("orderStatus")).toInt(0);
+                it.shippingTime = itemObj.value(QStringLiteral("orderShippingTime")).toVariant().toLongLong();
+                it.goodsId      = itemObj.value(QStringLiteral("goodsId")).toVariant().toLongLong();
+                it.skuId        = itemObj.value(QStringLiteral("skuId")).toVariant().toLongLong();
+                it.quantity     = itemObj.value(QStringLiteral("quantity")).toInt(0);
+                if (it.quantity <= 0) it.quantity = itemObj.value(QStringLiteral("goodsCount")).toInt(0);
+                it.orderDate    = parseTemuEpoch(itemObj.value(QStringLiteral("orderCreateTime")).toVariant().toLongLong());
+                if (!info.orderDate.isValid() && it.orderDate.isValid())
+                    info.orderDate = it.orderDate;
+
+                const QJsonArray prodList = itemObj.value(QStringLiteral("productList")).toArray();
+                if (!prodList.isEmpty()) {
+                    const QJsonObject prodObj = prodList.first().toObject();
+                    if (it.goodsId == 0)
+                        it.goodsId = prodObj.value(QStringLiteral("productId")).toVariant().toLongLong();
+                    if (it.skuId == 0)
+                        it.skuId = prodObj.value(QStringLiteral("productSkuId")).toVariant().toLongLong();
+                    it.sku = extractSkuFromProductList(prodList);
+                }
+                if (it.sku.isEmpty())
+                    it.sku = itemObj.value(QStringLiteral("skuExtCode")).toString().trimmed();
+
+                info.items.append(it);
+            }
+            orderInfoByParent.insert(poSn, info);
+        }
+    }
+
+    // 3. Enrich each fulfilled parent after-sales with item details and return
+    //    logistics (to distinguish "Return stamp sent" from "Return asked").
+    QSet<QString> emittedKeys;
+    for (ParentAfterSalesRaw raw : activeParents) {
+        const bool hasParentOrderInfo = orderInfoByParent.contains(raw.parentOrderSn);
+        const ParentOrderInfo parentInfo = orderInfoByParent.value(raw.parentOrderSn);
+
+        if (hasParentOrderInfo) {
+            bool anyItemFulfilled = false;
+            if (parentInfo.items.isEmpty()) {
+                anyItemFulfilled = isOrderFulfilled(parentInfo.parentOrderStatus, 0,
+                                                    parentInfo.parentShippingTime, 0);
+            } else {
+                for (const OrderItemInfo &it : parentInfo.items) {
+                    if (isOrderFulfilled(parentInfo.parentOrderStatus, it.orderStatus,
+                                         parentInfo.parentShippingTime, it.shippingTime)) {
+                        anyItemFulfilled = true;
+                        break;
+                    }
+                }
+            }
+            if (!anyItemFulfilled)
+                continue; // only display fulfilled orders with a return request
+        }
+
+        // 3a. Detail call (temu.aftersales.parentaftersales.detail.get)
+        struct SubReturnItem {
+            QString afterSalesSn;
+            QString orderSn;
+            qint64  goodsId = 0;
+            qint64  skuId = 0;
+            int     quantity = 0;
+            QString sku;
+            int     afterSalesStatus = 0;
+            QString reasonDesc;
+            QString buyerComment;
+        };
+        QList<SubReturnItem> subItems;
+
+        {
+            QJsonObject detailParams;
+            detailParams.insert(QStringLiteral("parentOrderSn"), raw.parentOrderSn);
+            detailParams.insert(QStringLiteral("parentAfterSalesSn"), raw.parentAfterSalesSn);
+            QJsonObject detail;
+            co_await _postRequest(QStringLiteral("temu.aftersales.parentaftersales.detail.get"),
+                                  detailParams, &detail);
+            if (m_lastError.isEmpty() && !detail.isEmpty()) {
+                const int detStatus = detail.value(QStringLiteral("parentAfterSalesStatus")).toInt(0);
+                if (detStatus > 0)
+                    raw.parentAfterSalesStatus = detStatus;
+                const int detType = detail.value(QStringLiteral("afterSalesType")).toInt(0);
+                if (detType > 0)
+                    raw.afterSalesType = detType;
+                const QDateTime detCreated = parseTemuEpoch(
+                    detail.value(QStringLiteral("createAtMillis")).toVariant().toLongLong());
+                if (detCreated.isValid())
+                    raw.createdAt = detCreated;
+                const QDateTime detUpdated = parseTemuEpoch(
+                    detail.value(QStringLiteral("lastUpdateAtMillis")).toVariant().toLongLong());
+                if (detUpdated.isValid())
+                    raw.updatedAt = detUpdated;
+
+                const QJsonArray list = detail.value(QStringLiteral("afterSalesList")).toArray();
+                for (const QJsonValue &sv : list) {
+                    const QJsonObject so = sv.toObject();
+                    SubReturnItem sub;
+                    sub.afterSalesSn     = so.value(QStringLiteral("afterSalesSn")).toString().trimmed();
+                    sub.orderSn          = so.value(QStringLiteral("orderSn")).toString().trimmed();
+                    sub.quantity         = so.value(QStringLiteral("applyAfterSalesGoodsNumber")).toInt(0);
+                    sub.afterSalesStatus = so.value(QStringLiteral("afterSalesStatus")).toInt(0);
+                    sub.reasonDesc       = so.value(QStringLiteral("afterSalesReasonDesc")).toString().trimmed();
+                    sub.buyerComment     = so.value(QStringLiteral("buyerComment")).toString().trimmed();
+
+                    const QJsonObject gInfo = so.value(QStringLiteral("afterSalesGoodsInfo")).toObject();
+                    sub.goodsId = gInfo.value(QStringLiteral("goodsId")).toVariant().toLongLong();
+                    sub.skuId   = gInfo.value(QStringLiteral("skuId")).toVariant().toLongLong();
+                    sub.sku     = extractSkuFromProductList(gInfo.value(QStringLiteral("productList")).toArray());
+                    subItems.append(sub);
+                }
+            } else {
+                if (!m_lastError.isEmpty()) {
+                    qDebug() << "Temu fetchReturnRequests: detail.get fallback for"
+                             << raw.parentAfterSalesSn << ":" << m_lastError;
+                    m_lastError.clear();
+                }
+
+                // Fallback: bg.aftersales.aftersales.list.get
+                QJsonObject subParams;
+                subParams.insert(QStringLiteral("pageNo"), 1);
+                subParams.insert(QStringLiteral("pageSize"), 100);
+                subParams.insert(QStringLiteral("parentAfterSalesSnList"),
+                                 QJsonArray{raw.parentAfterSalesSn});
+                QJsonObject subRes;
+                co_await _postRequest(QStringLiteral("bg.aftersales.aftersales.list.get"),
+                                      subParams, &subRes);
+                if (m_lastError.isEmpty()) {
+                    const QJsonArray data = subRes.value(QStringLiteral("data")).toArray();
+                    for (const QJsonValue &sv : data) {
+                        const QJsonObject so = sv.toObject();
+                        SubReturnItem sub;
+                        sub.afterSalesSn     = so.value(QStringLiteral("afterSalesSn")).toString().trimmed();
+                        sub.orderSn          = so.value(QStringLiteral("orderSn")).toString().trimmed();
+                        sub.goodsId          = so.value(QStringLiteral("goodsId")).toVariant().toLongLong();
+                        sub.skuId            = so.value(QStringLiteral("skuId")).toVariant().toLongLong();
+                        sub.quantity         = so.value(QStringLiteral("applyAfterSalesGoodsNumber")).toInt(0);
+                        sub.afterSalesStatus = so.value(QStringLiteral("afterSalesStatus")).toInt(0);
+                        sub.sku              = extractSkuFromProductList(so.value(QStringLiteral("productList")).toArray());
+                        subItems.append(sub);
+                    }
+                } else {
+                    m_lastError.clear();
+                }
+            }
+        }
+
+        // Re-check 10-day refunded & cancelled/rejected filter after detail refresh.
+        if (!shouldDisplayReturnRequest(raw.parentAfterSalesStatus, raw.afterSalesStatusGroup,
+                                        raw.updatedAt, raw.createdAt, nowUtc)) {
+            continue;
+        }
+
+        // 3b. Reverse logistics lookup (bg.aftersales.parentreturnorder.get)
+        QString returnTracking;
+        QString returnCarrier;
+        {
+            QJsonObject retParams;
+            retParams.insert(QStringLiteral("parentAfterSalesSn"), raw.parentAfterSalesSn);
+            QJsonObject retRes;
+            co_await _postRequest(QStringLiteral("bg.aftersales.parentreturnorder.get"),
+                                  retParams, &retRes);
+            if (m_lastError.isEmpty()) {
+                QJsonArray logList = retRes.value(QStringLiteral("logisticsInfoList")).toArray();
+                if (logList.isEmpty()) logList = retRes.value(QStringLiteral("result")).toArray();
+                for (const QJsonValue &lv : logList) {
+                    const QJsonObject lo = lv.toObject();
+                    const QString trk = lo.value(QStringLiteral("trackingNumber")).toString().trimmed();
+                    const QString car = lo.value(QStringLiteral("carrierName")).toString().trimmed();
+                    if (!trk.isEmpty()) {
+                        returnTracking = trk;
+                        returnCarrier  = car;
+                        break;
+                    }
+                    if (returnCarrier.isEmpty() && !car.isEmpty())
+                        returnCarrier = car;
+                }
+            } else {
+                m_lastError.clear(); // optional for refund-only cases
+            }
+        }
+
+        const bool hasReturnLabel = !returnTracking.isEmpty();
+
+        // Build final sub-item list (fallback to fulfilled items from parentOrderInfo).
+        if (subItems.isEmpty()) {
+            if (hasParentOrderInfo && !parentInfo.items.isEmpty()) {
+                for (const OrderItemInfo &it : parentInfo.items) {
+                    if (!isOrderFulfilled(parentInfo.parentOrderStatus, it.orderStatus,
+                                          parentInfo.parentShippingTime, it.shippingTime))
+                        continue;
+                    SubReturnItem sub;
+                    sub.orderSn  = it.orderSn;
+                    sub.goodsId  = it.goodsId;
+                    sub.skuId    = it.skuId;
+                    sub.quantity = it.quantity;
+                    sub.sku      = it.sku;
+                    subItems.append(sub);
+                }
+            }
+            if (subItems.isEmpty()) {
+                SubReturnItem sub;
+                sub.orderSn = raw.parentOrderSn;
+                subItems.append(sub);
+            }
+        }
+
+        for (const SubReturnItem &sub : subItems) {
+            if (subItems.size() > 1 && isClosedNonRefundedAfterSales(sub.afterSalesStatus, 0))
+                continue;
+
+            // Match against original order item to fill missing orderSn/orderDate/SKU
+            // and verify per-item fulfillment on partially-shipped parent orders.
+            const OrderItemInfo *matchedItem = nullptr;
+            if (hasParentOrderInfo) {
+                for (const OrderItemInfo &it : parentInfo.items) {
+                    if (!sub.orderSn.isEmpty() && it.orderSn == sub.orderSn) {
+                        matchedItem = &it;
+                        break;
+                    }
+                }
+                if (!matchedItem && sub.skuId != 0) {
+                    for (const OrderItemInfo &it : parentInfo.items) {
+                        if (it.skuId == sub.skuId) { matchedItem = &it; break; }
+                    }
+                }
+                if (!matchedItem && !sub.sku.isEmpty()) {
+                    for (const OrderItemInfo &it : parentInfo.items) {
+                        if (it.sku.compare(sub.sku, Qt::CaseInsensitive) == 0) {
+                            matchedItem = &it;
+                            break;
+                        }
+                    }
+                }
+                if (!matchedItem && sub.goodsId != 0) {
+                    for (const OrderItemInfo &it : parentInfo.items) {
+                        if (it.goodsId == sub.goodsId) { matchedItem = &it; break; }
+                    }
+                }
+                if (matchedItem && !isOrderFulfilled(parentInfo.parentOrderStatus,
+                                                     matchedItem->orderStatus,
+                                                     parentInfo.parentShippingTime,
+                                                     matchedItem->shippingTime)) {
+                    continue;
+                }
+            }
+
+            TemuReturnOrder ret;
+            ret.parentOrderSn          = raw.parentOrderSn;
+            ret.parentAfterSalesSn     = raw.parentAfterSalesSn;
+            ret.afterSalesSn           = sub.afterSalesSn;
+            ret.orderSn                = !sub.orderSn.isEmpty() ? sub.orderSn
+                                       : (matchedItem && !matchedItem->orderSn.isEmpty()
+                                          ? matchedItem->orderSn : raw.parentOrderSn);
+            ret.goodsId                = sub.goodsId != 0 ? sub.goodsId
+                                       : (matchedItem ? matchedItem->goodsId : 0);
+            ret.skuId                  = sub.skuId != 0 ? sub.skuId
+                                       : (matchedItem ? matchedItem->skuId : 0);
+            ret.quantity               = sub.quantity > 0 ? sub.quantity
+                                       : (matchedItem ? matchedItem->quantity : 0);
+            ret.sku                    = !sub.sku.isEmpty() ? sub.sku
+                                       : (matchedItem ? matchedItem->sku : QString());
+            ret.orderDate              = parentInfo.orderDate.isValid() ? parentInfo.orderDate
+                                       : (matchedItem && matchedItem->orderDate.isValid()
+                                          ? matchedItem->orderDate : raw.createdAt);
+            ret.parentAfterSalesStatus = raw.parentAfterSalesStatus;
+            ret.afterSalesStatus       = sub.afterSalesStatus;
+            ret.afterSalesStatusGroup  = raw.afterSalesStatusGroup;
+            ret.afterSalesType         = raw.afterSalesType;
+            const int effectiveStatus  = raw.parentAfterSalesStatus > 0
+                                       ? raw.parentAfterSalesStatus : sub.afterSalesStatus;
+            ret.stateLabel             = formatAfterSalesState(effectiveStatus,
+                                                               raw.afterSalesStatusGroup,
+                                                               hasReturnLabel,
+                                                               raw.afterSalesType);
+            ret.reasonDesc             = sub.reasonDesc;
+            ret.buyerComment           = sub.buyerComment;
+            ret.returnTrackingNumber   = returnTracking;
+            ret.returnCarrierName      = returnCarrier;
+            ret.createdAt              = raw.createdAt;
+            ret.updatedAt              = raw.updatedAt;
+
+            const QString dedupKey = ret.parentAfterSalesSn + QChar(u'\0') + ret.orderSn;
+            if (emittedKeys.contains(dedupKey))
+                continue;
+            emittedKeys.insert(dedupKey);
+
+            qDebug() << "Temu return request:" << ret.parentAfterSalesSn
+                     << "parentOrderSn=" << ret.parentOrderSn
+                     << "orderSn=" << ret.orderSn
+                     << "paStatus=" << ret.parentAfterSalesStatus
+                     << "group=" << ret.afterSalesStatusGroup
+                     << "type=" << ret.afterSalesType
+                     << "hasLabel=" << hasReturnLabel
+                     << "state=" << ret.stateLabel;
+            out.append(ret);
+        }
+    }
+
+    m_lastError.clear();
+    co_return out;
+}
+
 QCoro::Task<void> TemuInventoryApi::fetchOrderAddress(const QString &parentOrderSn, QJsonObject *out)
 {
     *out = QJsonObject();

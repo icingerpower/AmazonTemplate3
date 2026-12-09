@@ -47,6 +47,9 @@ public:
 
     // ── Orders ──────────────────────────────────────────────────────────
     virtual QCoro::Task<QList<MarketOrder>> fetchUnshippedOrders() = 0;
+    // Fulfilled orders that have an active (or recently refunded) return /
+    // after-sales request. Default implementation returns an empty list.
+    virtual QCoro::Task<QList<MarketOrder>> fetchReturnRequests();
     virtual QCoro::Task<void> fetchOrderAddress(QString orderId,
                                                 ShippingAddress *out) = 0;
     // Mark one or more order items shipped on the marketplace. Packages for the

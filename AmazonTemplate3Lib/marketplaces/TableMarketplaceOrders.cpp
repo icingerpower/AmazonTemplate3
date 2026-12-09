@@ -1,5 +1,7 @@
 #include "TableMarketplaceOrders.h"
 
+#include <QBrush>
+
 namespace {
 QString extractCarrierFromSource(const QString &source)
 {
@@ -19,6 +21,8 @@ TableMarketplaceOrders::SyncPlan TableMarketplaceOrders::buildSyncPlan(const QLi
     QHash<QString, QList<OrderRow>> byParent;
     QStringList groupKeys;
     for (const OrderRow &row : orders) {
+        if (row.isReturnRequest)
+            continue; // already fulfilled — never ship-confirm a return request
         const QString effectiveParent = !row.parentOrderSn.isEmpty() ? row.parentOrderSn : row.orderSn;
         const QString key = row.marketplaceId + QChar(u'\0') + effectiveParent;
         if (!byParent.contains(key))
@@ -144,6 +148,31 @@ QVariant TableMarketplaceOrders::data(const QModelIndex &index, int role) const
 
     const auto &order = m_orders[row];
 
+    if (role == Qt::BackgroundRole && order.isReturnRequest) {
+        return QBrush(returnRequestBackgroundColor());
+    }
+
+    if (role == Qt::ToolTipRole && order.isReturnRequest) {
+        QStringList lines;
+        lines << (order.returnState.isEmpty()
+                      ? tr("Return request")
+                      : tr("Return request (%1)").arg(order.returnState));
+        if (!order.afterSalesId.isEmpty())
+            lines << tr("After-sales ID: %1").arg(order.afterSalesId);
+        if (order.returnUpdatedAt.isValid())
+            lines << tr("Updated: %1").arg(order.returnUpdatedAt.toLocalTime()
+                                               .toString(QStringLiteral("yyyy-MM-dd HH:mm")));
+        if (!order.returnTrackingNumber.isEmpty()) {
+            lines << (order.returnCarrierName.isEmpty()
+                          ? tr("Return tracking: %1").arg(order.returnTrackingNumber)
+                          : tr("Return tracking: %1 (%2)").arg(order.returnTrackingNumber,
+                                                               order.returnCarrierName));
+        }
+        if (!order.returnReason.isEmpty())
+            lines << tr("Reason: %1").arg(order.returnReason);
+        return lines.join(QLatin1Char('\n'));
+    }
+
     if (role == Qt::DisplayRole || role == Qt::EditRole) {
         switch (col) {
             case ColSource:         return order.source;
@@ -153,7 +182,15 @@ QVariant TableMarketplaceOrders::data(const QModelIndex &index, int role) const
             case ColTargetStore:    return order.targetStore;
             case ColOrderDate:
                 if (role == Qt::EditRole) return order.orderDate;
-                return order.orderDate.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm"));
+                return order.orderDate.isValid()
+                    ? order.orderDate.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm"))
+                    : QString();
+            case ColType:
+                if (!order.isReturnRequest)
+                    return tr("Unshipped");
+                return order.returnState.isEmpty()
+                    ? tr("Return request")
+                    : tr("Return request (%1)").arg(order.returnState);
             default: break;
         }
     }
@@ -170,6 +207,7 @@ QVariant TableMarketplaceOrders::headerData(int section, Qt::Orientation orienta
             case ColTracking:       return tr("Tracking Number");
             case ColTargetStore:    return tr("Target Store");
             case ColOrderDate:      return tr("Order Date");
+            case ColType:           return tr("Type");
             default: break;
         }
     }
@@ -181,6 +219,7 @@ QVariant TableMarketplaceOrders::headerData(int section, Qt::Orientation orienta
             case ColTracking:       return tr("Carrier tracking number from the fulfillment source");
             case ColTargetStore:    return tr("Target marketplace store where the order was placed");
             case ColOrderDate:      return tr("Date and time when the order was placed (local time)");
+            case ColType:           return tr("Order type (Unshipped order or Return request with its current state)");
             default: break;
         }
     }

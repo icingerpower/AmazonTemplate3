@@ -41,6 +41,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
+#include <QSet>
+#include <algorithm>
 
 // ---------------------------------------------------------------------------
 // Fulfillment source inventory/sales cache (24 h, partial — failed entries
@@ -1195,8 +1197,9 @@ QCoro::Task<void> PaneMarketplaces::_onLoadOrders()
 
     QList<TableMarketplaceOrders::OrderRow> orderRows;
 
-    // 1. Fetch unshipped orders from every target marketplace
+    // 1. Fetch unshipped orders and fulfilled return requests from every target marketplace
     QList<MarketOrder> allOrders;
+    QList<MarketOrder> returnOrdersAll;
     for (auto *mkt : m_marketplaces) {
         if (!dlgPtr) { setEnabled(true); co_return; }
         setStatus(tr("Fetching %1 orders…").arg(mkt->displayName()));
@@ -1211,7 +1214,39 @@ QCoro::Task<void> PaneMarketplaces::_onLoadOrders()
             appendLog(tr("  ✓ Retrieved %1 unshipped order(s)").arg(storeOrders.size()));
             allOrders.append(storeOrders);
         }
+
+        setStatus(tr("Fetching %1 return requests…").arg(mkt->displayName()));
+        appendLog(tr("→ %1: requesting fulfilled return requests").arg(mkt->displayName()));
+
+        const QList<MarketOrder> storeReturns = co_await mkt->fetchReturnRequests();
+        if (!dlgPtr) { setEnabled(true); co_return; }
+
+        if (!mkt->lastError().isEmpty()) {
+            appendLog(tr("  ✗ Failed to retrieve return requests: %1").arg(mkt->lastError()));
+        } else {
+            appendLog(tr("  ✓ Retrieved %1 return request(s)").arg(storeReturns.size()));
+            returnOrdersAll.append(storeReturns);
+        }
     }
+
+    // Deduplicate against unshipped orders and sort return requests newest-updated first.
+    QSet<QString> unshippedKeys;
+    for (const MarketOrder &o : allOrders)
+        unshippedKeys.insert(o.marketplaceId + QChar(u'\0') + o.itemId);
+
+    QList<MarketOrder> filteredReturns;
+    for (const MarketOrder &r : returnOrdersAll) {
+        const QString key = r.marketplaceId + QChar(u'\0') + r.itemId;
+        if (!unshippedKeys.contains(key))
+            filteredReturns.append(r);
+    }
+    std::sort(filteredReturns.begin(), filteredReturns.end(),
+              [](const MarketOrder &a, const MarketOrder &b) {
+                  const QDateTime ta = a.returnUpdatedAt.isValid() ? a.returnUpdatedAt : a.orderDate;
+                  const QDateTime tb = b.returnUpdatedAt.isValid() ? b.returnUpdatedAt : b.orderDate;
+                  return ta > tb;
+              });
+    allOrders.append(filteredReturns);
 
     // 2. For each marketplace order, fetch the fulfillment order tracking
     // directly by id: orderIdPrefix() + "-" + orderId (e.g. "temu-PO-…").
@@ -1241,11 +1276,20 @@ QCoro::Task<void> PaneMarketplaces::_onLoadOrders()
         row.skuId = order.skuId;
         row.quantity = order.quantity;
         row.orderDate = order.orderDate;
+        row.isReturnRequest = order.isReturnRequest;
+        row.returnState = order.returnState;
+        row.afterSalesId = order.afterSalesId;
+        row.returnReason = order.returnReason;
+        row.returnTrackingNumber = order.returnTrackingNumber;
+        row.returnCarrierName = order.returnCarrierName;
+        row.returnUpdatedAt = order.returnUpdatedAt;
 
         if (!_source()) {
             appendLog(tr("→ %1: no fulfillment source configured — cannot fetch tracking")
                       .arg(order.itemId));
             row.source = tr("None");
+            if (order.isReturnRequest && !order.returnTrackingNumber.isEmpty())
+                row.trackingNumber = order.returnTrackingNumber;
             orderRows.append(row);
             continue;
         }
@@ -1282,7 +1326,8 @@ QCoro::Task<void> PaneMarketplaces::_onLoadOrders()
             }
             row.source = tr("None");
             row.sourceOrderId = QString();
-            row.trackingNumber = QString();
+            row.trackingNumber = (order.isReturnRequest && !order.returnTrackingNumber.isEmpty())
+                ? order.returnTrackingNumber : QString();
             orderRows.append(row);
             continue;
         }
@@ -1295,7 +1340,9 @@ QCoro::Task<void> PaneMarketplaces::_onLoadOrders()
             .arg(_source()->displayName(),
                  tracking.carrierName.isEmpty() ? QStringLiteral("?") : tracking.carrierName);
         row.sourceOrderId = fulfillmentId;
-        row.trackingNumber = tracking.trackingNumber;
+        row.trackingNumber = tracking.hasTracking()
+            ? tracking.trackingNumber
+            : (order.isReturnRequest ? order.returnTrackingNumber : QString());
 
         if (!tracking.hasTracking()) {
             appendLog(tr("  ⚠ No tracking number yet for %1.").arg(fulfillmentId));
@@ -1470,16 +1517,29 @@ QCoro::Task<void> PaneMarketplaces::_onShipByAmazon()
     };
     QList<Candidate> candidates;
 
-    // Group selected rows by parentOrderSn (preserving first-seen order).
+    // Group selected rows by parentOrderSn (preserving first-seen order),
+    // skipping fulfilled return-request rows.
     QMap<QString, QList<TableMarketplaceOrders::OrderRow>> byParent;
     QStringList parentOrder; // insertion order for byParent
+    int skippedReturnRows = 0;
     for (const QModelIndex &idx : selected) {
         if (idx.row() < 0 || idx.row() >= orders.size())
             continue;
         const auto &order = orders.at(idx.row());
+        if (order.isReturnRequest) {
+            ++skippedReturnRows;
+            continue;
+        }
         if (!byParent.contains(order.parentOrderSn))
             parentOrder.append(order.parentOrderSn);
         byParent[order.parentOrderSn].append(order);
+    }
+    if (parentOrder.isEmpty()) {
+        if (skippedReturnRows > 0) {
+            QMessageBox::information(this, tr("Return request selected"),
+                tr("Return request orders are already fulfilled and cannot be shipped again."));
+        }
+        co_return;
     }
 
     for (const QString &parentSn : parentOrder) {

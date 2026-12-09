@@ -52,6 +52,45 @@ public:
         QDateTime orderDate;
     };
     QCoro::Task<QList<TemuOrder>> fetchUnshippedOrders();
+
+    // Fulfilled order line that has an active or recently-refunded Temu
+    // return/after-sales request (bg.aftersales.parentaftersales.list.get +
+    // temu.aftersales.parentaftersales.detail.get + bg.aftersales.parentreturnorder.get).
+    struct TemuReturnOrder {
+        QString   parentOrderSn;
+        QString   orderSn;
+        QString   parentAfterSalesSn;
+        QString   afterSalesSn;
+        qint64    goodsId = 0;
+        qint64    skuId = 0;
+        int       quantity = 0;
+        QString   sku;
+        QDateTime orderDate;
+        int       parentAfterSalesStatus = 0;
+        int       afterSalesStatus = 0;
+        int       afterSalesStatusGroup = 0;
+        int       afterSalesType = 0;
+        QString   stateLabel;
+        QString   reasonDesc;
+        QString   buyerComment;
+        QString   returnTrackingNumber;
+        QString   returnCarrierName;
+        QDateTime createdAt;
+        QDateTime updatedAt;
+    };
+    // Refunded return requests are displayed for at most this many days.
+    static constexpr int kRefundedDisplayDays = 10;
+    static bool isRefundedAfterSales(int parentAfterSalesStatus, int afterSalesStatusGroup);
+    static bool isClosedNonRefundedAfterSales(int parentAfterSalesStatus, int afterSalesStatusGroup);
+    static bool shouldDisplayReturnRequest(int parentAfterSalesStatus, int afterSalesStatusGroup,
+                                           const QDateTime &updatedAtUtc, const QDateTime &createdAtUtc,
+                                           const QDateTime &nowUtc = QDateTime::currentDateTimeUtc());
+    static bool isOrderFulfilled(int parentOrderStatus, int itemOrderStatus,
+                                 qint64 parentShippingTime, qint64 itemShippingTime);
+    static QString formatAfterSalesState(int parentAfterSalesStatus, int afterSalesStatusGroup,
+                                         bool hasReturnLabel, int afterSalesType = 0);
+    QCoro::Task<QList<TemuReturnOrder>> fetchReturnRequests(
+        QDateTime nowUtc = QDateTime::currentDateTimeUtc());
     // Shipping address of an order (bg.order.shippinginfo.v2.get):
     // receiptName, addressLine1/2, regionName1 (country) / 2 (region) /
     // 3 (city), postCode, mobile.

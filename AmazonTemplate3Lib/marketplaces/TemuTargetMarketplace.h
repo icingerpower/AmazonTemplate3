@@ -35,6 +35,7 @@ public:
     QCoro::Task<void> updateInventory(QHash<QString,int> qtyBySku, ProgressFn onProgress) override;
 
     QCoro::Task<QList<MarketOrder>> fetchUnshippedOrders() override;
+    QCoro::Task<QList<MarketOrder>> fetchReturnRequests() override;
     QCoro::Task<void> fetchOrderAddress(QString orderId, ShippingAddress *out) override;
     QCoro::Task<bool> confirmShipment(QList<ShipmentPackage> packages,
                                       ProgressFn onProgress) override;

@@ -67,7 +67,8 @@ struct ShippingAddress {
                                   && !postalCode.isEmpty(); }
 };
 
-// One order line on a target marketplace, pending fulfillment.
+// One order line on a target marketplace (either pending fulfillment or a
+// fulfilled order with an active / recently-refunded return request).
 struct MarketOrder {
     QString marketplaceId; // AbstractTargetMarketplace::id() it came from
     QString orderId;       // marketplace parent/order id (Temu: parentOrderSn)
@@ -78,6 +79,15 @@ struct MarketOrder {
     int     quantity = 0;
     QString status;
     QDateTime orderDate;
+
+    // Return / after-sales request metadata (false/empty for unshipped orders).
+    bool      isReturnRequest = false;
+    QString   returnState;          // e.g. "Return asked", "Return stamp sent", "Refunded"
+    QString   afterSalesId;         // marketplace after-sales id (Temu: parentAfterSalesSn)
+    QString   returnReason;         // buyer reason description / comment
+    QString   returnTrackingNumber; // reverse-logistics tracking number, if any
+    QString   returnCarrierName;    // reverse-logistics carrier name, if any
+    QDateTime returnUpdatedAt;      // UTC timestamp of latest return status change
 };
 
 // Inventory of one SKU at a fulfillment source.

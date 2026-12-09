@@ -90,6 +90,39 @@ QCoro::Task<QList<MarketOrder>> TemuTargetMarketplace::fetchUnshippedOrders()
     co_return out;
 }
 
+QCoro::Task<QList<MarketOrder>> TemuTargetMarketplace::fetchReturnRequests()
+{
+    const QList<TemuInventoryApi::TemuReturnOrder> temuReturns = co_await m_api->fetchReturnRequests();
+
+    QList<MarketOrder> out;
+    out.reserve(temuReturns.size());
+    for (const auto &t : temuReturns) {
+        MarketOrder o;
+        o.marketplaceId        = id();
+        o.orderId              = t.parentOrderSn;
+        o.itemId               = t.orderSn;
+        o.sku                  = t.sku;
+        o.goodsId              = t.goodsId;
+        o.skuId                = t.skuId;
+        o.quantity             = t.quantity;
+        o.status               = QString::number(t.parentAfterSalesStatus);
+        o.orderDate            = t.orderDate;
+        o.isReturnRequest      = true;
+        o.returnState          = t.stateLabel;
+        o.afterSalesId         = t.parentAfterSalesSn;
+        if (!t.reasonDesc.isEmpty() && !t.buyerComment.isEmpty())
+            o.returnReason     = QStringLiteral("%1 — %2").arg(t.reasonDesc, t.buyerComment);
+        else
+            o.returnReason     = !t.reasonDesc.isEmpty() ? t.reasonDesc : t.buyerComment;
+        o.returnTrackingNumber = t.returnTrackingNumber;
+        o.returnCarrierName    = t.returnCarrierName;
+        o.returnUpdatedAt      = t.updatedAt.isValid() ? t.updatedAt : t.createdAt;
+        out.append(o);
+    }
+    qDebug() << "TemuTargetMarketplace" << id() << "return requests:" << out.size();
+    co_return out;
+}
+
 QCoro::Task<void> TemuTargetMarketplace::fetchOrderAddress(QString orderId, ShippingAddress *out)
 {
     *out = ShippingAddress{};

@@ -2,6 +2,7 @@
 #define TABLEMARKETPLACEORDERS_H
 
 #include <QAbstractTableModel>
+#include <QColor>
 #include <QDateTime>
 #include <QList>
 #include <QString>
@@ -21,8 +22,12 @@ public:
         ColTracking = 3,
         ColTargetStore = 4,
         ColOrderDate = 5,
-        ColCount = 6
+        ColType = 6,
+        ColCount = 7
     };
+
+    // Dark pink row background used for fulfilled orders that have a return request.
+    static QColor returnRequestBackgroundColor() { return QColor(139, 34, 82); }
 
     struct OrderRow {
         // Display fields
@@ -32,6 +37,15 @@ public:
         QString trackingNumber;
         QString targetStore;
         QDateTime orderDate;
+
+        // Return / after-sales request fields
+        bool      isReturnRequest = false;
+        QString   returnState;          // e.g. "Return asked", "Return stamp sent", "Refunded"
+        QString   afterSalesId;         // e.g. Temu parentAfterSalesSn
+        QString   returnReason;         // buyer reason description / comment
+        QString   returnTrackingNumber; // reverse-logistics tracking number, if any
+        QString   returnCarrierName;    // reverse-logistics carrier name, if any
+        QDateTime returnUpdatedAt;      // UTC timestamp of latest return status change
 
         // Hidden fulfillment fields for sync
         QString marketplaceId;  // AbstractTargetMarketplace::id() the order belongs to
