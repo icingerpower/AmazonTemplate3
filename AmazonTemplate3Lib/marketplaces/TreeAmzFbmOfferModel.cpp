@@ -206,18 +206,27 @@ void TreeAmzFbmOfferModel::setMarkets(const QList<Pricing::Market> &markets)
 
 void TreeAmzFbmOfferModel::setCatalogData(const QList<Pricing::Row> &rows,
                                           const QHash<QString, QString> &parentSkuBySkuLower,
-                                          const QHash<QString, RegionalSales> &regionalSalesBySkuLower)
+                                          const QHash<QString, RegionalSales> &regionalSalesBySkuLower,
+                                          const QHash<QString, RegionalInventory> &regionalInvBySkuLower)
 {
     m_allRows = rows;
     m_parentSkuBySkuLower = parentSkuBySkuLower;
     if (!regionalSalesBySkuLower.isEmpty())
         m_regionalSalesBySkuLower = regionalSalesBySkuLower;
+    if (!regionalInvBySkuLower.isEmpty())
+        m_regionalInvBySkuLower = regionalInvBySkuLower;
     rebuild(true);
 }
 
 void TreeAmzFbmOfferModel::setRegionalSales(const QHash<QString, RegionalSales> &regionalSalesBySkuLower)
 {
     m_regionalSalesBySkuLower = regionalSalesBySkuLower;
+    rebuild(false);
+}
+
+void TreeAmzFbmOfferModel::setRegionalInventory(const QHash<QString, RegionalInventory> &regionalInvBySkuLower)
+{
+    m_regionalInvBySkuLower = regionalInvBySkuLower;
     rebuild(false);
 }
 
@@ -259,6 +268,18 @@ void TreeAmzFbmOfferModel::setFilter(const PricingFilterProxy::Filter &filter, i
     m_filter = filter;
     m_maxFbaStock = maxFbaStock;
     rebuild(true);
+}
+
+void TreeAmzFbmOfferModel::setSortMode(SortMode mode)
+{
+    if (m_sortMode == mode)
+        return;
+    m_sortMode = mode;
+    if (m_groups.isEmpty())
+        return;
+    beginResetModel();
+    sortGroups(m_groups);
+    endResetModel();
 }
 
 void TreeAmzFbmOfferModel::refreshFromMappingStore()
@@ -369,9 +390,10 @@ void TreeAmzFbmOfferModel::rebuild(bool resetChecksToAllChecked)
         }
     }
 
-    // Pass 2: Accumulate full-family 90d NA / EU / JP sales per (cjParentSpu, color)
-    // BEFORE applying size or other variation filters.
+    // Pass 2: Accumulate full-family 90d NA / EU / JP sales and latest creation date
+    // per (cjParentSpu, color) BEFORE applying size or other variation filters.
     QHash<QString, RegionalSales> colorSalesByGroupKey;
+    QHash<QString, QDate> latestCreatedByGroupKey;
     auto groupKeyFor = [](const QString &cjSpu, const QString &color) {
         return cjSpu.toLower() + QLatin1Char('|') + color.trimmed().toLower();
     };
@@ -391,6 +413,12 @@ void TreeAmzFbmOfferModel::rebuild(bool resetChecksToAllChecked)
         acc.na += rs.na + fbmExtra.na;
         acc.eu += rs.eu + fbmExtra.eu;
         acc.jp += rs.jp + fbmExtra.jp;
+
+        if (row->created.isValid()) {
+            const QDate prev = latestCreatedByGroupKey.value(gKey);
+            if (!prev.isValid() || row->created > prev)
+                latestCreatedByGroupKey.insert(gKey, row->created);
+        }
     }
 
     // Pass 3: Apply the shared PricingFilterProxy filter (+ optional maxFbaStock) to base rows.
@@ -403,10 +431,14 @@ void TreeAmzFbmOfferModel::rebuild(bool resetChecksToAllChecked)
     for (const Pricing::Row *row : baseRows) {
         if (!filterHelper.accepts(*row, m_markets))
             continue;
-        if (m_maxFbaStock >= 0 && row->available >= 0 && row->available > m_maxFbaStock)
+        const QString skuLower = row->sku.toLower();
+        RegionalInventory regInv = m_regionalInvBySkuLower.value(skuLower);
+        const int effectiveAvail = (regInv.totalKnownAvailable() >= 0)
+                                       ? regInv.totalKnownAvailable()
+                                       : row->available;
+        if (m_maxFbaStock >= 0 && effectiveAvail >= 0 && effectiveAvail > m_maxFbaStock)
             continue;
 
-        const QString skuLower = row->sku.toLower();
         const QString parentKey = deriveParentKey(*row, m_parentSkuBySkuLower);
         const QString cjSpu = deriveCjParentSpu(parentKey, row->sku);
         const QString colorDisplay = row->color.trimmed().isEmpty() ? tr("(No color)") : row->color.trimmed();
@@ -417,13 +449,14 @@ void TreeAmzFbmOfferModel::rebuild(bool resetChecksToAllChecked)
             gIdx = newGroups.size();
             groupIndexByKey.insert(gKey, gIdx);
             ColorGroupNode node;
-            node.cjParentSpu  = cjSpu;
-            node.parentKey    = parentKey;
-            node.color        = colorDisplay;
-            node.title        = row->title();
-            node.productType  = row->productType;
-            node.imagePath    = row->imagePath;
-            node.colorSales90 = colorSalesByGroupKey.value(gKey);
+            node.cjParentSpu       = cjSpu;
+            node.parentKey         = parentKey;
+            node.color             = colorDisplay;
+            node.title             = row->title();
+            node.productType       = row->productType;
+            node.imagePath         = row->imagePath;
+            node.latestCreatedDate = latestCreatedByGroupKey.value(gKey);
+            node.colorSales90      = colorSalesByGroupKey.value(gKey);
             newGroups.append(std::move(node));
         }
         auto &group = newGroups[gIdx];
@@ -444,9 +477,27 @@ void TreeAmzFbmOfferModel::rebuild(bool resetChecksToAllChecked)
         item.color        = colorDisplay;
         item.sizeFr       = row->sizeFr;
         item.imagePath    = row->imagePath;
+        item.createdDate  = row->created;
         item.parentKey    = parentKey;
         item.cjParentSpu  = cjSpu;
-        item.fbaAvailable = row->available;
+        // Fallback: if no regional inventory entry exists yet, attribute row->available to EU (or NA if Americas-only).
+        if (regInv.totalKnownAvailable() < 0 && row->available >= 0) {
+            bool hasEu = false, hasNa = false;
+            for (const auto &m : m_markets) {
+                if (!row->listings.value(m.id).exists)
+                    continue;
+                if (m.continent == QLatin1String("Americas"))
+                    hasNa = true;
+                else if (m.continent != QLatin1String("Asia"))
+                    hasEu = true;
+            }
+            if (hasNa && !hasEu)
+                regInv.naAvail = row->available;
+            else
+                regInv.euAvail = row->available;
+        }
+        item.fbaInv       = regInv;
+        item.fbaAvailable = effectiveAvail;
         item.listings     = row->listings;
         item.existingFbmMarkets = existingFbmMarketsByBaseLower.value(skuLower);
 
@@ -495,22 +546,45 @@ void TreeAmzFbmOfferModel::rebuild(bool resetChecksToAllChecked)
                   });
     }
 
-    // Pass 4: Contiguous CJ-parent ranking.
-    // Compute each CJ parent's best-color 90d total sales and sum of family 90d sales.
+    // Pass 4: Sort groups according to active sort mode (Smart vs RecentFirst).
+    sortGroups(newGroups);
+
+    beginResetModel();
+    m_groups = std::move(newGroups);
+    endResetModel();
+    emit selectionSummaryChanged();
+}
+
+void TreeAmzFbmOfferModel::sortGroups(QList<ColorGroupNode> &groups) const
+{
     QHash<QString, int> bestColorByCjParent;
     QHash<QString, int> sumFamilyByCjParent;
-    for (const auto &g : newGroups) {
+    QHash<QString, QDate> latestDateByCjParent;
+    for (const auto &g : groups) {
         const QString spuKey = g.cjParentSpu.toLower();
         const int total = g.colorSales90.total();
         bestColorByCjParent[spuKey] = qMax(bestColorByCjParent.value(spuKey, 0), total);
         sumFamilyByCjParent[spuKey] = sumFamilyByCjParent.value(spuKey, 0) + total;
+        if (g.latestCreatedDate.isValid()) {
+            const QDate prev = latestDateByCjParent.value(spuKey);
+            if (!prev.isValid() || g.latestCreatedDate > prev)
+                latestDateByCjParent.insert(spuKey, g.latestCreatedDate);
+        }
     }
 
-    std::sort(newGroups.begin(), newGroups.end(),
+    std::sort(groups.begin(), groups.end(),
               [&](const ColorGroupNode &a, const ColorGroupNode &b) {
                   const QString keyA = a.cjParentSpu.toLower();
                   const QString keyB = b.cjParentSpu.toLower();
                   if (keyA != keyB) {
+                      if (m_sortMode == SortMode::RecentFirst) {
+                          const QDate dateA = latestDateByCjParent.value(keyA);
+                          const QDate dateB = latestDateByCjParent.value(keyB);
+                          if (dateA.isValid() != dateB.isValid())
+                              return dateA.isValid();
+                          if (dateA.isValid() && dateA != dateB)
+                              return dateA > dateB;
+                      }
                       const int bestA = bestColorByCjParent.value(keyA, 0);
                       const int bestB = bestColorByCjParent.value(keyB, 0);
                       if (bestA != bestB)
@@ -521,18 +595,19 @@ void TreeAmzFbmOfferModel::rebuild(bool resetChecksToAllChecked)
                           return sumA > sumB;
                       return keyA < keyB;
                   }
-                  // Same CJ parent: keep sibling colors contiguous, highest 90d sales first.
+                  // Same CJ parent: keep sibling colors contiguous.
+                  if (m_sortMode == SortMode::RecentFirst) {
+                      if (a.latestCreatedDate.isValid() != b.latestCreatedDate.isValid())
+                          return a.latestCreatedDate.isValid();
+                      if (a.latestCreatedDate.isValid() && a.latestCreatedDate != b.latestCreatedDate)
+                          return a.latestCreatedDate > b.latestCreatedDate;
+                  }
                   const int totA = a.colorSales90.total();
                   const int totB = b.colorSales90.total();
                   if (totA != totB)
                       return totA > totB;
                   return a.color.compare(b.color, Qt::CaseInsensitive) < 0;
               });
-
-    beginResetModel();
-    m_groups = std::move(newGroups);
-    endResetModel();
-    emit selectionSummaryChanged();
 }
 
 void TreeAmzFbmOfferModel::checkAll()
@@ -574,7 +649,10 @@ int TreeAmzFbmOfferModel::countMatchingSpecialCheck(const SpecialCheckCriteria &
         const bool colorHasSales = g.colorSales90.total() > 0;
         for (const auto &c : g.children) {
             const bool match = (!criteria.colorWithSalesOnly || colorHasSales)
-                               && (!criteria.noFbaInventoryOnly || c.fbaAvailable <= 0);
+                               && (!criteria.noFbaNaOnly || c.fbaInv.naAvail <= 0)
+                               && (!criteria.noInbNaOnly || c.fbaInv.naInbound <= 0)
+                               && (!criteria.noFbaEuOnly || c.fbaInv.euAvail <= 0)
+                               && (!criteria.noInbEuOnly || c.fbaInv.euInbound <= 0);
             if (match)
                 ++count;
         }
@@ -588,7 +666,10 @@ void TreeAmzFbmOfferModel::applySpecialCheck(const SpecialCheckCriteria &criteri
         const bool colorHasSales = m_groups[g].colorSales90.total() > 0;
         for (auto &c : m_groups[g].children) {
             c.checked = (!criteria.colorWithSalesOnly || colorHasSales)
-                        && (!criteria.noFbaInventoryOnly || c.fbaAvailable <= 0);
+                        && (!criteria.noFbaNaOnly || c.fbaInv.naAvail <= 0)
+                        && (!criteria.noInbNaOnly || c.fbaInv.naInbound <= 0)
+                        && (!criteria.noFbaEuOnly || c.fbaInv.euAvail <= 0)
+                        && (!criteria.noInbEuOnly || c.fbaInv.euInbound <= 0);
         }
         if (!m_groups[g].children.isEmpty()) {
             const QModelIndex pIdx = index(g, ColImageSku);
@@ -854,8 +935,12 @@ QVariant TreeAmzFbmOfferModel::headerData(int section, Qt::Orientation orientati
     case ColSalesEu:    return tr("90d EU");
     case ColSalesJp:    return tr("90d JP");
     case ColSalesTotal: return tr("90d Total");
+    case ColCreated:    return tr("Created");
     case ColCjVariant:  return tr("CJ Variant");
-    case ColFbaStock:   return tr("FBA Stock");
+    case ColFbaNa:      return tr("FBA NA");
+    case ColInbNa:      return tr("Inb NA");
+    case ColFbaEu:      return tr("FBA EU");
+    case ColInbEu:      return tr("Inb EU");
     case ColCjStock:    return tr("CJ Stock");
     case ColBuyQty:     return tr("Buy Qty");
     case ColFbmStatus:  return tr("FBM Price & Status");
@@ -907,7 +992,8 @@ QVariant TreeAmzFbmOfferModel::data(const QModelIndex &idx, int role) const
         }
         if (role == Qt::TextAlignmentRole
             && (c == ColSalesNa || c == ColSalesEu || c == ColSalesJp || c == ColSalesTotal
-                || c == ColFbaStock || c == ColCjStock || c == ColBuyQty)) {
+                || c == ColFbaNa || c == ColInbNa || c == ColFbaEu || c == ColInbEu
+                || c == ColCjStock || c == ColBuyQty)) {
             return int(Qt::AlignRight | Qt::AlignVCenter);
         }
         if (role == Qt::DisplayRole) {
@@ -921,6 +1007,9 @@ QVariant TreeAmzFbmOfferModel::data(const QModelIndex &idx, int role) const
             case ColSalesEu:    return g.colorSales90.eu;
             case ColSalesJp:    return g.colorSales90.jp;
             case ColSalesTotal: return g.colorSales90.total();
+            case ColCreated:
+                return g.latestCreatedDate.isValid() ? g.latestCreatedDate.toString(Qt::ISODate)
+                                                     : QStringLiteral("—");
             case ColCjVariant: {
                 int mapped = 0;
                 for (const auto &ch : g.children)
@@ -928,12 +1017,19 @@ QVariant TreeAmzFbmOfferModel::data(const QModelIndex &idx, int role) const
                         ++mapped;
                 return tr("%1 / %2 mapped").arg(mapped).arg(g.children.size());
             }
-            case ColFbaStock: {
+            case ColFbaNa:
+            case ColInbNa:
+            case ColFbaEu:
+            case ColInbEu: {
                 int sum = 0;
                 bool any = false;
                 for (const auto &ch : g.children) {
-                    if (ch.fbaAvailable >= 0) {
-                        sum += ch.fbaAvailable;
+                    const int v = (c == ColFbaNa)   ? ch.fbaInv.naAvail
+                                  : (c == ColInbNa) ? ch.fbaInv.naInbound
+                                  : (c == ColFbaEu) ? ch.fbaInv.euAvail
+                                                    : ch.fbaInv.euInbound;
+                    if (v >= 0) {
+                        sum += v;
                         any = true;
                     }
                 }
@@ -963,8 +1059,11 @@ QVariant TreeAmzFbmOfferModel::data(const QModelIndex &idx, int role) const
             }
         }
         if (role == Qt::ToolTipRole) {
-            return tr("CJ Parent: %1\nColor: %2\nTitle: %3\nFull-color 90d sales (all sizes): NA=%4, EU=%5, JP=%6, Total=%7")
-                .arg(g.cjParentSpu, g.color, g.title)
+            const QString createdStr = g.latestCreatedDate.isValid()
+                                           ? g.latestCreatedDate.toString(Qt::ISODate)
+                                           : tr("Unknown");
+            return tr("CJ Parent: %1\nColor: %2\nCreated: %3\nTitle: %4\nFull-color 90d sales (all sizes): NA=%5, EU=%6, JP=%7, Total=%8")
+                .arg(g.cjParentSpu, g.color, createdStr, g.title)
                 .arg(g.colorSales90.na)
                 .arg(g.colorSales90.eu)
                 .arg(g.colorSales90.jp)
@@ -1000,7 +1099,8 @@ QVariant TreeAmzFbmOfferModel::data(const QModelIndex &idx, int role) const
 
     if (role == Qt::TextAlignmentRole
         && (c == ColSalesNa || c == ColSalesEu || c == ColSalesJp || c == ColSalesTotal
-            || c == ColFbaStock || c == ColCjStock || c == ColBuyQty)) {
+            || c == ColFbaNa || c == ColInbNa || c == ColFbaEu || c == ColInbEu
+            || c == ColCjStock || c == ColBuyQty)) {
         return int(Qt::AlignRight | Qt::AlignVCenter);
     }
 
@@ -1012,6 +1112,9 @@ QVariant TreeAmzFbmOfferModel::data(const QModelIndex &idx, int role) const
         case ColSalesEu:    return item.sales90.eu;
         case ColSalesJp:    return item.sales90.jp;
         case ColSalesTotal: return item.sales90.total();
+        case ColCreated:
+            return item.createdDate.isValid() ? item.createdDate.toString(Qt::ISODate)
+                                              : QStringLiteral("—");
         case ColCjVariant:
             if (role == Qt::EditRole)
                 return !item.cjVariantSku.isEmpty() ? item.cjVariantSku : item.cjVid;
@@ -1020,8 +1123,14 @@ QVariant TreeAmzFbmOfferModel::data(const QModelIndex &idx, int role) const
             if (!item.cjVid.isEmpty())
                 return item.cjVid;
             return tr("— (click to set)");
-        case ColFbaStock:
-            return item.fbaAvailable >= 0 ? QVariant(item.fbaAvailable) : QVariant(QStringLiteral("—"));
+        case ColFbaNa:
+            return item.fbaInv.naAvail >= 0 ? QVariant(item.fbaInv.naAvail) : QVariant(QStringLiteral("—"));
+        case ColInbNa:
+            return item.fbaInv.naInbound >= 0 ? QVariant(item.fbaInv.naInbound) : QVariant(QStringLiteral("—"));
+        case ColFbaEu:
+            return item.fbaInv.euAvail >= 0 ? QVariant(item.fbaInv.euAvail) : QVariant(QStringLiteral("—"));
+        case ColInbEu:
+            return item.fbaInv.euInbound >= 0 ? QVariant(item.fbaInv.euInbound) : QVariant(QStringLiteral("—"));
         case ColCjStock:
             return item.cjStock;
         case ColBuyQty:
@@ -1039,8 +1148,10 @@ QVariant TreeAmzFbmOfferModel::data(const QModelIndex &idx, int role) const
             formatFbmPreview(item, &tip);
             return tip;
         }
-        return tr("FBA SKU: %1\nFBM SKU: %2\nASIN: %3\nType: %4\nColor: %5 · Size: %6\nCJ Variant SKU: %7\nCJ VID: %8")
-            .arg(item.sku, item.fbmSku, item.asin, item.productType, item.color, item.sizeFr,
+        return tr("FBA SKU: %1\nFBM SKU: %2\nASIN: %3\nType: %4\nCreated: %5\nColor: %6 · Size: %7\nCJ Variant SKU: %8\nCJ VID: %9")
+            .arg(item.sku, item.fbmSku, item.asin, item.productType,
+                 item.createdDate.isValid() ? item.createdDate.toString(Qt::ISODate) : tr("Unknown"),
+                 item.color, item.sizeFr,
                  item.cjVariantSku.isEmpty() ? tr("(unmapped)") : item.cjVariantSku,
                  item.cjVid.isEmpty() ? tr("(unmapped)") : item.cjVid);
     }
@@ -1166,4 +1277,54 @@ bool TreeAmzFbmOfferModel::setData(const QModelIndex &idx, const QVariant &value
     }
 
     return false;
+}
+
+AmzFbmOfferViewProxy::AmzFbmOfferViewProxy(QObject *parent)
+    : QSortFilterProxyModel(parent)
+{
+    setDynamicSortFilter(false);
+}
+
+void AmzFbmOfferViewProxy::setHideUnselected(bool hide)
+{
+    if (m_hideUnselected == hide)
+        return;
+    m_hideUnselected = hide;
+    invalidateFilter();
+}
+
+void AmzFbmOfferViewProxy::refreshFilter()
+{
+    if (m_hideUnselected)
+        invalidateFilter();
+}
+
+bool AmzFbmOfferViewProxy::filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const
+{
+    if (!m_hideUnselected)
+        return true;
+    const auto *model = qobject_cast<const TreeAmzFbmOfferModel *>(sourceModel());
+    if (!model)
+        return true;
+
+    const auto &groups = model->groups();
+    if (!sourceParent.isValid()) {
+        // Parent group: hidden ONLY if all children are unchecked.
+        if (sourceRow < 0 || sourceRow >= groups.size())
+            return false;
+        for (const auto &child : groups[sourceRow].children) {
+            if (child.checked)
+                return true;
+        }
+        return false;
+    }
+
+    // Child variation row: hidden if unchecked.
+    const int gIdx = sourceParent.row();
+    if (gIdx < 0 || gIdx >= groups.size())
+        return false;
+    const auto &children = groups[gIdx].children;
+    if (sourceRow < 0 || sourceRow >= children.size())
+        return false;
+    return children[sourceRow].checked;
 }

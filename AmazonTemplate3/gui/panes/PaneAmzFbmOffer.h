@@ -18,6 +18,7 @@ class CatalogFilterWidget;
 class QCheckBox;
 class QLabel;
 class QPushButton;
+class QRadioButton;
 class QSpinBox;
 class QTreeView;
 
@@ -30,6 +31,7 @@ public:
     ~PaneAmzFbmOffer() override;
 
     TreeAmzFbmOfferModel *model() const { return m_model; }
+    AmzFbmOfferViewProxy *proxyModel() const { return m_proxy; }
     CatalogFilterWidget *filterWidget() const { return m_filterWidget; }
 
 private:
@@ -40,6 +42,8 @@ private:
     void loadCachedCatalogAndSales();
     void loadCachedRegionalSales();
     void saveCachedRegionalSales() const;
+    void loadCachedRegionalInventory();
+    void saveCachedRegionalInventory() const;
     void loadCachedCjStock();
     void saveCachedCjStock() const;
     void rebuildFilterChoices();
@@ -59,6 +63,10 @@ private:
     std::unique_ptr<AmazonCatalogApi> createCatalogApi() const;
 
     QCoro::Task<void> retrieveCatalogAndSales();
+    QCoro::Task<void> refreshFbaStockOnly();
+    QCoro::Task<void> fetchRegionalFbaInventory(QSet<QString> selectedMarketplaceIds,
+                                                std::function<void(const QString &)> log,
+                                                std::function<void(const QString &, int, int, const QString &)> progress);
     QCoro::Task<void> createCjPreInventoryOrder();
     QCoro::Task<void> retrieveCjStockAndSyncFbm();
 
@@ -66,9 +74,13 @@ private:
     QSettings m_settings;
     CjSkuMappingStore m_mappingStore;
     TreeAmzFbmOfferModel *m_model = nullptr;
+    AmzFbmOfferViewProxy *m_proxy = nullptr;
 
     CatalogFilterWidget *m_filterWidget = nullptr;
     QSpinBox *m_spinMaxFbaStock = nullptr;
+    QCheckBox *m_checkHideUnselected = nullptr;
+    QRadioButton *m_radioSortSmart = nullptr;
+    QRadioButton *m_radioSortRecent = nullptr;
     QSpinBox *m_spinOrderQty = nullptr;
     QSpinBox *m_spinTriggerMaxStock = nullptr;
     QLabel *m_labelPriceDeltas = nullptr;
@@ -87,8 +99,10 @@ private:
     QList<Pricing::Row> m_cachedRows;
     QHash<QString, QString> m_parentSkuBySkuLower;
     QHash<QString, TreeAmzFbmOfferModel::RegionalSales> m_regionalSalesBySkuLower;
+    QHash<QString, TreeAmzFbmOfferModel::RegionalInventory> m_regionalInvBySkuLower;
     QHash<QString, int> m_cjStockBySkuLower;
     QString m_salesSourceSummary;
+    QString m_invSourceSummary;
 
     bool m_loading = true;
     bool m_busy = false;

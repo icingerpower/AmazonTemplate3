@@ -1,15 +1,18 @@
 #pragma GCC optimize("O1")
 
 #include <QtTest>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QEventLoop>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLineEdit>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QSettings>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -163,6 +166,7 @@ private slots:
     void treeModelCheckStateDefaultAndActionsScopedToChecked();
     void fbmPriceDeltaLocalCurrencyConversion();
     void paneAmzFbmOfferPresetsAndSelection();
+    void hideUnselectedAndRecentFirstSorting();
 };
 
 void AmzFbmOfferTests::inventoryFactoryExplicitFbaLookup()
@@ -655,24 +659,38 @@ void AmzFbmOfferTests::treeModelCheckStateDefaultAndActionsScopedToChecked()
     QCOMPARE(model.checkedVariationCount(), 0);
     QVERIFY(model.plannedFbmActions(markets).isEmpty());
 
-    // Special check flags: Color with sales only, No FBA inventory, and both combined.
+    // Special check flags: Color with sales only, No FBA NA/EU inventory & inbound, and combinations.
     TreeAmzFbmOfferModel specialModel;
     specialModel.setMarkets(markets);
     const QList<Pricing::Row> specialRows{
-        // Color Black has 20 sales on size 39; size 44 has 0 FBA stock, size 45 has 5 FBA stock.
+        // Color Black has 20 sales on size 39; size 44 has 0 EU avail + 0 EU inb + 3 NA avail;
+        // size 45 has 0 EU avail + 4 EU inbound + 0 NA avail + 0 NA inbound.
         makeShoeRow(QStringLiteral("CJNS3333333-BLK-39"), QStringLiteral("B0C1"), QStringLiteral("Black"), QStringLiteral("39"), QStringLiteral("SHOE"), 39.99, -1.0, 2),
         makeShoeRow(QStringLiteral("CJNS3333333-BLK-44"), QStringLiteral("B0C2"), QStringLiteral("Black"), QStringLiteral("44"), QStringLiteral("SHOE"), 39.99, -1.0, 0),
-        makeShoeRow(QStringLiteral("CJNS3333333-BLK-45"), QStringLiteral("B0C3"), QStringLiteral("Black"), QStringLiteral("45"), QStringLiteral("SHOE"), 39.99, -1.0, 5),
-        // Color White has 0 sales; size 44 has unknown (-1) FBA stock (treated as no FBA stock).
+        makeShoeRow(QStringLiteral("CJNS3333333-BLK-45"), QStringLiteral("B0C3"), QStringLiteral("Black"), QStringLiteral("45"), QStringLiteral("SHOE"), 39.99, -1.0, 0),
+        // Color White has 0 sales; size 44 has 0 across NA & EU.
         makeShoeRow(QStringLiteral("CJNS3333333-WHT-44"), QStringLiteral("B0C4"), QStringLiteral("White"), QStringLiteral("44"), QStringLiteral("SHOE"), 39.99, -1.0, -1),
     };
     QHash<QString, TreeAmzFbmOfferModel::RegionalSales> specialSales;
     specialSales.insert(QStringLiteral("cjns3333333-blk-39"), {0, 20, 0});
-    specialModel.setCatalogData(specialRows, {}, specialSales);
+    QHash<QString, TreeAmzFbmOfferModel::RegionalInventory> specialInv;
+    specialInv.insert(QStringLiteral("cjns3333333-blk-44"), {3, 0, 0, 0, -1, -1});  // NA avail=3, EU avail=0, EU inb=0
+    specialInv.insert(QStringLiteral("cjns3333333-blk-45"), {0, 0, 0, 4, -1, -1});  // NA=0, EU avail=0, EU inb=4
+    specialInv.insert(QStringLiteral("cjns3333333-wht-44"), {0, 0, 0, 0, -1, -1});  // All 0, no sales
+    specialModel.setCatalogData(specialRows, {}, specialSales, specialInv);
     PricingFilterProxy::Filter bigOnly;
     bigOnly.sizeFrom = QStringLiteral("44");
     specialModel.setFilter(bigOnly);
-    QCOMPARE(specialModel.totalVariationCount(), 3); // BLK-44 (sales, FBA=0), BLK-45 (sales, FBA=5), WHT-44 (no sales, FBA=-1)
+    QCOMPARE(specialModel.totalVariationCount(), 3);
+
+    // Verify per-region FBA & Inbound columns on parent & child rows!
+    const QModelIndex blkGroup = specialModel.index(0, 0);
+    QCOMPARE(specialModel.data(specialModel.index(0, TreeAmzFbmOfferModel::ColFbaNa)).toInt(), 3);
+    QCOMPARE(specialModel.data(specialModel.index(0, TreeAmzFbmOfferModel::ColInbNa)).toInt(), 0);
+    QCOMPARE(specialModel.data(specialModel.index(0, TreeAmzFbmOfferModel::ColFbaEu)).toInt(), 0);
+    QCOMPARE(specialModel.data(specialModel.index(0, TreeAmzFbmOfferModel::ColInbEu)).toInt(), 4);
+    QCOMPARE(specialModel.data(specialModel.index(0, TreeAmzFbmOfferModel::ColFbaNa, blkGroup)).toInt(), 3);
+    QCOMPARE(specialModel.data(specialModel.index(1, TreeAmzFbmOfferModel::ColInbEu, blkGroup)).toInt(), 4);
 
     // 1) Color with sales only -> BLK-44 and BLK-45 (2)
     TreeAmzFbmOfferModel::SpecialCheckCriteria cSalesOnly;
@@ -681,21 +699,25 @@ void AmzFbmOfferTests::treeModelCheckStateDefaultAndActionsScopedToChecked()
     specialModel.applySpecialCheck(cSalesOnly);
     QCOMPARE(specialModel.checkedVariationCount(), 2);
 
-    // 2) No FBA inventory only -> BLK-44 (0) and WHT-44 (-1) (2)
-    TreeAmzFbmOfferModel::SpecialCheckCriteria cNoFbaOnly;
-    cNoFbaOnly.noFbaInventoryOnly = true;
-    QCOMPARE(specialModel.countMatchingSpecialCheck(cNoFbaOnly), 2);
-    specialModel.applySpecialCheck(cNoFbaOnly);
-    QCOMPARE(specialModel.checkedVariationCount(), 2);
-
-    // 3) Both flags combined -> only BLK-44 (1)
-    TreeAmzFbmOfferModel::SpecialCheckCriteria cBoth;
-    cBoth.colorWithSalesOnly = true;
-    cBoth.noFbaInventoryOnly = true;
-    QCOMPARE(specialModel.countMatchingSpecialCheck(cBoth), 1);
-    specialModel.applySpecialCheck(cBoth);
+    // 2) No FBA EU inventory + No FBA EU inbound + Color with sales -> only BLK-44 (BLK-45 has 4 EU inbound!)
+    TreeAmzFbmOfferModel::SpecialCheckCriteria cEuEmpty;
+    cEuEmpty.colorWithSalesOnly = true;
+    cEuEmpty.noFbaEuOnly = true;
+    cEuEmpty.noInbEuOnly = true;
+    QCOMPARE(specialModel.countMatchingSpecialCheck(cEuEmpty), 1);
+    specialModel.applySpecialCheck(cEuEmpty);
     QCOMPARE(specialModel.checkedVariationCount(), 1);
     QCOMPARE(specialModel.checkedVariations().first().sku, QStringLiteral("CJNS3333333-BLK-44"));
+
+    // 3) No FBA NA inventory + Color with sales -> only BLK-45 (BLK-44 has 3 NA avail!)
+    TreeAmzFbmOfferModel::SpecialCheckCriteria cNaEmpty;
+    cNaEmpty.colorWithSalesOnly = true;
+    cNaEmpty.noFbaNaOnly = true;
+    cNaEmpty.noInbNaOnly = true;
+    QCOMPARE(specialModel.countMatchingSpecialCheck(cNaEmpty), 1);
+    specialModel.applySpecialCheck(cNaEmpty);
+    QCOMPARE(specialModel.checkedVariationCount(), 1);
+    QCOMPARE(specialModel.checkedVariations().first().sku, QStringLiteral("CJNS3333333-BLK-45"));
 }
 
 void AmzFbmOfferTests::fbmPriceDeltaLocalCurrencyConversion()
@@ -773,17 +795,35 @@ void AmzFbmOfferTests::paneAmzFbmOfferPresetsAndSelection()
     sf.write(QJsonDocument(salesV2).toJson(QJsonDocument::Compact));
     sf.close();
 
-    // Seed AmazonCache/inventory + PaneStoreStockCache/available in settings.ini to verify FBA Stock hydration.
+    // Seed AmazonCache/inventory (EU available + inbound) + fbm/regional_inventory.json (NA available + inbound)
     QSettings settings(dir.path() + QStringLiteral("/settings.ini"), QSettings::IniFormat);
     settings.setValue(QStringLiteral("AmazonCache/inventory"),
                       QString::fromUtf8(QJsonDocument(QJsonArray{
                           QJsonObject{{QStringLiteral("sku"), QStringLiteral("CJNS5555555-BLK-45")},
                                       {QStringLiteral("asin"), QStringLiteral("B0S45")},
-                                      {QStringLiteral("available"), 7}},
+                                      {QStringLiteral("available"), 7},
+                                      {QStringLiteral("inbound"), 3}},
                       }).toJson(QJsonDocument::Compact)));
     settings.sync();
 
+    QDir(dir.path()).mkpath(QStringLiteral("fbm"));
+    QFile invFile(dir.path() + QStringLiteral("/fbm/regional_inventory.json"));
+    QVERIFY(invFile.open(QIODevice::WriteOnly));
+    invFile.write(QJsonDocument(QJsonObject{
+        {QStringLiteral("updatedUtc"), QStringLiteral("2026-12-10T07:00:00Z")},
+        {QStringLiteral("skus"), QJsonObject{
+            {QStringLiteral("cjns5555555-blk-45"), QJsonObject{
+                {QStringLiteral("naAvail"), 2},
+                {QStringLiteral("naInb"), 5},
+                {QStringLiteral("euAvail"), -1},
+                {QStringLiteral("euInb"), -1},
+            }},
+        }},
+    }).toJson(QJsonDocument::Compact));
+    invFile.close();
+
     PaneAmzFbmOffer pane{QDir(dir.path())};
+    QVERIFY(pane.findChild<QPushButton *>(QStringLiteral("buttonRefreshFbaStock")) != nullptr);
     auto *presets = pane.findChild<QComboBox *>(QStringLiteral("comboBoxFilters"));
     QVERIFY(presets != nullptr);
     QCOMPARE(presets->count(), 3); // Default + Shoes big size (EU >= 44) + Shoes small size (EU <= 36)
@@ -796,12 +836,17 @@ void AmzFbmOfferTests::paneAmzFbmOfferPresetsAndSelection()
     QCOMPARE(pane.model()->groups().first().colorSales90.jp, 4);
     QCOMPARE(pane.model()->groups().first().colorSales90.total(), 34);
 
-    // Switch to Shoes big size (EU >= 44) -> only size 45 visible, still keeps full color sales (34) + FBA stock (7)!
+    // Switch to Shoes big size (EU >= 44) -> only size 45 visible, keeps full color sales (34) + NA/EU avail & inbound!
     presets->setCurrentIndex(1);
     QCOMPARE(pane.model()->totalVariationCount(), 1);
     QCOMPARE(pane.model()->checkedVariationCount(), 1);
-    QCOMPARE(pane.model()->checkedVariations().first().sizeFr, QStringLiteral("45"));
-    QCOMPARE(pane.model()->checkedVariations().first().fbaAvailable, 7);
+    const auto &v45 = pane.model()->checkedVariations().first();
+    QCOMPARE(v45.sizeFr, QStringLiteral("45"));
+    QCOMPARE(v45.fbaInv.naAvail, 2);
+    QCOMPARE(v45.fbaInv.naInbound, 5);
+    QCOMPARE(v45.fbaInv.euAvail, 7);
+    QCOMPARE(v45.fbaInv.euInbound, 3);
+    QCOMPARE(v45.fbaAvailable, 9);
     QCOMPARE(pane.model()->groups().first().colorSales90.total(), 34);
 
     // Switch to Shoes small size (EU <= 36) -> only size 35 visible and checked.
@@ -812,10 +857,118 @@ void AmzFbmOfferTests::paneAmzFbmOfferPresetsAndSelection()
 
     // Uncheck all / Check all / Special check buttons exist and work.
     QVERIFY(pane.findChild<QPushButton *>(QStringLiteral("buttonSpecialCheck")) != nullptr);
+    auto *hideCb = pane.findChild<QCheckBox *>(QStringLiteral("checkHideUnselected"));
+    auto *smartRb = pane.findChild<QRadioButton *>(QStringLiteral("radioSortSmart"));
+    auto *recentRb = pane.findChild<QRadioButton *>(QStringLiteral("radioSortRecent"));
+    QVERIFY(hideCb && smartRb && recentRb);
+    QVERIFY(!hideCb->isChecked());
+    QVERIFY(smartRb->isChecked());
+    QVERIFY(!recentRb->isChecked());
+
     pane.findChild<QPushButton *>(QStringLiteral("buttonUncheckAll"))->click();
     QCOMPARE(pane.model()->checkedVariationCount(), 0);
     pane.findChild<QPushButton *>(QStringLiteral("buttonCheckAll"))->click();
     QCOMPARE(pane.model()->checkedVariationCount(), 1);
+
+    // Double-clicking a SKU cell opens a read-only selectable QLineEdit without enabling EditRole.
+    auto *tree = pane.findChild<QTreeView *>(QStringLiteral("treeAmzFbmOffer"));
+    QVERIFY(tree != nullptr);
+    const QModelIndex groupIdx = tree->model()->index(0, TreeAmzFbmOfferModel::ColImageSku);
+    const QModelIndex skuIdx = tree->model()->index(0, TreeAmzFbmOfferModel::ColImageSku, groupIdx);
+    QVERIFY(!(tree->model()->flags(skuIdx) & Qt::ItemIsEditable));
+    QVERIFY(!tree->model()->setData(skuIdx, QStringLiteral("MODIFIED"), Qt::EditRole));
+    QMetaObject::invokeMethod(tree, "doubleClicked", Qt::DirectConnection, Q_ARG(QModelIndex, skuIdx));
+    auto *copyEdit = tree->viewport()->findChild<QLineEdit *>(QStringLiteral("lineEditCopySku"));
+    QVERIFY(copyEdit != nullptr);
+    QVERIFY(copyEdit->isReadOnly());
+    QCOMPARE(copyEdit->text(), QStringLiteral("CJNS5555555-BLK-35"));
+    QCOMPARE(copyEdit->selectedText(), QStringLiteral("CJNS5555555-BLK-35"));
+}
+
+void AmzFbmOfferTests::hideUnselectedAndRecentFirstSorting()
+{
+    TreeAmzFbmOfferModel model;
+    AmzFbmOfferViewProxy proxy;
+    proxy.setSourceModel(&model);
+    QObject::connect(&model, &TreeAmzFbmOfferModel::selectionSummaryChanged,
+                     &proxy, &AmzFbmOfferViewProxy::refreshFilter);
+
+    const QList<Pricing::Market> markets{
+        {QStringLiteral("A13V1IB3VIYZZH"), QStringLiteral("FR"), QStringLiteral("EUR"), QStringLiteral("Europe"), 1.0, true},
+    };
+    model.setMarkets(markets);
+
+    // Older bestseller (created 2024-01-10, 50 sales) vs Newer product (created 2026-11-20, 2 sales) vs Unknown date (0 sales)
+    auto old1 = makeShoeRow(QStringLiteral("CJNS1000001-BLK-44"), QStringLiteral("B0O1"), QStringLiteral("Black"), QStringLiteral("44"), QStringLiteral("SHOE"), 39.99);
+    old1.created = QDate(2024, 1, 10);
+    auto old2 = makeShoeRow(QStringLiteral("CJNS1000001-BLK-45"), QStringLiteral("B0O2"), QStringLiteral("Black"), QStringLiteral("45"), QStringLiteral("SHOE"), 39.99);
+    old2.created = QDate(2024, 1, 10);
+
+    auto recent1 = makeShoeRow(QStringLiteral("CJNS2000002-RED-44"), QStringLiteral("B0R1"), QStringLiteral("Red"), QStringLiteral("44"), QStringLiteral("SHOE"), 39.99);
+    recent1.created = QDate(2026, 11, 20);
+
+    auto noDate1 = makeShoeRow(QStringLiteral("CJNS3000003-BLU-44"), QStringLiteral("B0N1"), QStringLiteral("Blue"), QStringLiteral("44"), QStringLiteral("SHOE"), 39.99);
+
+    QHash<QString, TreeAmzFbmOfferModel::RegionalSales> sales;
+    sales.insert(QStringLiteral("cjns1000001-blk-44"), {0, 50, 0});
+    sales.insert(QStringLiteral("cjns2000002-red-44"), {0, 2, 0});
+
+    model.setCatalogData({old1, old2, recent1, noDate1}, {}, sales);
+
+    // 1. Default Smart sorting: bestseller first (CJNS1000001), then CJNS2000002, then CJNS3000003
+    QCOMPARE(model.sortMode(), TreeAmzFbmOfferModel::SortMode::Smart);
+    QCOMPARE(model.groups().size(), 3);
+    QCOMPARE(model.groups()[0].cjParentSpu, QStringLiteral("CJNS1000001"));
+    QCOMPARE(model.groups()[1].cjParentSpu, QStringLiteral("CJNS2000002"));
+    QCOMPARE(model.groups()[2].cjParentSpu, QStringLiteral("CJNS3000003"));
+
+    // 2. Test Hide unselected via proxy:
+    //    - Uncheck only child 0 (size 44) of CJNS1000001 (size 45 stays checked) -> parent stays visible with 1 child
+    //    - Uncheck the only child of CJNS3000003 -> parent CJNS3000003 is hidden
+    const QModelIndex p0 = model.index(0, TreeAmzFbmOfferModel::ColImageSku);
+    const QModelIndex p2 = model.index(2, TreeAmzFbmOfferModel::ColImageSku);
+    QVERIFY(model.setData(model.index(0, TreeAmzFbmOfferModel::ColImageSku, p0), Qt::Unchecked, Qt::CheckStateRole));
+    QVERIFY(model.setData(model.index(0, TreeAmzFbmOfferModel::ColImageSku, p2), Qt::Unchecked, Qt::CheckStateRole));
+
+    // Before enabling Hide unselected: all 3 parents and all children visible.
+    QCOMPARE(proxy.rowCount(), 3);
+    QCOMPARE(proxy.rowCount(proxy.index(0, 0)), 2);
+
+    // Enable Hide unselected: CJNS3000003 hidden, CJNS1000001 visible with only 1 checked child (size 45).
+    proxy.setHideUnselected(true);
+    QCOMPARE(proxy.rowCount(), 2);
+    QCOMPARE(proxy.index(0, 0).data(TreeAmzFbmOfferModel::CjParentSpuRole).toString(), QStringLiteral("CJNS1000001"));
+    QCOMPARE(proxy.rowCount(proxy.index(0, 0)), 1);
+    QCOMPARE(proxy.index(0, 0, proxy.index(0, 0)).data(TreeAmzFbmOfferModel::SkuRole).toString(),
+             QStringLiteral("CJNS1000001-BLK-45"));
+    QCOMPARE(proxy.index(1, 0).data(TreeAmzFbmOfferModel::CjParentSpuRole).toString(), QStringLiteral("CJNS2000002"));
+
+    // Uncheck remaining child of CJNS1000001 while Hide unselected is active -> parent CJNS1000001 hides immediately!
+    QVERIFY(model.setData(model.index(1, TreeAmzFbmOfferModel::ColImageSku, p0), Qt::Unchecked, Qt::CheckStateRole));
+    QCOMPARE(proxy.rowCount(), 1);
+    QCOMPARE(proxy.index(0, 0).data(TreeAmzFbmOfferModel::CjParentSpuRole).toString(), QStringLiteral("CJNS2000002"));
+
+    // Disable Hide unselected -> all 3 groups & 4 variations reappear with check states intact.
+    proxy.setHideUnselected(false);
+    QCOMPARE(proxy.rowCount(), 3);
+    QCOMPARE(model.checkedVariationCount(), 1);
+
+    // 3. Switch to Recent first: CJNS2000002 (2026-11-20) -> CJNS1000001 (2024-01-10) -> CJNS3000003 (no date),
+    //    preserving check state (still 1 checked)!
+    model.setSortMode(TreeAmzFbmOfferModel::SortMode::RecentFirst);
+    QCOMPARE(model.groups()[0].cjParentSpu, QStringLiteral("CJNS2000002"));
+    QCOMPARE(model.groups()[1].cjParentSpu, QStringLiteral("CJNS1000001"));
+    QCOMPARE(model.groups()[2].cjParentSpu, QStringLiteral("CJNS3000003"));
+    QCOMPARE(model.checkedVariationCount(), 1);
+    QCOMPARE(model.data(model.index(0, TreeAmzFbmOfferModel::ColCreated)).toString(), QStringLiteral("2026-11-20"));
+    QCOMPARE(model.data(model.index(1, TreeAmzFbmOfferModel::ColCreated)).toString(), QStringLiteral("2024-01-10"));
+    QCOMPARE(model.data(model.index(2, TreeAmzFbmOfferModel::ColCreated)).toString(), QStringLiteral("—"));
+    QCOMPARE(model.data(model.index(0, TreeAmzFbmOfferModel::ColCreated, model.index(0, 0))).toString(),
+             QStringLiteral("2026-11-20"));
+
+    // Switch back to Smart sorting -> CJNS1000001 returns to top.
+    model.setSortMode(TreeAmzFbmOfferModel::SortMode::Smart);
+    QCOMPARE(model.groups()[0].cjParentSpu, QStringLiteral("CJNS1000001"));
 }
 
 QTEST_MAIN(AmzFbmOfferTests)

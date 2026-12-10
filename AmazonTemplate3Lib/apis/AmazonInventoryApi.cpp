@@ -326,8 +326,13 @@ QCoro::Task<void> AmazonInventoryApi::fetchFbaInventoryReport(
 
     // Steps 1+2: create report and poll, with up to 3 attempts total.
     // Amazon occasionally returns FATAL transiently; we retry after 30 s.
+    m_lastError.clear();
+    if (readCancelled())
+        co_return;
     QString token;
     co_await _getAccessToken(&token);
+    if (readCancelled())
+        co_return;
     if (token.isEmpty()) {
         if (m_lastError.isEmpty()) m_lastError = QStringLiteral("No LWA access token");
         co_return;
@@ -336,14 +341,17 @@ QCoro::Task<void> AmazonInventoryApi::fetchFbaInventoryReport(
     QString reportDocumentId;
     static const int kMaxReportAttempts = 3;
     for (int outerAttempt = 0; outerAttempt < kMaxReportAttempts; ++outerAttempt) {
+        if (readCancelled())
+            co_return;
         if (outerAttempt > 0) {
             progress(QStringLiteral("  Retrying report creation in 30 s… (attempt %1/%2)")
                 .arg(outerAttempt + 1).arg(kMaxReportAttempts));
-            QTimer retryTimer;
-            retryTimer.setSingleShot(true);
-            retryTimer.start(30000);
-            co_await qCoro(&retryTimer).waitForTimeout();
+            co_await AmazonRead::delay(30000, m_cancelled);
+            if (readCancelled())
+                co_return;
             co_await _getAccessToken(&token);
+            if (readCancelled())
+                co_return;
         }
 
         // Step 1: create report
@@ -358,11 +366,12 @@ QCoro::Task<void> AmazonInventoryApi::fetchFbaInventoryReport(
             {QStringLiteral("marketplaceIds"), QJsonArray{m_marketplaceId}}
         });
         QNetworkReply *createReply = _nam()->post(createReq, bodyDoc.toJson());
-        co_await qCoro(createReply).waitForFinished();
-
+        co_await AmazonRead::wait(createReply, m_cancelled);
         const int createStatus = createReply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QByteArray createData = createReply->readAll();
         createReply->deleteLater();
+        if (readCancelled())
+            co_return;
 
         if (createStatus != 202) {
             m_lastError = QStringLiteral("Report create HTTP %1 — %2")
@@ -383,20 +392,23 @@ QCoro::Task<void> AmazonInventoryApi::fetchFbaInventoryReport(
         QUrl pollUrl(QStringLiteral("https://%1/reports/2021-06-30/reports/%2")
                      .arg(endpointForMarketplace(m_marketplaceId), reportId));
         for (int attempt = 0; attempt < 30; ++attempt) {
-            QTimer pollTimer;
-            pollTimer.setSingleShot(true);
-            pollTimer.start(10000);
-            co_await qCoro(&pollTimer).waitForTimeout();
+            co_await AmazonRead::delay(10000, m_cancelled);
+            if (readCancelled())
+                co_return;
 
             co_await _getAccessToken(&token);
+            if (readCancelled())
+                co_return;
             QNetworkRequest pollReq(pollUrl);
             pollReq.setRawHeader("x-amz-access-token", token.toUtf8());
             pollReq.setRawHeader("Accept", "application/json");
 
             QNetworkReply *pollReply = _nam()->get(pollReq);
-            co_await qCoro(pollReply).waitForFinished();
+            co_await AmazonRead::wait(pollReply, m_cancelled);
             const QByteArray pollData = pollReply->readAll();
             pollReply->deleteLater();
+            if (readCancelled())
+                co_return;
 
             const QJsonObject reportObj = QJsonDocument::fromJson(pollData).object();
             const QString ps = reportObj.value(QStringLiteral("processingStatus")).toString();
@@ -404,6 +416,11 @@ QCoro::Task<void> AmazonInventoryApi::fetchFbaInventoryReport(
             if (ps == QStringLiteral("DONE")) {
                 reportDocumentId = reportObj.value(QStringLiteral("reportDocumentId")).toString();
                 break;
+            }
+            if (ps == QStringLiteral("DONE_NO_DATA")) {
+                m_lastError.clear();
+                progress(QStringLiteral("  Report DONE_NO_DATA (0 FBA items in this marketplace)"));
+                co_return;
             }
             if (ps == QStringLiteral("FATAL") || ps == QStringLiteral("CANCELLED")) {
                 progress(QStringLiteral("  Report returned %1").arg(ps));

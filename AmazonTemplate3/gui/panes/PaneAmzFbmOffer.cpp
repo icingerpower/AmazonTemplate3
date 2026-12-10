@@ -5,9 +5,12 @@
 #include "SettingsTable.h"
 #include "TableCurrencyRates.h"
 #include "apis/AmazonCatalogApi.h"
+#include "apis/AmazonInventoryApi.h"
+#include "apis/ReadRequestControl.h"
 #include "marketplaces/AbstractApiSettingsSection.h"
 #include "workingdirectory/WorkingDirectoryManager.h"
 
+#include <QButtonGroup>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
@@ -16,19 +19,23 @@
 #include <QDoubleSpinBox>
 #include <QFile>
 #include <QFileDialog>
+#include <QFocusEvent>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPointer>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QSaveFile>
 #include <QScopeGuard>
+#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTableWidget>
@@ -295,6 +302,40 @@ private:
     QCoro::Task<void> m_fetchTask;
 };
 
+// Lightweight read-only overlay QLineEdit for selecting & copying SKUs on double-click
+// without making ColImageSku editable or touching Qt::EditRole.
+class ReadOnlyCopyLineEdit : public QLineEdit
+{
+public:
+    explicit ReadOnlyCopyLineEdit(const QString &text, QWidget *parent = nullptr)
+        : QLineEdit(text, parent)
+    {
+        setObjectName(QStringLiteral("lineEditCopySku"));
+        setReadOnly(true);
+        setFrame(true);
+        selectAll();
+    }
+
+protected:
+    void keyPressEvent(QKeyEvent *e) override
+    {
+        if (e->key() == Qt::Key_Escape || e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
+            e->accept();
+            deleteLater();
+            return;
+        }
+        QLineEdit::keyPressEvent(e);
+    }
+
+    void focusOutEvent(QFocusEvent *e) override
+    {
+        QLineEdit::focusOutEvent(e);
+        // Keep open while the right-click context menu ("Copy") is active.
+        if (e->reason() != Qt::PopupFocusReason)
+            deleteLater();
+    }
+};
+
 } // namespace
 
 PaneAmzFbmOffer::PaneAmzFbmOffer(QWidget *parent)
@@ -308,14 +349,22 @@ PaneAmzFbmOffer::PaneAmzFbmOffer(const QDir &workingDir, QWidget *parent)
     , m_settings(workingDir.filePath(QStringLiteral("settings.ini")), QSettings::IniFormat)
     , m_mappingStore(workingDir)
     , m_model(new TreeAmzFbmOfferModel(this))
+    , m_proxy(new AmzFbmOfferViewProxy(this))
 {
     setObjectName(QStringLiteral("PaneAmzFbmOffer"));
+    m_proxy->setSourceModel(m_model);
 
     auto *root = new QVBoxLayout(this);
 
     // 1. Shared CatalogFilterWidget
     m_filterWidget = new CatalogFilterWidget(this);
     m_filterWidget->configurePersistence(&m_settings, QStringLiteral("amzFbmOffer"), defaultFbmPresets());
+
+    auto *btnRefreshFba = new QPushButton(tr("Refresh FBA stock"), this);
+    btnRefreshFba->setObjectName(QStringLiteral("buttonRefreshFbaStock"));
+    btnRefreshFba->setToolTip(
+        tr("Fast parallel bulk MYI reports (~20–40 s) refreshing NA & EU FBA available and inbound stock."));
+    m_filterWidget->insertTopBarWidgetBeforeRetrieve(btnRefreshFba);
 
     // Extra row inside Filtering group: Max FBA stock + Check all / Uncheck all / Expand / Collapse + counter
     auto *extraRow = new QHBoxLayout;
@@ -343,6 +392,28 @@ PaneAmzFbmOffer::PaneAmzFbmOffer(const QDir &workingDir, QWidget *parent)
     extraRow->addWidget(btnSpecialCheck);
     extraRow->addWidget(btnExpandAll);
     extraRow->addWidget(btnCollapseAll);
+
+    extraRow->addSpacing(12);
+    m_checkHideUnselected = new QCheckBox(tr("Hide unselected"), this);
+    m_checkHideUnselected->setObjectName(QStringLiteral("checkHideUnselected"));
+    m_checkHideUnselected->setChecked(false); // Always unchecked by default at startup
+    m_checkHideUnselected->setToolTip(
+        tr("Hide unchecked variations (parent color groups stay visible as long as at least one child is checked)."));
+    extraRow->addWidget(m_checkHideUnselected);
+
+    extraRow->addSpacing(12);
+    auto *sortGroup = new QButtonGroup(this);
+    m_radioSortSmart = new QRadioButton(tr("Smart sorting"), this);
+    m_radioSortSmart->setObjectName(QStringLiteral("radioSortSmart"));
+    m_radioSortSmart->setChecked(true); // Always checked by default at startup
+    m_radioSortSmart->setToolTip(tr("Group by CJ parent and rank by best-selling color (90-day NA + EU + JP sales)."));
+    m_radioSortRecent = new QRadioButton(tr("Recent first"), this);
+    m_radioSortRecent->setObjectName(QStringLiteral("radioSortRecent"));
+    m_radioSortRecent->setToolTip(tr("Sort products by most recent creation date first."));
+    sortGroup->addButton(m_radioSortSmart);
+    sortGroup->addButton(m_radioSortRecent);
+    extraRow->addWidget(m_radioSortSmart);
+    extraRow->addWidget(m_radioSortRecent);
 
     extraRow->addSpacing(12);
     m_labelSelection = new QLabel(this);
@@ -419,22 +490,47 @@ PaneAmzFbmOffer::PaneAmzFbmOffer(const QDir &workingDir, QWidget *parent)
     // 3. Tree view
     m_treeView = new QTreeView(this);
     m_treeView->setObjectName(QStringLiteral("treeAmzFbmOffer"));
-    m_treeView->setModel(m_model);
+    m_treeView->setModel(m_proxy);
     m_treeView->setAlternatingRowColors(true);
+    m_treeView->setExpandsOnDoubleClick(false);
     m_treeView->setIconSize(QSize(42, 42));
     m_treeView->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_treeView->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
-    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColImageSku, 280);
-    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColColorSize, 120);
-    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColSalesNa, 65);
-    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColSalesEu, 65);
-    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColSalesJp, 65);
-    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColSalesTotal, 75);
-    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColCjVariant, 175);
-    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColFbaStock, 75);
-    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColCjStock, 75);
-    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColBuyQty, 70);
-    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColFbmStatus, 260);
+    connect(m_treeView, &QTreeView::doubleClicked, this, [this](const QModelIndex &proxyIdx) {
+        if (!proxyIdx.isValid() || proxyIdx.column() != TreeAmzFbmOfferModel::ColImageSku)
+            return;
+        const bool isGroup = proxyIdx.data(TreeAmzFbmOfferModel::IsGroupRole).toBool();
+        const QString text = isGroup
+                                 ? proxyIdx.data(TreeAmzFbmOfferModel::CjParentSpuRole).toString()
+                                 : proxyIdx.data(TreeAmzFbmOfferModel::SkuRole).toString();
+        if (text.isEmpty())
+            return;
+        // Close any previous copy overlay first.
+        if (auto *existing = m_treeView->viewport()->findChild<QLineEdit *>(QStringLiteral("lineEditCopySku")))
+            existing->deleteLater();
+        auto *copyEdit = new ReadOnlyCopyLineEdit(text, m_treeView->viewport());
+        copyEdit->setGeometry(m_treeView->visualRect(proxyIdx));
+        copyEdit->show();
+        copyEdit->setFocus(Qt::MouseFocusReason);
+        copyEdit->selectAll();
+        connect(m_treeView->verticalScrollBar(), &QScrollBar::valueChanged, copyEdit, &QObject::deleteLater);
+        connect(m_treeView->horizontalScrollBar(), &QScrollBar::valueChanged, copyEdit, &QObject::deleteLater);
+    });
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColImageSku, 250);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColColorSize, 110);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColSalesNa, 58);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColSalesEu, 58);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColSalesJp, 58);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColSalesTotal, 68);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColCreated, 88);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColCjVariant, 155);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColFbaNa, 62);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColInbNa, 58);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColFbaEu, 62);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColInbEu, 58);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColCjStock, 64);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColBuyQty, 60);
+    m_treeView->setColumnWidth(TreeAmzFbmOfferModel::ColFbmStatus, 235);
     root->addWidget(m_treeView, 1);
 
     // 4. Bottom action bar + status
@@ -469,6 +565,7 @@ PaneAmzFbmOffer::PaneAmzFbmOffer(const QDir &workingDir, QWidget *parent)
     loadPriceDeltas();
     m_model->setOrderRules(m_spinOrderQty->value(), m_spinTriggerMaxStock->value());
     loadCachedRegionalSales();
+    loadCachedRegionalInventory();
     loadCachedCjStock();
     loadCachedCatalogAndSales();
 
@@ -478,6 +575,10 @@ PaneAmzFbmOffer::PaneAmzFbmOffer(const QDir &workingDir, QWidget *parent)
     connect(m_filterWidget, &CatalogFilterWidget::retrieveRequested, this, [this] {
         if (!m_busy)
             m_task = retrieveCatalogAndSales();
+    });
+    connect(btnRefreshFba, &QPushButton::clicked, this, [this] {
+        if (!m_busy)
+            m_task = refreshFbaStockOnly();
     });
     connect(m_spinMaxFbaStock, qOverload<int>(&QSpinBox::valueChanged), this, &PaneAmzFbmOffer::applyFilter);
     connect(m_spinOrderQty, qOverload<int>(&QSpinBox::valueChanged), this, [this](int val) {
@@ -496,7 +597,28 @@ PaneAmzFbmOffer::PaneAmzFbmOffer(const QDir &workingDir, QWidget *parent)
     connect(btnSpecialCheck, &QPushButton::clicked, this, &PaneAmzFbmOffer::onSpecialCheck);
     connect(btnExpandAll, &QPushButton::clicked, m_treeView, &QTreeView::expandAll);
     connect(btnCollapseAll, &QPushButton::clicked, m_treeView, &QTreeView::collapseAll);
-    connect(m_model, &TreeAmzFbmOfferModel::selectionSummaryChanged, this, &PaneAmzFbmOffer::updateSelectionSummary);
+    connect(m_model, &TreeAmzFbmOfferModel::selectionSummaryChanged, this, [this] {
+        m_proxy->refreshFilter();
+        updateSelectionSummary();
+        if (m_proxy->hideUnselected())
+            m_treeView->expandAll();
+    });
+    connect(m_checkHideUnselected, &QCheckBox::toggled, this, [this](bool hide) {
+        m_proxy->setHideUnselected(hide);
+        m_treeView->expandAll();
+    });
+    connect(m_radioSortSmart, &QRadioButton::toggled, this, [this](bool checked) {
+        if (checked) {
+            m_model->setSortMode(TreeAmzFbmOfferModel::SortMode::Smart);
+            m_treeView->expandAll();
+        }
+    });
+    connect(m_radioSortRecent, &QRadioButton::toggled, this, [this](bool checked) {
+        if (checked) {
+            m_model->setSortMode(TreeAmzFbmOfferModel::SortMode::RecentFirst);
+            m_treeView->expandAll();
+        }
+    });
 
     connect(btnPriceDeltas, &QPushButton::clicked, this, &PaneAmzFbmOffer::onEditPriceDeltas);
     connect(m_btnAssignCj, &QPushButton::clicked, this, &PaneAmzFbmOffer::onAssignCjVariants);
@@ -628,6 +750,53 @@ void PaneAmzFbmOffer::saveCachedRegionalSales() const
     }
 }
 
+void PaneAmzFbmOffer::loadCachedRegionalInventory()
+{
+    m_regionalInvBySkuLower.clear();
+    QFile f(m_working.filePath(QStringLiteral("fbm/regional_inventory.json")));
+    if (!f.open(QIODevice::ReadOnly))
+        return;
+    const QJsonObject root = QJsonDocument::fromJson(f.readAll()).object();
+    const QJsonObject skus = root.value(QStringLiteral("skus")).toObject();
+    for (auto it = skus.constBegin(); it != skus.constEnd(); ++it) {
+        const QJsonObject o = it.value().toObject();
+        TreeAmzFbmOfferModel::RegionalInventory inv;
+        inv.naAvail   = o.value(QStringLiteral("naAvail")).toInt(-1);
+        inv.naInbound = o.value(QStringLiteral("naInb")).toInt(-1);
+        inv.euAvail   = o.value(QStringLiteral("euAvail")).toInt(-1);
+        inv.euInbound = o.value(QStringLiteral("euInb")).toInt(-1);
+        inv.jpAvail   = o.value(QStringLiteral("jpAvail")).toInt(-1);
+        inv.jpInbound = o.value(QStringLiteral("jpInb")).toInt(-1);
+        m_regionalInvBySkuLower.insert(it.key().toLower(), inv);
+    }
+}
+
+void PaneAmzFbmOffer::saveCachedRegionalInventory() const
+{
+    const QString path = m_working.filePath(QStringLiteral("fbm/regional_inventory.json"));
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QJsonObject skus;
+    for (auto it = m_regionalInvBySkuLower.cbegin(); it != m_regionalInvBySkuLower.cend(); ++it) {
+        skus.insert(it.key(), QJsonObject{
+            {QStringLiteral("naAvail"), it.value().naAvail},
+            {QStringLiteral("naInb"),   it.value().naInbound},
+            {QStringLiteral("euAvail"), it.value().euAvail},
+            {QStringLiteral("euInb"),   it.value().euInbound},
+            {QStringLiteral("jpAvail"), it.value().jpAvail},
+            {QStringLiteral("jpInb"),   it.value().jpInbound},
+        });
+    }
+    QJsonObject root{
+        {QStringLiteral("updatedUtc"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+        {QStringLiteral("skus"), skus},
+    };
+    QSaveFile f(path);
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+        f.commit();
+    }
+}
+
 void PaneAmzFbmOffer::loadCachedCjStock()
 {
     m_cjStockBySkuLower.clear();
@@ -664,16 +833,34 @@ void PaneAmzFbmOffer::loadCachedCatalogAndSales()
     m_cachedRows = repo.cachedRows(m_markets);
     m_parentSkuBySkuLower = extractParentSkusFromCache(repo.cache());
 
-    // 1. Hydrate FBA stock when seedRows() left row.available == -1 due to scope mismatch.
-    QHash<QString, int> freshFbaAvail;
+    // 1. Hydrate per-region FBA available + inbound stock.
+    //    Priority 1: fbm/regional_inventory.json (NA & EU available + inbound)
+    //    Priority 2: AmazonCache/inventory (EU available + inbound from Marketplaces tab)
+    //    Priority 3: rowStats / PaneStoreStockCache/available (legacy EU available fallback)
+    QHash<QString, TreeAmzFbmOfferModel::RegionalInventory> effectiveInv = m_regionalInvBySkuLower;
+    QStringList invSources;
+    if (!effectiveInv.isEmpty())
+        invSources << tr("fbm/regional_inventory.json");
+
     const QJsonArray amzCacheInv =
         QJsonDocument::fromJson(m_settings.value(QStringLiteral("AmazonCache/inventory")).toString().toUtf8()).array();
+    int euFromAmzCache = 0;
     for (const QJsonValue &v : amzCacheInv) {
         const QJsonObject o = v.toObject();
         const QString skuLower = o.value(QStringLiteral("sku")).toString().trimmed().toLower();
-        if (!skuLower.isEmpty() && o.contains(QStringLiteral("available")))
-            freshFbaAvail.insert(skuLower, o.value(QStringLiteral("available")).toInt(0));
+        if (skuLower.isEmpty())
+            continue;
+        auto &dest = effectiveInv[skuLower];
+        if (dest.euAvail < 0 && o.contains(QStringLiteral("available"))) {
+            dest.euAvail = o.value(QStringLiteral("available")).toInt(0);
+            ++euFromAmzCache;
+        }
+        if (dest.euInbound < 0 && o.contains(QStringLiteral("inbound")))
+            dest.euInbound = o.value(QStringLiteral("inbound")).toInt(0);
     }
+    if (euFromAmzCache > 0)
+        invSources << tr("AmazonCache/inventory (EU)");
+
     QHash<QString, int> rowStatsAvail;
     for (const QJsonObject &rec : repo.cache().all(QStringLiteral("rowStats"))) {
         const QString skuLower = rec.value(QStringLiteral("key")).toString().trimmed().toLower();
@@ -684,21 +871,24 @@ void PaneAmzFbmOffer::loadCachedCatalogAndSales()
     const QJsonObject legacyAvail =
         QJsonDocument::fromJson(m_settings.value(QStringLiteral("PaneStoreStockCache/available")).toString().toUtf8()).object();
     for (auto &row : m_cachedRows) {
+        const QString skuLower = row.sku.trimmed().toLower();
+        auto invIt = effectiveInv.find(skuLower);
+        if (invIt != effectiveInv.end() && invIt->totalKnownAvailable() >= 0) {
+            row.available = invIt->totalKnownAvailable();
+            continue;
+        }
         if (row.available >= 0)
             continue;
-        const QString skuLower = row.sku.trimmed().toLower();
-        const auto fIt = freshFbaAvail.constFind(skuLower);
-        if (fIt != freshFbaAvail.constEnd()) {
-            row.available = fIt.value();
-        } else {
-            const auto rsIt = rowStatsAvail.constFind(skuLower);
-            if (rsIt != rowStatsAvail.constEnd()) {
-                row.available = rsIt.value();
-            } else if (legacyAvail.contains(skuLower)) {
-                row.available = legacyAvail.value(skuLower).toInt(-1);
-            }
+        const auto rsIt = rowStatsAvail.constFind(skuLower);
+        if (rsIt != rowStatsAvail.constEnd()) {
+            row.available = rsIt.value();
+        } else if (legacyAvail.contains(skuLower)) {
+            row.available = legacyAvail.value(skuLower).toInt(-1);
         }
     }
+    m_invSourceSummary = invSources.isEmpty()
+                             ? tr("FBA stock: click Refresh FBA stock")
+                             : tr("FBA stock: %1").arg(invSources.join(QStringLiteral(" + ")));
 
     // 2. Build effective 90-day regional sales (NA / EU / JP) from cached sources:
     //    Priority 1: fbm/regional_sales_90d.json (explicit Retrieve data on this tab)
@@ -795,7 +985,7 @@ void PaneAmzFbmOffer::loadCachedCatalogAndSales()
                                : tr("90d sales loaded from: %1").arg(sourcesUsed.join(QStringLiteral(" + ")));
 
     rebuildFilterChoices();
-    m_model->setCatalogData(m_cachedRows, m_parentSkuBySkuLower, effectiveSales);
+    m_model->setCatalogData(m_cachedRows, m_parentSkuBySkuLower, effectiveSales, effectiveInv);
     m_treeView->expandAll();
 }
 
@@ -828,11 +1018,11 @@ void PaneAmzFbmOffer::updateSelectionSummary()
     const int groups  = m_model->groups().size();
     m_labelSelection->setText(tr("%1 / %2 variations checked (%3 color groups)").arg(checked).arg(total).arg(groups));
     m_labelStatus->setText(
-        tr("Showing %1 color group(s), %2 variation(s) (%3 checked). %4")
+        tr("Showing %1 color group(s), %2 variation(s) (%3 checked). %4 · %5")
             .arg(groups)
             .arg(total)
             .arg(checked)
-            .arg(m_salesSourceSummary));
+            .arg(m_salesSourceSummary, m_invSourceSummary));
 }
 
 QList<Pricing::Market> PaneAmzFbmOffer::enabledFbmMarkets() const
@@ -883,12 +1073,16 @@ AmazonPricingRepository::Credentials PaneAmzFbmOffer::pricingCredentials(bool in
     AmazonPricingRepository::Credentials c;
     c.sellerEu = m_settings.value(SettingsTable::KEY_EU_SELLER_ID).toString();
     c.sellerNa = m_settings.value(SettingsTable::KEY_NA_SELLER_ID).toString();
+    c.sellerAe = m_settings.value(SettingsTable::KEY_AE_SELLER_ID).toString();
+    c.sellerSa = m_settings.value(SettingsTable::KEY_SA_SELLER_ID).toString();
     if (includeSecrets) {
         const auto *s = SettingsTable::instance();
         c.client  = s->value(SettingsTable::KEY_LWA_CLIENT_ID);
         c.secret  = s->value(SettingsTable::KEY_LWA_CLIENT_SECRET);
         c.tokenEu = s->value(SettingsTable::KEY_EU_LWA_REFRESH_TOKEN);
         c.tokenNa = s->value(SettingsTable::KEY_NA_LWA_REFRESH_TOKEN);
+        c.tokenAe = s->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN);
+        c.tokenSa = s->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN);
     }
     return c;
 }
@@ -896,7 +1090,7 @@ AmazonPricingRepository::Credentials PaneAmzFbmOffer::pricingCredentials(bool in
 std::unique_ptr<AmazonCatalogApi> PaneAmzFbmOffer::createCatalogApi() const
 {
     const auto *s = SettingsTable::instance();
-    return std::make_unique<AmazonCatalogApi>(
+    auto api = std::make_unique<AmazonCatalogApi>(
         s->value(SettingsTable::KEY_LWA_CLIENT_ID),
         s->value(SettingsTable::KEY_LWA_CLIENT_SECRET),
         s->value(SettingsTable::KEY_EU_LWA_REFRESH_TOKEN),
@@ -905,13 +1099,19 @@ std::unique_ptr<AmazonCatalogApi> PaneAmzFbmOffer::createCatalogApi() const
         m_settings.value(SettingsTable::KEY_EU_SELLER_ID).toString(),
         m_settings.value(SettingsTable::KEY_NA_SELLER_ID).toString(),
         m_settings.value(SettingsTable::KEY_JP_SELLER_ID).toString());
+    api->setMiddleEastCredentials(
+        s->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+        m_settings.value(SettingsTable::KEY_AE_SELLER_ID).toString(),
+        s->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN),
+        m_settings.value(SettingsTable::KEY_SA_SELLER_ID).toString());
+    return api;
 }
 
 void PaneAmzFbmOffer::onSpecialCheck()
 {
     QDialog dlg(this);
     dlg.setWindowTitle(tr("Special check"));
-    dlg.setMinimumWidth(340);
+    dlg.setMinimumWidth(360);
 
     auto *lay = new QVBoxLayout(&dlg);
     lay->addWidget(new QLabel(
@@ -925,12 +1125,33 @@ void PaneAmzFbmOffer::onSpecialCheck()
         m_settings.value(QStringLiteral("AmzFbmOffer/specialCheck/colorWithSalesOnly"), true).toBool());
     lay->addWidget(cbColorSales);
 
-    auto *cbNoFba = new QCheckBox(tr("No FBA inventory"), &dlg);
-    cbNoFba->setObjectName(QStringLiteral("checkSpecialNoFbaInventory"));
-    cbNoFba->setToolTip(tr("Variation has no FBA stock on hand (FBA Stock is 0 or —)."));
-    cbNoFba->setChecked(
-        m_settings.value(QStringLiteral("AmzFbmOffer/specialCheck/noFbaInventoryOnly"), true).toBool());
-    lay->addWidget(cbNoFba);
+    auto *cbNoFbaNa = new QCheckBox(tr("No FBA NA inventory"), &dlg);
+    cbNoFbaNa->setObjectName(QStringLiteral("checkSpecialNoFbaNa"));
+    cbNoFbaNa->setToolTip(tr("Variation has no NA FBA available stock (FBA NA is 0 or —)."));
+    cbNoFbaNa->setChecked(
+        m_settings.value(QStringLiteral("AmzFbmOffer/specialCheck/noFbaNaOnly"), false).toBool());
+    lay->addWidget(cbNoFbaNa);
+
+    auto *cbNoInbNa = new QCheckBox(tr("No FBA NA inbound"), &dlg);
+    cbNoInbNa->setObjectName(QStringLiteral("checkSpecialNoInbNa"));
+    cbNoInbNa->setToolTip(tr("Variation has no NA FBA inbound stock (Inb NA is 0 or —)."));
+    cbNoInbNa->setChecked(
+        m_settings.value(QStringLiteral("AmzFbmOffer/specialCheck/noInbNaOnly"), false).toBool());
+    lay->addWidget(cbNoInbNa);
+
+    auto *cbNoFbaEu = new QCheckBox(tr("No FBA EU inventory"), &dlg);
+    cbNoFbaEu->setObjectName(QStringLiteral("checkSpecialNoFbaEu"));
+    cbNoFbaEu->setToolTip(tr("Variation has no EU FBA available stock (FBA EU is 0 or —)."));
+    cbNoFbaEu->setChecked(
+        m_settings.value(QStringLiteral("AmzFbmOffer/specialCheck/noFbaEuOnly"), true).toBool());
+    lay->addWidget(cbNoFbaEu);
+
+    auto *cbNoInbEu = new QCheckBox(tr("No FBA EU inbound"), &dlg);
+    cbNoInbEu->setObjectName(QStringLiteral("checkSpecialNoInbEu"));
+    cbNoInbEu->setToolTip(tr("Variation has no EU FBA inbound stock (Inb EU is 0 or —)."));
+    cbNoInbEu->setChecked(
+        m_settings.value(QStringLiteral("AmzFbmOffer/specialCheck/noInbEuOnly"), true).toBool());
+    lay->addWidget(cbNoInbEu);
 
     auto *previewLbl = new QLabel(&dlg);
     previewLbl->setStyleSheet(QStringLiteral("color: #aaa; margin-top: 6px;"));
@@ -945,12 +1166,15 @@ void PaneAmzFbmOffer::onSpecialCheck()
     auto currentCriteria = [&]() {
         TreeAmzFbmOfferModel::SpecialCheckCriteria c;
         c.colorWithSalesOnly = cbColorSales->isChecked();
-        c.noFbaInventoryOnly = cbNoFba->isChecked();
+        c.noFbaNaOnly        = cbNoFbaNa->isChecked();
+        c.noInbNaOnly        = cbNoInbNa->isChecked();
+        c.noFbaEuOnly        = cbNoFbaEu->isChecked();
+        c.noInbEuOnly        = cbNoInbEu->isChecked();
         return c;
     };
     auto updatePreview = [&]() {
         const auto c = currentCriteria();
-        const bool anySelected = c.colorWithSalesOnly || c.noFbaInventoryOnly;
+        const bool anySelected = c.anyEnabled();
         if (okBtn)
             okBtn->setEnabled(anySelected);
         if (!anySelected) {
@@ -962,8 +1186,8 @@ void PaneAmzFbmOffer::onSpecialCheck()
                                     .arg(m_model->totalVariationCount()));
         }
     };
-    connect(cbColorSales, &QCheckBox::toggled, &dlg, updatePreview);
-    connect(cbNoFba, &QCheckBox::toggled, &dlg, updatePreview);
+    for (auto *cb : {cbColorSales, cbNoFbaNa, cbNoInbNa, cbNoFbaEu, cbNoInbEu})
+        connect(cb, &QCheckBox::toggled, &dlg, updatePreview);
     updatePreview();
 
     if (dlg.exec() != QDialog::Accepted)
@@ -971,7 +1195,10 @@ void PaneAmzFbmOffer::onSpecialCheck()
 
     const auto criteria = currentCriteria();
     m_settings.setValue(QStringLiteral("AmzFbmOffer/specialCheck/colorWithSalesOnly"), criteria.colorWithSalesOnly);
-    m_settings.setValue(QStringLiteral("AmzFbmOffer/specialCheck/noFbaInventoryOnly"), criteria.noFbaInventoryOnly);
+    m_settings.setValue(QStringLiteral("AmzFbmOffer/specialCheck/noFbaNaOnly"), criteria.noFbaNaOnly);
+    m_settings.setValue(QStringLiteral("AmzFbmOffer/specialCheck/noInbNaOnly"), criteria.noInbNaOnly);
+    m_settings.setValue(QStringLiteral("AmzFbmOffer/specialCheck/noFbaEuOnly"), criteria.noFbaEuOnly);
+    m_settings.setValue(QStringLiteral("AmzFbmOffer/specialCheck/noInbEuOnly"), criteria.noInbEuOnly);
     m_model->applySpecialCheck(criteria);
 }
 
@@ -1044,7 +1271,8 @@ void PaneAmzFbmOffer::onEditPriceDeltas()
 
 void PaneAmzFbmOffer::onAssignCjVariants()
 {
-    const auto *group = m_model->groupForIndex(m_treeView->currentIndex());
+    const QModelIndex srcIdx = m_proxy->mapToSource(m_treeView->currentIndex());
+    const auto *group = m_model->groupForIndex(srcIdx);
     if (!group) {
         QMessageBox::information(this, tr("Assign CJ Variants"),
                                  tr("Select a product/color group (or any size inside it) first."));
@@ -1209,13 +1437,304 @@ QCoro::Task<void> PaneAmzFbmOffer::retrieveCatalogAndSales()
         }
     }
 
+    // Step C: Also refresh per-region FBA available + inbound via parallel bulk MYI reports
+    if (!*m_cancelled) {
+        co_await fetchRegionalFbaInventory(
+            {},
+            log,
+            [dialog](const QString &phase, int done, int total, const QString &detail) {
+                if (dialog)
+                    dialog->progress(phase, done, total, detail);
+            });
+    }
+
     if (dialog) {
         const QString result =
             *m_cancelled         ? tr("Retrieval cancelled. Completed records were kept.")
             : !failure.isEmpty() ? tr("Finished with error: %1").arg(failure)
-                                 : tr("Catalog & 90-day regional sales retrieval finished.");
+                                 : tr("Catalog, 90-day sales & FBA available/inbound retrieval finished.");
         dialog->finish(result, !*m_cancelled && failure.isEmpty());
     }
+}
+
+QCoro::Task<void> PaneAmzFbmOffer::refreshFbaStockOnly()
+{
+    const auto creds = pricingCredentials(true);
+    const bool hasEu = !creds.tokenEu.isEmpty() && !creds.sellerEu.isEmpty();
+    const bool hasNa = !creds.tokenNa.isEmpty() && !creds.sellerNa.isEmpty();
+
+    struct CountryOption {
+        QString label;
+        QString marketplaceId;
+        bool configured;
+    };
+    const QList<CountryOption> options{
+        {tr("EU — FR / Pan-EU Mainland"), QStringLiteral("A13V1IB3VIYZZH"), hasEu},
+        {tr("EU — UK"),                   QStringLiteral("A1F83G8C2ARO7P"), hasEu},
+        {tr("NA — US"),                   QStringLiteral("ATVPDKIKX0DER"),  hasNa},
+        {tr("NA — CA"),                   QStringLiteral("A2EUQ1WTGCTBG2"), hasNa},
+        {tr("NA — MX"),                   QStringLiteral("A1AM78C64UM0Y8"), hasNa},
+    };
+
+    QDialog pickDlg(this);
+    pickDlg.setWindowTitle(tr("Refresh FBA Stock"));
+    pickDlg.setMinimumWidth(340);
+    auto *lay = new QVBoxLayout(&pickDlg);
+    lay->addWidget(new QLabel(
+        tr("Select which countries/pools to refresh (FBA available + inbound via bulk MYI reports):"),
+        &pickDlg));
+
+    QList<QPair<QString, QCheckBox *>> checks;
+    for (const auto &opt : options) {
+        auto *cb = new QCheckBox(opt.configured ? opt.label : (opt.label + tr(" (not configured)")), &pickDlg);
+        cb->setObjectName(QStringLiteral("checkRefreshFba_") + opt.marketplaceId);
+        cb->setEnabled(opt.configured);
+        cb->setChecked(opt.configured); // All configured countries selected by default
+        lay->addWidget(cb);
+        checks.append({opt.marketplaceId, cb});
+    }
+
+    auto *quickRow = new QHBoxLayout;
+    auto *btnAll = new QPushButton(tr("Select all"), &pickDlg);
+    auto *btnNone = new QPushButton(tr("Unselect all"), &pickDlg);
+    quickRow->addWidget(btnAll);
+    quickRow->addWidget(btnNone);
+    quickRow->addStretch(1);
+    lay->addLayout(quickRow);
+
+    auto *box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &pickDlg);
+    auto *okBtn = box->button(QDialogButtonBox::Ok);
+    connect(box, &QDialogButtonBox::accepted, &pickDlg, &QDialog::accept);
+    connect(box, &QDialogButtonBox::rejected, &pickDlg, &QDialog::reject);
+    lay->addWidget(box);
+
+    auto updateOk = [&]() {
+        bool any = false;
+        for (const auto &p : checks) {
+            if (p.second->isEnabled() && p.second->isChecked()) {
+                any = true;
+                break;
+            }
+        }
+        if (okBtn)
+            okBtn->setEnabled(any);
+    };
+    connect(btnAll, &QPushButton::clicked, &pickDlg, [&]() {
+        for (const auto &p : checks)
+            if (p.second->isEnabled())
+                p.second->setChecked(true);
+    });
+    connect(btnNone, &QPushButton::clicked, &pickDlg, [&]() {
+        for (const auto &p : checks)
+            if (p.second->isEnabled())
+                p.second->setChecked(false);
+    });
+    for (const auto &p : checks)
+        connect(p.second, &QCheckBox::toggled, &pickDlg, updateOk);
+    updateOk();
+
+    if (pickDlg.exec() != QDialog::Accepted)
+        co_return;
+
+    QSet<QString> selectedMps;
+    for (const auto &p : checks) {
+        if (p.second->isEnabled() && p.second->isChecked())
+            selectedMps.insert(p.first);
+    }
+    if (selectedMps.isEmpty())
+        co_return;
+
+    m_busy = true;
+    setEnabled(false);
+    m_cancelled = std::make_shared<bool>(false);
+    auto guard = qScopeGuard([this] {
+        m_busy = false;
+        setEnabled(true);
+        loadCachedCatalogAndSales();
+        applyFilter();
+    });
+
+    QPointer<PricingProgressDialog> dialog = new PricingProgressDialog(this, m_cancelled);
+    dialog->setWindowTitle(tr("Refresh FBA Stock (Available + Inbound)"));
+    dialog->setEnabled(true);
+    dialog->show();
+    auto log = [dialog](const QString &text) {
+        if (dialog)
+            dialog->appendLog(text);
+    };
+
+    co_await fetchRegionalFbaInventory(
+        selectedMps,
+        log,
+        [dialog](const QString &phase, int done, int total, const QString &detail) {
+            if (dialog)
+                dialog->progress(phase, done, total, detail);
+        });
+
+    if (dialog) {
+        dialog->finish(
+            *m_cancelled ? tr("FBA stock refresh cancelled.")
+                         : tr("Selected FBA available + inbound stock refresh complete."),
+            !*m_cancelled);
+    }
+}
+
+QCoro::Task<void> PaneAmzFbmOffer::fetchRegionalFbaInventory(
+    QSet<QString> selectedMarketplaceIds,
+    std::function<void(const QString &)> log,
+    std::function<void(const QString &, int, int, const QString &)> progress)
+{
+    const auto creds = pricingCredentials(true);
+    struct PoolSpec {
+        QString region; // "EU" or "NA" (JP skipped for now)
+        QString label;
+        QString marketplaceId;
+        QString refreshToken;
+        QString sellerId;
+    };
+
+    auto wantPool = [&](const QString &mpId) {
+        return selectedMarketplaceIds.isEmpty() || selectedMarketplaceIds.contains(mpId);
+    };
+
+    QList<PoolSpec> pools;
+    if (!creds.tokenEu.isEmpty() && !creds.sellerEu.isEmpty()) {
+        if (wantPool(QStringLiteral("A13V1IB3VIYZZH")))
+            pools << PoolSpec{QStringLiteral("EU"), QStringLiteral("EU (FR/Pan-EU)"), QStringLiteral("A13V1IB3VIYZZH"), creds.tokenEu, creds.sellerEu};
+        if (wantPool(QStringLiteral("A1F83G8C2ARO7P")))
+            pools << PoolSpec{QStringLiteral("EU"), QStringLiteral("EU (UK)"),        QStringLiteral("A1F83G8C2ARO7P"), creds.tokenEu, creds.sellerEu};
+    } else if (log && (wantPool(QStringLiteral("A13V1IB3VIYZZH")) || wantPool(QStringLiteral("A1F83G8C2ARO7P")))) {
+        log(tr("Skipping EU FBA stock report (EU credentials not configured)."));
+    }
+    if (!creds.tokenNa.isEmpty() && !creds.sellerNa.isEmpty()) {
+        if (wantPool(QStringLiteral("ATVPDKIKX0DER")))
+            pools << PoolSpec{QStringLiteral("NA"), QStringLiteral("NA (US)"), QStringLiteral("ATVPDKIKX0DER"),  creds.tokenNa, creds.sellerNa};
+        if (wantPool(QStringLiteral("A2EUQ1WTGCTBG2")))
+            pools << PoolSpec{QStringLiteral("NA"), QStringLiteral("NA (CA)"), QStringLiteral("A2EUQ1WTGCTBG2"), creds.tokenNa, creds.sellerNa};
+        if (wantPool(QStringLiteral("A1AM78C64UM0Y8")))
+            pools << PoolSpec{QStringLiteral("NA"), QStringLiteral("NA (MX)"), QStringLiteral("A1AM78C64UM0Y8"), creds.tokenNa, creds.sellerNa};
+    } else if (log && (wantPool(QStringLiteral("ATVPDKIKX0DER")) || wantPool(QStringLiteral("A2EUQ1WTGCTBG2")) || wantPool(QStringLiteral("A1AM78C64UM0Y8")))) {
+        log(tr("Skipping NA FBA stock report (NA credentials not configured)."));
+    }
+
+    if (pools.isEmpty())
+        co_return;
+
+    struct PoolResult {
+        PoolSpec spec;
+        bool ok = false;
+        QList<AmazonInventoryApi::InventorySummary> rows;
+    };
+    QList<PoolResult> results;
+    results.resize(pools.size());
+    int completed = 0;
+    const int total = pools.size();
+
+    auto runOnePool = [&](int idx) -> QCoro::Task<void> {
+        const PoolSpec spec = pools[idx];
+        results[idx].spec = spec;
+        if (*m_cancelled)
+            co_return;
+        if (log)
+            log(tr("Requesting FBA MYI inventory report for %1…").arg(spec.label));
+        if (progress)
+            progress(tr("FBA stock (MYI reports)"), completed, total, spec.label);
+
+        AmazonInventoryApi invApi(creds.client, creds.secret, spec.refreshToken, spec.sellerId, spec.marketplaceId);
+        invApi.setReadCancellation(m_cancelled);
+        QList<AmazonInventoryApi::InventorySummary> rows;
+        co_await invApi.fetchFbaInventoryReport(
+            {}, &rows,
+            [&](const QString &msg) {
+                if (log)
+                    log(QStringLiteral("[%1] %2").arg(spec.label, msg));
+            });
+        if (*m_cancelled)
+            co_return;
+        if (!invApi.lastError().isEmpty()) {
+            if (log)
+                log(tr("[%1] FBA MYI report warning: %2").arg(spec.label, invApi.lastError()));
+        } else {
+            results[idx].ok = true;
+            results[idx].rows = std::move(rows);
+            if (log)
+                log(tr("[%1] Loaded %2 FBA SKU(s) (available + inbound).").arg(spec.label).arg(results[idx].rows.size()));
+        }
+        ++completed;
+        if (progress)
+            progress(tr("FBA stock (MYI reports)"), completed, total, spec.label);
+    };
+
+    // Run all pools concurrently (EU + NA hosts in parallel; each MYI report polls in ~15–30s).
+    std::vector<QCoro::Task<void>> tasks;
+    tasks.reserve(pools.size());
+    for (int i = 0; i < pools.size(); ++i)
+        tasks.push_back(runOnePool(i));
+    co_await AmazonRead::runAll(std::move(tasks));
+
+    if (*m_cancelled)
+        co_return;
+
+    bool anyEuOk = false, anyNaOk = false;
+    for (const auto &r : results) {
+        if (!r.ok)
+            continue;
+        if (r.spec.region == QLatin1String("EU")) anyEuOk = true;
+        if (r.spec.region == QLatin1String("NA")) anyNaOk = true;
+    }
+    if (!anyEuOk && !anyNaOk)
+        co_return;
+
+    // Reset refreshed regions before summing pools, and seed 0 for SKUs listed in that region.
+    QHash<QString, TreeAmzFbmOfferModel::RegionalInventory> updated = m_regionalInvBySkuLower;
+    for (auto it = updated.begin(); it != updated.end(); ++it) {
+        if (anyEuOk) { it->euAvail = -1; it->euInbound = -1; }
+        if (anyNaOk) { it->naAvail = -1; it->naInbound = -1; }
+    }
+    for (const auto &row : m_cachedRows) {
+        const QString skuLower = row.sku.trimmed().toLower();
+        if (skuLower.isEmpty() || AmazonCatalogApi::isRefurbishedSku(row.sku))
+            continue;
+        bool inEu = false, inNa = false;
+        for (const auto &m : m_markets) {
+            if (!row.listings.value(m.id).exists)
+                continue;
+            if (m.continent == QLatin1String("Americas"))
+                inNa = true;
+            else if (m.continent != QLatin1String("Asia"))
+                inEu = true;
+        }
+        if (anyEuOk && inEu) {
+            updated[skuLower].euAvail   = 0;
+            updated[skuLower].euInbound = 0;
+        }
+        if (anyNaOk && inNa) {
+            updated[skuLower].naAvail   = 0;
+            updated[skuLower].naInbound = 0;
+        }
+    }
+
+    for (const auto &r : results) {
+        if (!r.ok)
+            continue;
+        for (const auto &s : r.rows) {
+            const QString skuLower = s.sku.trimmed().toLower();
+            if (skuLower.isEmpty())
+                continue;
+            auto &dest = updated[skuLower];
+            if (r.spec.region == QLatin1String("EU")) {
+                dest.euAvail   = qMax(0, dest.euAvail) + s.available;
+                dest.euInbound = qMax(0, dest.euInbound) + s.inbound;
+            } else if (r.spec.region == QLatin1String("NA")) {
+                dest.naAvail   = qMax(0, dest.naAvail) + s.available;
+                dest.naInbound = qMax(0, dest.naInbound) + s.inbound;
+            }
+        }
+    }
+
+    m_regionalInvBySkuLower = std::move(updated);
+    saveCachedRegionalInventory();
+    m_model->setRegionalInventory(m_regionalInvBySkuLower);
 }
 
 QCoro::Task<void> PaneAmzFbmOffer::createCjPreInventoryOrder()

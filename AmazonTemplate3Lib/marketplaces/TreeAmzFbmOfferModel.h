@@ -5,9 +5,11 @@
 #include "pricing/PricingData.h"
 #include "pricing/TableAmazonPricing.h"
 #include <QAbstractItemModel>
+#include <QDate>
 #include <QHash>
 #include <QList>
 #include <QSet>
+#include <QSortFilterProxyModel>
 #include <QString>
 
 class TreeAmzFbmOfferModel : public QAbstractItemModel
@@ -21,8 +23,12 @@ public:
         ColSalesEu,
         ColSalesJp,
         ColSalesTotal,
+        ColCreated,
         ColCjVariant,
-        ColFbaStock,
+        ColFbaNa,
+        ColInbNa,
+        ColFbaEu,
+        ColInbEu,
         ColCjStock,
         ColBuyQty,
         ColFbmStatus,
@@ -36,11 +42,39 @@ public:
         ColorRole,
     };
 
+    enum class SortMode {
+        Smart,
+        RecentFirst,
+    };
+
     struct RegionalSales {
         int na = 0;
         int eu = 0;
         int jp = 0;
         int total() const { return na + eu + jp; }
+    };
+
+    /// Per-region FBA available + inbound units (<0 means unknown/not yet fetched for that region).
+    struct RegionalInventory {
+        int naAvail   = -1;
+        int naInbound = -1;
+        int euAvail   = -1;
+        int euInbound = -1;
+        int jpAvail   = -1; // Kept ready for future JP FBA column support
+        int jpInbound = -1;
+
+        int totalKnownAvailable() const
+        {
+            int sum = 0;
+            bool any = false;
+            for (int v : {naAvail, euAvail, jpAvail}) {
+                if (v >= 0) {
+                    sum += v;
+                    any = true;
+                }
+            }
+            return any ? sum : -1;
+        }
     };
 
     struct VariationItem {
@@ -53,9 +87,11 @@ public:
         QString color;
         QString sizeFr;
         QString imagePath;
+        QDate createdDate;
         QString parentKey;
         QString cjParentSpu;
-        int fbaAvailable = -1;  // <0 means unknown
+        int fbaAvailable = -1;  // Total known FBA available (<0 means unknown)
+        RegionalInventory fbaInv;
         int cjStock = 0;
         int suggestedBuyQty = 0;
         bool manualBuyQty = false;
@@ -76,6 +112,7 @@ public:
         QString title;
         QString productType;
         QString imagePath;
+        QDate latestCreatedDate;    // Latest creation date across all sizes of this (Parent, Color)
         RegionalSales colorSales90; // Summed across ALL sizes of this (Parent, Color) before filtering
         QList<VariationItem> children;
     };
@@ -124,12 +161,16 @@ public:
     void setMarkets(const QList<Pricing::Market> &markets);
     void setCatalogData(const QList<Pricing::Row> &rows,
                         const QHash<QString, QString> &parentSkuBySkuLower = {},
-                        const QHash<QString, RegionalSales> &regionalSalesBySkuLower = {});
+                        const QHash<QString, RegionalSales> &regionalSalesBySkuLower = {},
+                        const QHash<QString, RegionalInventory> &regionalInvBySkuLower = {});
     void setRegionalSales(const QHash<QString, RegionalSales> &regionalSalesBySkuLower);
+    void setRegionalInventory(const QHash<QString, RegionalInventory> &regionalInvBySkuLower);
     void setCjStockBySkuLower(const QHash<QString, int> &cjStockBySkuLower);
     void setOrderRules(int orderQty, int triggerMaxStock);
     void setPriceDeltaEurByProductType(const QHash<QString, double> &deltas);
     void setFilter(const PricingFilterProxy::Filter &filter, int maxFbaStock = -1);
+    void setSortMode(SortMode mode);
+    SortMode sortMode() const { return m_sortMode; }
 
     /// Re-apply CJ mapping store entries onto visible rows without resetting check state.
     void refreshFromMappingStore();
@@ -140,7 +181,14 @@ public:
     // Selection helpers
     struct SpecialCheckCriteria {
         bool colorWithSalesOnly = false; // Parent color group 90d total sales > 0
-        bool noFbaInventoryOnly = false; // Variation FBA stock is 0 or absent (<= 0)
+        bool noFbaNaOnly        = false; // NA FBA available is 0 or absent (<= 0)
+        bool noInbNaOnly        = false; // NA FBA inbound is 0 or absent (<= 0)
+        bool noFbaEuOnly        = false; // EU FBA available is 0 or absent (<= 0)
+        bool noInbEuOnly        = false; // EU FBA inbound is 0 or absent (<= 0)
+        bool anyEnabled() const
+        {
+            return colorWithSalesOnly || noFbaNaOnly || noInbNaOnly || noFbaEuOnly || noInbEuOnly;
+        }
     };
     void checkAll();
     void uncheckAll();
@@ -175,6 +223,7 @@ private:
     static constexpr quintptr kRootTag = ~quintptr(0);
 
     void rebuild(bool resetChecksToAllChecked);
+    void sortGroups(QList<ColorGroupNode> &groups) const;
     int computeSuggestedBuyQty(const QString &skuLower, int cjStock, bool *isManualOut = nullptr) const;
     QString formatFbmPreview(const VariationItem &item, QString *tooltipOut = nullptr) const;
 
@@ -183,6 +232,7 @@ private:
     QList<Pricing::Row> m_allRows;
     QHash<QString, QString> m_parentSkuBySkuLower;
     QHash<QString, RegionalSales> m_regionalSalesBySkuLower;
+    QHash<QString, RegionalInventory> m_regionalInvBySkuLower;
     QHash<QString, int> m_cjStockBySkuLower;
     QHash<QString, int> m_manualBuyQtyBySkuLower;
     QHash<QString, double> m_priceDeltaEurByType; // UPPER productType -> EUR delta
@@ -192,8 +242,29 @@ private:
     int m_maxFbaStock = -1; // <0 means disabled ("Any")
     int m_orderQty = 1;
     int m_triggerMaxStock = 0;
+    SortMode m_sortMode = SortMode::Smart;
 
     QList<ColorGroupNode> m_groups;
+};
+
+/// View-only proxy for TreeAmzFbmOfferModel supporting "Hide unselected":
+/// hides unchecked children and hides a parent group only when all its children are unchecked.
+class AmzFbmOfferViewProxy : public QSortFilterProxyModel
+{
+    Q_OBJECT
+public:
+    explicit AmzFbmOfferViewProxy(QObject *parent = nullptr);
+
+    void setHideUnselected(bool hide);
+    bool hideUnselected() const { return m_hideUnselected; }
+
+    void refreshFilter();
+
+protected:
+    bool filterAcceptsRow(int sourceRow, const QModelIndex &sourceParent) const override;
+
+private:
+    bool m_hideUnselected = false;
 };
 
 #endif // TREEAMZFBMOFFERMODEL_H
