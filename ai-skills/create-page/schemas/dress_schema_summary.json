@@ -1,0 +1,694 @@
+{
+  "UK": {
+    "marketplace_id": "A1F83G8C2ARO7P",
+    "region": "EU",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as8"
+    ],
+    "size_class": [
+      "age",
+      "alpha",
+      "alpha_jaspo",
+      "numeric",
+      "numeric_go",
+      "numeric_height"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "go_0",
+      "numeric_00",
+      "numeric_1",
+      "go_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "go_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_100",
+      "numeric_height_100",
+      "numeric_101",
+      "numeric_102"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  },
+  "DE": {
+    "marketplace_id": "A1PA6795UKMFR9",
+    "region": "EU",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as3"
+    ],
+    "size_class": [
+      "alpha_jaspo",
+      "alpha",
+      "age",
+      "numeric_go",
+      "numeric_height",
+      "numeric"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "go_0",
+      "numeric_00",
+      "numeric_1",
+      "go_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "go_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_100",
+      "numeric_height_100",
+      "numeric_101",
+      "numeric_102"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  },
+  "FR": {
+    "marketplace_id": "A13V1IB3VIYZZH",
+    "region": "EU",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as4"
+    ],
+    "size_class": [
+      "alpha_jaspo",
+      "alpha",
+      "numeric_go",
+      "numeric_height",
+      "numeric",
+      "age"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "go_0",
+      "numeric_00",
+      "numeric_1",
+      "go_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "go_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_100",
+      "numeric_height_100",
+      "numeric_101",
+      "numeric_102"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  },
+  "ES": {
+    "marketplace_id": "A1RKKUPIHCS9HS",
+    "region": "EU",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as4"
+    ],
+    "size_class": [
+      "alpha_jaspo",
+      "age",
+      "alpha",
+      "numeric_go",
+      "numeric_height",
+      "numeric"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "go_0",
+      "numeric_00",
+      "numeric_1",
+      "go_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "go_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_100",
+      "numeric_height_100",
+      "numeric_101",
+      "numeric_102"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  },
+  "IT": {
+    "marketplace_id": "APJ6JRA9NG5V4",
+    "region": "EU",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as6"
+    ],
+    "size_class": [
+      "alpha_jaspo",
+      "age",
+      "numeric_go",
+      "numeric_height",
+      "numeric",
+      "alpha"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "go_0",
+      "numeric_00",
+      "numeric_1",
+      "go_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "go_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_100",
+      "numeric_height_100",
+      "numeric_101",
+      "numeric_102"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  },
+  "NL": {
+    "marketplace_id": "A1805IZSGTT6HS",
+    "region": "EU",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as3"
+    ],
+    "size_class": [
+      "alpha",
+      "alpha_jaspo",
+      "age",
+      "numeric_go",
+      "numeric_height",
+      "numeric"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "go_0",
+      "numeric_00",
+      "numeric_1",
+      "go_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "go_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_100",
+      "numeric_height_100",
+      "numeric_101",
+      "numeric_102"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  },
+  "SE": {
+    "marketplace_id": "A2NODRKZP88ZB9",
+    "region": "EU",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as3"
+    ],
+    "size_class": [
+      "alpha",
+      "alpha_jaspo",
+      "numeric",
+      "numeric_go",
+      "numeric_height",
+      "age"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "go_0",
+      "numeric_00",
+      "numeric_1",
+      "go_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "go_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_100",
+      "numeric_height_100",
+      "numeric_101",
+      "numeric_102"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  },
+  "PL": {
+    "marketplace_id": "A1C3SOZRARQ6R3",
+    "region": "EU",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as3"
+    ],
+    "size_class": [
+      "alpha",
+      "alpha_jaspo",
+      "numeric_go",
+      "numeric",
+      "age",
+      "numeric_height"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "numeric_00",
+      "numeric_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_100",
+      "numeric_height_100",
+      "numeric_101",
+      "numeric_102",
+      "numeric_103",
+      "numeric_104",
+      "numeric_105"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  },
+  "BE": {
+    "marketplace_id": "AMEN7PMS3EDWL",
+    "region": "EU",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as4"
+    ],
+    "size_class": [
+      "alpha_jaspo",
+      "alpha",
+      "numeric_go",
+      "numeric_height",
+      "numeric",
+      "age"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "go_0",
+      "numeric_00",
+      "numeric_1",
+      "go_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "go_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_100",
+      "numeric_height_100",
+      "numeric_101",
+      "numeric_102"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  },
+  "IE": {
+    "marketplace_id": "A28R8C7NBKEWEA",
+    "region": "EU",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as8"
+    ],
+    "size_class": [
+      "age",
+      "alpha",
+      "alpha_jaspo",
+      "numeric",
+      "numeric_go",
+      "numeric_height"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "go_0",
+      "numeric_00",
+      "numeric_1",
+      "go_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "go_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_100",
+      "numeric_height_100",
+      "numeric_101",
+      "numeric_102"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  },
+  "TR": {
+    "marketplace_id": "A33AVAJ2PDY3EV",
+    "region": "EU",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [],
+    "size_class": [],
+    "size_sample": [],
+    "apparel_size_required": []
+  },
+  "US": {
+    "marketplace_id": "ATVPDKIKX0DER",
+    "region": "NA",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as1"
+    ],
+    "size_class": [
+      "age",
+      "alpha",
+      "alpha_jaspo",
+      "numeric",
+      "numeric_go",
+      "numeric_height"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "go_0",
+      "numeric_00",
+      "numeric_1",
+      "go_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "go_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_100",
+      "numeric_height_100",
+      "numeric_101",
+      "numeric_102"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  },
+  "CA": {
+    "marketplace_id": "A2EUQ1WTGCTBG2",
+    "region": "NA",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as1"
+    ],
+    "size_class": [
+      "age",
+      "alpha",
+      "alpha_jaspo",
+      "numeric",
+      "numeric_go",
+      "numeric_height"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "go_0",
+      "numeric_00",
+      "numeric_1",
+      "go_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "go_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_100",
+      "numeric_height_100",
+      "numeric_101",
+      "numeric_102"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  },
+  "MX": {
+    "marketplace_id": "A1AM78C64UM0Y8",
+    "region": "NA",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "country_of_origin",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as1"
+    ],
+    "size_class": [
+      "alpha",
+      "alpha_jaspo",
+      "age",
+      "alpha",
+      "numeric_go",
+      "numeric_height",
+      "numeric",
+      "numeric"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "go_0",
+      "numeric_00",
+      "numeric_1",
+      "go_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "go_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_100",
+      "numeric_height_100",
+      "numeric_101",
+      "numeric_102"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  },
+  "JP": {
+    "marketplace_id": "A1VC38T7YXB528",
+    "region": "JP",
+    "language_tags": [],
+    "required": [
+      "brand",
+      "bullet_point",
+      "fabric_type",
+      "item_name",
+      "product_description"
+    ],
+    "has_SIZE_COLOR": true,
+    "has_COLOR_SIZE": true,
+    "size_system": [
+      "as7"
+    ],
+    "size_class": [
+      "alpha",
+      "alpha_jaspo",
+      "numeric_go",
+      "age",
+      "numeric",
+      "numeric_height"
+    ],
+    "size_sample": [
+      "numeric_0",
+      "go_0",
+      "numeric_00",
+      "numeric_1",
+      "go_1",
+      "numeric_1_point_5",
+      "numeric_10",
+      "go_10",
+      "numeric_10_point_0_centimeter",
+      "numeric_10_point_5",
+      "numeric_10_point_5_centimeter",
+      "numeric_height_100",
+      "numeric_100",
+      "numeric_101",
+      "numeric_102"
+    ],
+    "apparel_size_required": [
+      "size",
+      "size_class",
+      "size_system"
+    ]
+  }
+}
