@@ -53,6 +53,7 @@ private:
     void onSpecialCheck();
     void onEditPriceDeltas();
     void onAssignCjVariants();
+    void onViewCjOrders();
     void onExportCjCsv();
 
     QList<Pricing::Market> enabledFbmMarkets() const;
@@ -89,6 +90,7 @@ private:
     QTreeView *m_treeView = nullptr;
 
     QPushButton *m_btnCreateCjOrder = nullptr;
+    QPushButton *m_btnViewCjOrders = nullptr;
     QPushButton *m_btnExportCjCsv = nullptr;
     QPushButton *m_btnSyncCjAndFbm = nullptr;
     QPushButton *m_btnAssignCj = nullptr;

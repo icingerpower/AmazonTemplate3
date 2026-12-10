@@ -750,3 +750,206 @@ QString CjDropshippingApi::exportOrderCsv(const QList<PreOrderItem> &items)
     }
     return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
 }
+
+namespace {
+
+QString formatCjVariantKey(QString raw)
+{
+    raw = raw.trimmed();
+    if (raw.startsWith(QLatin1Char('[')) && raw.endsWith(QLatin1Char(']'))) {
+        QJsonParseError err{};
+        const QJsonDocument doc = QJsonDocument::fromJson(raw.toUtf8(), &err);
+        if (err.error == QJsonParseError::NoError && doc.isArray()) {
+            QStringList parts;
+            for (const QJsonValue &v : doc.array()) {
+                const QString s = v.toString().trimmed();
+                if (!s.isEmpty())
+                    parts << s;
+            }
+            if (!parts.isEmpty())
+                return parts.join(QStringLiteral(" / "));
+        }
+    }
+    return raw;
+}
+
+void parseCjVariantArray(const QJsonArray &varArr,
+                         const QString &fallbackPid,
+                         QList<CjDropshippingApi::PrivateOrderItem> &dest)
+{
+    for (const QJsonValue &vv : varArr) {
+        const QJsonObject vo = vv.toObject();
+        CjDropshippingApi::PrivateOrderItem it;
+        it.vid          = firstNonEmptyStr(vo, {QStringLiteral("stanProductId"), QStringLiteral("variantId"),
+                                                QStringLiteral("vid"), QStringLiteral("id")});
+        it.pid          = firstNonEmptyStr(vo, {QStringLiteral("cjProductId"), QStringLiteral("productId"),
+                                                QStringLiteral("pid")});
+        if (it.pid.isEmpty())
+            it.pid = fallbackPid;
+        it.cjSku        = firstNonEmptyStr(vo, {QStringLiteral("sku"), QStringLiteral("variantSku"),
+                                                QStringLiteral("originalSku")});
+        it.productName  = firstNonEmptyStr(vo, {QStringLiteral("cjProductName"), QStringLiteral("productName"),
+                                                QStringLiteral("cjProductNameEn"), QStringLiteral("nameEn")});
+        it.variantKey   = formatCjVariantKey(firstNonEmptyStr(vo, {QStringLiteral("variantKey"),
+                                                                   QStringLiteral("property")}));
+        it.quantity     = firstInt(vo, {QStringLiteral("quantity"), QStringLiteral("itemCount")}, 0);
+        it.allocateNum  = firstInt(vo, {QStringLiteral("allocateNum")}, 0);
+        it.unitWeightG  = firstDouble(vo, {QStringLiteral("weight"), QStringLiteral("packWeight")}, 0.0);
+        it.unitPriceUsd = firstDouble(vo, {QStringLiteral("price"), QStringLiteral("originalPrice")}, 0.0);
+        it.refundStatus = firstNonEmptyStr(vo, {QStringLiteral("refundStatus")});
+        it.stockout     = vo.value(QStringLiteral("stockout")).toBool(false);
+        if (!it.cjSku.isEmpty() || !it.vid.isEmpty())
+            dest.append(it);
+    }
+}
+
+CjDropshippingApi::PrivateOrder parseCjPrivateOrderObject(const QJsonObject &oo)
+{
+    CjDropshippingApi::PrivateOrder ord;
+    ord.orderCode      = firstNonEmptyStr(oo, {QStringLiteral("orderCode"), QStringLiteral("orderId")});
+    // queryOrderInfo returns epoch ms in `createDate` and human ISO timestamp in `createDateStr`.
+    ord.createDate     = firstNonEmptyStr(oo, {QStringLiteral("createDateStr"), QStringLiteral("createDate")});
+    ord.paymentDate    = firstNonEmptyStr(oo, {QStringLiteral("paymentDateStr"), QStringLiteral("paymentDate")});
+    ord.status         = firstNonEmptyStr(oo, {QStringLiteral("status")});
+    ord.statusDesc     = firstNonEmptyStr(oo, {QStringLiteral("statusDesc")});
+    ord.storageId      = firstNonEmptyStr(oo, {QStringLiteral("storageId")});
+    ord.warehouseName  = firstNonEmptyStr(oo, {QStringLiteral("storageNo2Name"), QStringLiteral("storageName")});
+    ord.logisticName   = firstNonEmptyStr(oo, {QStringLiteral("logisticName")});
+    ord.orderQuantity  = firstInt(oo, {QStringLiteral("orderQuantity"), QStringLiteral("productQuantity")}, 0);
+    ord.orderAmountUsd = firstDouble(oo, {QStringLiteral("orderAmount")}, 0.0);
+    ord.postageUsd     = firstDouble(oo, {QStringLiteral("postage")}, 0.0);
+    ord.serviceFeeUsd  = firstDouble(oo, {QStringLiteral("serviceFee")}, 0.0);
+    ord.totalAmountUsd = firstDouble(oo, {QStringLiteral("amount"), QStringLiteral("orderAmount")}, 0.0);
+
+    const QJsonArray suppliers = oo.value(QStringLiteral("supplierList")).toArray();
+    for (const QJsonValue &sv : suppliers) {
+        const QJsonArray prodList = sv.toObject().value(QStringLiteral("productList")).toArray();
+        for (const QJsonValue &pv : prodList) {
+            const QJsonObject po = pv.toObject();
+            const QString pid = firstNonEmptyStr(po, {QStringLiteral("productId"), QStringLiteral("cjProductId"),
+                                                      QStringLiteral("pid")});
+            const QJsonArray varArr = po.value(QStringLiteral("productVariantListList")).toArray();
+            if (!varArr.isEmpty()) {
+                // privateInventory/order/list nests variants under productVariantListList[]
+                parseCjVariantArray(varArr, pid, ord.items);
+            } else {
+                // order/queryOrderInfo places each variant directly in supplierList[].productList[]
+                parseCjVariantArray(QJsonArray{po}, pid, ord.items);
+            }
+        }
+    }
+    // Fallback if productList sits directly on the order object.
+    if (ord.items.isEmpty()) {
+        const QJsonArray directProd = oo.value(QStringLiteral("productList")).toArray();
+        for (const QJsonValue &pv : directProd) {
+            const QJsonObject po = pv.toObject();
+            const QString pid = firstNonEmptyStr(po, {QStringLiteral("productId"), QStringLiteral("cjProductId"),
+                                                      QStringLiteral("pid")});
+            const QJsonArray varArr = po.value(QStringLiteral("productVariantListList")).toArray();
+            if (!varArr.isEmpty())
+                parseCjVariantArray(varArr, pid, ord.items);
+            else
+                parseCjVariantArray(QJsonArray{po}, pid, ord.items);
+        }
+    }
+    return ord;
+}
+
+} // namespace
+
+QCoro::Task<void> CjDropshippingApi::fetchPrivateInventoryOrders(QString orderContentFilter,
+                                                                 int pageNum,
+                                                                 int pageSize,
+                                                                 QList<PrivateOrder> *out)
+{
+    if (out) out->clear();
+    if (!out)
+        co_return;
+
+    QJsonObject req;
+    req.insert(QStringLiteral("pageNum"), qMax(1, pageNum));
+    req.insert(QStringLiteral("pageSize"), qBound(1, pageSize, 200));
+    req.insert(QStringLiteral("orderType"), 2);
+    const QString trimmedFilter = orderContentFilter.trimmed();
+    if (!trimmedFilter.isEmpty())
+        req.insert(QStringLiteral("orderContent"), trimmedFilter);
+
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("POST"),
+                       QStringLiteral("/api2.0/v1/shopping/privateInventory/order/list"),
+                       req, true, &resp);
+    if (!m_lastError.isEmpty())
+        co_return;
+
+    const QJsonArray content = resp.value(QStringLiteral("data")).toObject()
+                                   .value(QStringLiteral("content")).toArray();
+    for (const QJsonValue &ov : content) {
+        PrivateOrder ord = parseCjPrivateOrderObject(ov.toObject());
+        if (!ord.orderCode.isEmpty())
+            out->append(std::move(ord));
+    }
+}
+
+QCoro::Task<void> CjDropshippingApi::fetchPrivateInventoryOrderDetail(QString orderCode,
+                                                                      PrivateOrder *out)
+{
+    if (out) *out = PrivateOrder{};
+    const QString trimmed = orderCode.trimmed();
+    if (trimmed.isEmpty() || !out)
+        co_return;
+
+    QJsonObject req;
+    req.insert(QStringLiteral("orderCode"), trimmed);
+
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("POST"),
+                       QStringLiteral("/api2.0/v1/shopping/order/queryOrderInfo"),
+                       req, true, &resp);
+    if (!m_lastError.isEmpty())
+        co_return;
+
+    const QJsonObject dataObj = resp.value(QStringLiteral("data")).toObject();
+    if (dataObj.isEmpty()) {
+        m_lastError = QStringLiteral("CJ returned empty order detail for '%1'.").arg(trimmed);
+        co_return;
+    }
+    *out = parseCjPrivateOrderObject(dataObj);
+    if (out->orderCode.isEmpty())
+        out->orderCode = trimmed;
+}
+
+QString CjDropshippingApi::exportAccountingInventoryTsv(const QList<AccountingInventoryRow> &rows)
+{
+    auto cleanTsv = [](QString s) {
+        s.replace(QLatin1Char('\t'), QLatin1Char(' '));
+        s.replace(QLatin1Char('\r'), QLatin1Char(' '));
+        s.replace(QLatin1Char('\n'), QLatin1Char(' '));
+        return s.trimmed();
+    };
+    auto formatNum = [](double v) {
+        if (v < 0.0) v = 0.0;
+        QString s = QString::number(v, 'f', 2);
+        while (s.endsWith(QLatin1Char('0')))
+            s.chop(1);
+        if (s.endsWith(QLatin1Char('.')))
+            s.chop(1);
+        return s;
+    };
+
+    QStringList lines;
+    lines << QStringLiteral("Batch ID\tTitle\tSKU\tQuantity\tUnit Weight\tUnit Price\tCurrency");
+    for (const AccountingInventoryRow &r : rows) {
+        if (r.quantity <= 0)
+            continue;
+        lines << QStringList{
+            cleanTsv(r.batchId),
+            cleanTsv(r.title),
+            cleanTsv(r.amazonSku),
+            QString::number(r.quantity),
+            formatNum(r.unitWeightG),
+            formatNum(r.unitPrice),
+            cleanTsv(r.currency.isEmpty() ? QStringLiteral("USD") : r.currency),
+        }.join(QLatin1Char('\t'));
+    }
+    return lines.join(QLatin1Char('\n'));
+}

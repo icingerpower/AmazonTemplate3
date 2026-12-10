@@ -36,6 +36,8 @@
 #include <QSaveFile>
 #include <QScopeGuard>
 #include <QScrollBar>
+#include <QSplitter>
+#include <QTimer>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTableWidget>
@@ -336,6 +338,526 @@ protected:
     }
 };
 
+class DialogCjOrders : public QDialog
+{
+    Q_OBJECT
+public:
+    DialogCjOrders(const QString &cjApiKey,
+                   const QDir &workingDir,
+                   QSettings *settings,
+                   CjSkuMappingStore *mappingStore,
+                   const QList<Pricing::Row> &cachedRows,
+                   QWidget *parent = nullptr)
+        : QDialog(parent)
+        , m_apiKey(cjApiKey)
+        , m_workingDir(workingDir)
+        , m_settings(settings)
+        , m_mappingStore(mappingStore)
+    {
+        setWindowTitle(tr("CJ Private Inventory Orders & Accounting CSV Export"));
+        resize(1120, 680);
+
+        for (const auto &r : cachedRows) {
+            const QString sku = r.sku.trimmed();
+            if (sku.isEmpty() || AmazonCatalogApi::isRefurbishedSku(sku) || TreeAmzFbmOfferModel::isFbmSku(sku))
+                continue;
+            const QString low = sku.toLower();
+            m_amzSkuByLower.insert(low, sku);
+            if (!r.title().isEmpty())
+                m_amzTitleByLower.insert(low, r.title());
+        }
+
+        auto *root = new QVBoxLayout(this);
+
+        // Top search + refresh bar
+        auto *top = new QHBoxLayout;
+        top->addWidget(new QLabel(tr("Search (order code / SKU):"), this));
+        m_editFilter = new QLineEdit(this);
+        m_editFilter->setPlaceholderText(tr("Optional SY order number or CJ SKU…"));
+        top->addWidget(m_editFilter, 1);
+        m_btnRefresh = new QPushButton(tr("Refresh"), this);
+        top->addWidget(m_btnRefresh);
+        root->addLayout(top);
+
+        m_status = new QLabel(tr("Loading CJ Private Inventory orders…"), this);
+        m_status->setWordWrap(true);
+        root->addWidget(m_status);
+
+        auto *splitter = new QSplitter(Qt::Vertical, this);
+
+        // Upper table: Orders list
+        m_ordersTable = new QTableWidget(0, 7, this);
+        m_ordersTable->setHorizontalHeaderLabels({
+            tr("Order Code"), tr("Date"), tr("Status"), tr("Warehouse"),
+            tr("Qty"), tr("Subtotal (USD)"), tr("Total (USD)"),
+        });
+        m_ordersTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+        m_ordersTable->setSelectionMode(QAbstractItemView::SingleSelection);
+        m_ordersTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        m_ordersTable->horizontalHeader()->setStretchLastSection(true);
+        m_ordersTable->setColumnWidth(0, 180);
+        m_ordersTable->setColumnWidth(1, 140);
+        m_ordersTable->setColumnWidth(2, 140);
+        m_ordersTable->setColumnWidth(3, 210);
+        m_ordersTable->setColumnWidth(4, 65);
+        m_ordersTable->setColumnWidth(5, 110);
+        splitter->addWidget(m_ordersTable);
+
+        // Lower table: Line items of selected order
+        m_itemsTable = new QTableWidget(0, 7, this);
+        m_itemsTable->setHorizontalHeaderLabels({
+            tr("CJ SKU"), tr("Amazon SKU (exported)"), tr("Title"),
+            tr("Qty"), tr("Unit Weight (g)"), tr("Unit Price"), tr("Currency"),
+        });
+        m_itemsTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+        m_itemsTable->horizontalHeader()->setStretchLastSection(false);
+        m_itemsTable->setColumnWidth(0, 155);
+        m_itemsTable->setColumnWidth(1, 210);
+        m_itemsTable->setColumnWidth(2, 340);
+        m_itemsTable->setColumnWidth(3, 55);
+        m_itemsTable->setColumnWidth(4, 105);
+        m_itemsTable->setColumnWidth(5, 85);
+        m_itemsTable->setColumnWidth(6, 70);
+        splitter->addWidget(m_itemsTable);
+        splitter->setSizes({240, 340});
+        root->addWidget(splitter, 1);
+
+        // Bottom export bar
+        auto *bottom = new QHBoxLayout;
+        bottom->addWidget(new QLabel(tr("Batch ID:"), this));
+        m_editBatchId = new QLineEdit(this);
+        m_editBatchId->setMinimumWidth(210);
+        m_editBatchId->setMaximumWidth(280);
+        bottom->addWidget(m_editBatchId);
+
+        m_btnExport = new QPushButton(tr("Export Inventory CSV…"), this);
+        m_btnExport->setEnabled(false);
+        m_btnExport->setToolTip(
+            tr("Exports tab-separated accounting inventory CSV (Batch ID, Title, Amazon SKU, Quantity, Unit Weight, Unit Price, USD)."));
+        bottom->addWidget(m_btnExport);
+        bottom->addStretch(1);
+
+        auto *closeBox = new QDialogButtonBox(QDialogButtonBox::Close, this);
+        connect(closeBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
+        bottom->addWidget(closeBox);
+        root->addLayout(bottom);
+
+        connect(m_btnRefresh, &QPushButton::clicked, this, [this] {
+            if (!m_loading)
+                m_task = loadOrders();
+        });
+        connect(m_editFilter, &QLineEdit::returnPressed, this, [this] {
+            if (!m_loading)
+                m_task = loadOrders();
+        });
+        connect(m_ordersTable, &QTableWidget::currentCellChanged, this, [this](int row, int, int, int) {
+            onOrderRowSelected(row);
+        });
+        connect(m_itemsTable, &QTableWidget::cellChanged, this, [this](int row, int col) {
+            onItemCellChanged(row, col);
+        });
+        connect(m_btnExport, &QPushButton::clicked, this, &DialogCjOrders::onExportInventoryCsv);
+
+        QTimer::singleShot(0, this, [this] {
+            if (!m_loading)
+                m_task = loadOrders();
+        });
+    }
+
+    ~DialogCjOrders() override
+    {
+        m_detailTask = {};
+        m_task = {};
+    }
+
+private:
+    QCoro::Task<void> loadOrders()
+    {
+        if (m_apiKey.isEmpty()) {
+            m_status->setText(tr("Configure your CJ Dropshipping API Key in Settings → CJ Dropshipping first."));
+            co_return;
+        }
+        m_loading = true;
+        ++m_detailSeq;
+        m_detailLoadedOrderCodes.clear();
+        m_btnRefresh->setEnabled(false);
+        m_btnExport->setEnabled(false);
+        m_status->setText(tr("Fetching CJ Private Inventory orders…"));
+        auto guard = qScopeGuard([this] {
+            m_loading = false;
+            m_btnRefresh->setEnabled(true);
+        });
+
+        CjDropshippingApi api(m_apiKey);
+        api.setCacheDir(QDir(m_workingDir.filePath(QStringLiteral("cache/cj"))));
+        QList<CjDropshippingApi::PrivateOrder> fetched;
+        co_await api.fetchPrivateInventoryOrders(m_editFilter->text().trimmed(), 1, 100, &fetched);
+
+        if (!api.lastError().isEmpty()) {
+            m_status->setText(tr("Failed to load CJ orders: %1").arg(api.lastError()));
+            co_return;
+        }
+
+        m_orders = std::move(fetched);
+        {
+            const QSignalBlocker b(m_ordersTable);
+            m_ordersTable->setRowCount(m_orders.size());
+            for (int r = 0; r < m_orders.size(); ++r) {
+                const auto &o = m_orders[r];
+                m_ordersTable->setItem(r, 0, new QTableWidgetItem(o.orderCode));
+                m_ordersTable->setItem(r, 1, new QTableWidgetItem(o.createDate));
+                m_ordersTable->setItem(r, 2, new QTableWidgetItem(o.statusDesc.isEmpty() ? o.status : o.statusDesc));
+                m_ordersTable->setItem(r, 3, new QTableWidgetItem(o.warehouseName.isEmpty() ? o.storageId : o.warehouseName));
+                m_ordersTable->setItem(r, 4, new QTableWidgetItem(QString::number(o.orderQuantity)));
+                m_ordersTable->setItem(r, 5, new QTableWidgetItem(QString::number(o.orderAmountUsd, 'f', 2)));
+                m_ordersTable->setItem(r, 6, new QTableWidgetItem(QString::number(o.totalAmountUsd, 'f', 2)));
+            }
+            if (!m_orders.isEmpty())
+                m_ordersTable->selectRow(0);
+        }
+
+        if (!m_orders.isEmpty()) {
+            onOrderRowSelected(0);
+        } else {
+            m_selectedOrderIndex = -1;
+            m_itemsTable->setRowCount(0);
+            m_editBatchId->clear();
+            m_status->setText(tr("No CJ Private Inventory orders found."));
+        }
+    }
+
+    void onOrderRowSelected(int orderRow)
+    {
+        if (orderRow < 0 || orderRow >= m_orders.size()) {
+            ++m_detailSeq;
+            populateItemsForOrder(-1);
+            return;
+        }
+        const auto &ord = m_orders[orderRow];
+        if (m_detailLoadedOrderCodes.contains(ord.orderCode)) {
+            populateItemsForOrder(orderRow);
+            return;
+        }
+
+        // CJ's privateInventory/order/list truncates each order's inline preview to at most 5 items.
+        // Fetch the complete order detail via order/queryOrderInfo on selection and cache it.
+        m_selectedOrderIndex = orderRow;
+        m_editBatchId->setText(ord.orderCode);
+        m_editBatchId->setCursorPosition(0);
+        m_itemsTable->setRowCount(0);
+        m_btnExport->setEnabled(false);
+        m_status->setText(tr("Loading complete line items for order %1 (%2 unit(s))…")
+                              .arg(ord.orderCode)
+                              .arg(ord.orderQuantity));
+        const quint64 seq = ++m_detailSeq;
+        m_detailTask = loadOrderDetail(orderRow, ord.orderCode, seq);
+    }
+
+    QCoro::Task<void> loadOrderDetail(int orderRow, QString orderCode, quint64 seq)
+    {
+        CjDropshippingApi api(m_apiKey);
+        api.setCacheDir(QDir(m_workingDir.filePath(QStringLiteral("cache/cj"))));
+        CjDropshippingApi::PrivateOrder detail;
+        co_await api.fetchPrivateInventoryOrderDetail(orderCode, &detail);
+
+        if (seq != m_detailSeq)
+            co_return;
+
+        int idx = (orderRow >= 0 && orderRow < m_orders.size() && m_orders[orderRow].orderCode == orderCode)
+                      ? orderRow
+                      : -1;
+        if (idx < 0) {
+            for (int i = 0; i < m_orders.size(); ++i) {
+                if (m_orders[i].orderCode == orderCode) {
+                    idx = i;
+                    break;
+                }
+            }
+        }
+        if (idx < 0)
+            co_return;
+
+        if (!api.lastError().isEmpty()) {
+            populateItemsForOrder(idx);
+            m_status->setText(
+                tr("Warning: could not fetch complete order detail for %1 (%2). Showing %3 preview item(s) only.")
+                    .arg(orderCode, api.lastError())
+                    .arg(m_orders[idx].items.size()));
+            co_return;
+        }
+
+        if (!detail.items.isEmpty())
+            m_orders[idx].items = std::move(detail.items);
+        if (m_orders[idx].createDate.isEmpty() && !detail.createDate.isEmpty())
+            m_orders[idx].createDate = detail.createDate;
+        if (m_orders[idx].orderQuantity <= 0 && detail.orderQuantity > 0)
+            m_orders[idx].orderQuantity = detail.orderQuantity;
+        if (m_orders[idx].orderAmountUsd <= 0.0 && detail.orderAmountUsd > 0.0)
+            m_orders[idx].orderAmountUsd = detail.orderAmountUsd;
+        if (m_orders[idx].totalAmountUsd <= 0.0 && detail.totalAmountUsd > 0.0)
+            m_orders[idx].totalAmountUsd = detail.totalAmountUsd;
+
+        m_detailLoadedOrderCodes.insert(orderCode);
+        populateItemsForOrder(idx);
+    }
+
+    QString resolveAmazonSku(const CjDropshippingApi::PrivateOrderItem &it) const
+    {
+        if (m_mappingStore) {
+            const QStringList mapped = m_mappingStore->amazonSkusForCj(it.vid, it.cjSku);
+            if (!mapped.isEmpty())
+                return mapped.first();
+        }
+        // Direct match if the seller's Amazon SKU itself is the CJ SKU.
+        const QString direct = m_amzSkuByLower.value(it.cjSku.trimmed().toLower());
+        if (!direct.isEmpty())
+            return direct;
+        return {};
+    }
+
+    QString resolveTitle(const QString &amzSku, const CjDropshippingApi::PrivateOrderItem &it) const
+    {
+        const QString amzTitle = m_amzTitleByLower.value(amzSku.trimmed().toLower());
+        if (!amzTitle.isEmpty())
+            return amzTitle;
+        if (!it.productName.isEmpty() && !it.variantKey.isEmpty())
+            return QStringLiteral("%1 (%2)").arg(it.productName, it.variantKey);
+        return !it.productName.isEmpty() ? it.productName : it.variantKey;
+    }
+
+    void populateItemsForOrder(int orderRow)
+    {
+        m_populatingItems = true;
+        auto guard = qScopeGuard([this] { m_populatingItems = false; });
+
+        m_itemsTable->setRowCount(0);
+        m_selectedOrderIndex = -1;
+        if (orderRow < 0 || orderRow >= m_orders.size()) {
+            m_editBatchId->clear();
+            m_btnExport->setEnabled(false);
+            return;
+        }
+        m_selectedOrderIndex = orderRow;
+        const auto &ord = m_orders[orderRow];
+        m_editBatchId->setText(ord.orderCode);
+        m_editBatchId->setCursorPosition(0);
+        m_itemsTable->setRowCount(ord.items.size());
+
+        int unmappedCount = 0;
+        int totalUnits = 0;
+        for (int r = 0; r < ord.items.size(); ++r) {
+            const auto &it = ord.items[r];
+            totalUnits += it.quantity;
+            const QString amzSku = resolveAmazonSku(it);
+            const QString title  = resolveTitle(amzSku, it);
+
+            auto makeReadOnly = [](const QString &text) {
+                auto *item = new QTableWidgetItem(text);
+                item->setFlags(item->flags() & ~Qt::ItemIsEditable);
+                return item;
+            };
+
+            auto *cjItem = makeReadOnly(it.cjSku);
+            cjItem->setToolTip(QStringLiteral("VID: %1\nPID: %2").arg(it.vid, it.pid));
+            m_itemsTable->setItem(r, 0, cjItem);
+
+            auto *amzItem = new QTableWidgetItem(amzSku);
+            if (amzSku.isEmpty()) {
+                ++unmappedCount;
+                amzItem->setBackground(QBrush(QColor(QStringLiteral("#78350f"))));
+                amzItem->setToolTip(tr("Unmapped CJ variant — enter the Amazon SKU here before exporting (saved automatically)."));
+            }
+            m_itemsTable->setItem(r, 1, amzItem);
+
+            m_itemsTable->setItem(r, 2, new QTableWidgetItem(title));
+
+            auto *qtyItem = makeReadOnly(QString::number(it.quantity));
+            if (it.allocateNum > 0 || !it.refundStatus.isEmpty() || it.stockout) {
+                qtyItem->setToolTip(tr("Ordered: %1\nAllocated: %2\nRefund status: %3\nStockout: %4")
+                                        .arg(it.quantity)
+                                        .arg(it.allocateNum)
+                                        .arg(it.refundStatus.isEmpty() ? tr("None") : it.refundStatus,
+                                             it.stockout ? tr("Yes") : tr("No")));
+            }
+            m_itemsTable->setItem(r, 3, qtyItem);
+
+            m_itemsTable->setItem(r, 4, new QTableWidgetItem(QString::number(it.unitWeightG, 'f', 0)));
+            m_itemsTable->setItem(r, 5, makeReadOnly(QString::number(it.unitPriceUsd, 'f', 2)));
+            m_itemsTable->setItem(r, 6, makeReadOnly(QStringLiteral("USD")));
+        }
+
+        m_btnExport->setEnabled(!ord.items.isEmpty());
+        QString mismatchNote;
+        if (ord.orderQuantity > 0 && totalUnits != ord.orderQuantity) {
+            mismatchNote = tr(" [WARNING: line units %1 ≠ order Qty %2]")
+                               .arg(totalUnits)
+                               .arg(ord.orderQuantity);
+        }
+        if (unmappedCount > 0) {
+            m_status->setText(
+                tr("Order %1: %2 line(s), %3 unit(s) — %4 missing an Amazon SKU (highlighted in brown — fill them in before exporting).%5")
+                    .arg(ord.orderCode)
+                    .arg(ord.items.size())
+                    .arg(totalUnits)
+                    .arg(unmappedCount)
+                    .arg(mismatchNote));
+        } else {
+            m_status->setText(
+                tr("Order %1: %2 line(s), %3 unit(s), all mapped to Amazon SKUs. Ready to export accounting CSV.%4")
+                    .arg(ord.orderCode)
+                    .arg(ord.items.size())
+                    .arg(totalUnits)
+                    .arg(mismatchNote));
+        }
+    }
+
+    void onItemCellChanged(int row, int col)
+    {
+        if (m_populatingItems || col != 1 || m_selectedOrderIndex < 0 || m_selectedOrderIndex >= m_orders.size())
+            return;
+        const auto &ord = m_orders[m_selectedOrderIndex];
+        if (row < 0 || row >= ord.items.size())
+            return;
+
+        auto *amzItem = m_itemsTable->item(row, 1);
+        if (!amzItem)
+            return;
+        const QString newAmzSku = amzItem->text().trimmed();
+        const auto &it = ord.items[row];
+
+        m_populatingItems = true;
+        auto guard = qScopeGuard([this] { m_populatingItems = false; });
+
+        if (newAmzSku.isEmpty()) {
+            amzItem->setBackground(QBrush(QColor(QStringLiteral("#78350f"))));
+        } else {
+            amzItem->setBackground(QBrush());
+            // Update Title from Amazon catalog if available.
+            const QString amzTitle = m_amzTitleByLower.value(newAmzSku.toLower());
+            if (!amzTitle.isEmpty() && m_itemsTable->item(row, 2))
+                m_itemsTable->item(row, 2)->setText(amzTitle);
+            // Remember this mapping in CjSkuMappingStore for future exports & stock sync.
+            if (m_mappingStore && (!it.vid.isEmpty() || !it.cjSku.isEmpty())) {
+                CjSkuMapping m;
+                m.amazonSku    = newAmzSku;
+                m.cjVid        = it.vid;
+                m.cjPid        = it.pid;
+                m.cjVariantSku = it.cjSku;
+                m.cjSpu        = CjSkuMappingStore::extractCjSpu(it.cjSku);
+                m.variantLabel = it.variantKey;
+                m_mappingStore->setMapping(m);
+                m_mappingStore->save();
+            }
+        }
+    }
+
+    void onExportInventoryCsv()
+    {
+        if (m_selectedOrderIndex < 0 || m_selectedOrderIndex >= m_orders.size())
+            return;
+        const auto &ord = m_orders[m_selectedOrderIndex];
+        const QString batchId = m_editBatchId->text().trimmed().isEmpty()
+                                    ? ord.orderCode
+                                    : m_editBatchId->text().trimmed();
+
+        QList<CjDropshippingApi::AccountingInventoryRow> rows;
+        QStringList missingAmzSkus;
+        for (int r = 0; r < ord.items.size(); ++r) {
+            const QString cjSku  = m_itemsTable->item(r, 0) ? m_itemsTable->item(r, 0)->text().trimmed() : QString();
+            const QString amzSku = m_itemsTable->item(r, 1) ? m_itemsTable->item(r, 1)->text().trimmed() : QString();
+            const QString title  = m_itemsTable->item(r, 2) ? m_itemsTable->item(r, 2)->text().trimmed() : QString();
+            const double weightG = m_itemsTable->item(r, 4) ? m_itemsTable->item(r, 4)->text().trimmed().toDouble() : ord.items[r].unitWeightG;
+
+            if (amzSku.isEmpty()) {
+                missingAmzSkus << cjSku;
+                continue;
+            }
+            CjDropshippingApi::AccountingInventoryRow row;
+            row.batchId     = batchId;
+            row.title       = title;
+            row.amazonSku   = amzSku;
+            row.quantity    = ord.items[r].quantity;
+            row.unitWeightG = weightG;
+            row.unitPrice   = ord.items[r].unitPriceUsd;
+            row.currency    = QStringLiteral("USD");
+            rows.append(row);
+        }
+
+        if (!missingAmzSkus.isEmpty()) {
+            QMessageBox::warning(
+                this, tr("Missing Amazon SKUs"),
+                tr("%1 item(s) still have no mapped Amazon SKU:\n%2\n\n"
+                   "Fill in the 'Amazon SKU (exported)' column first so CJ SKUs are never exported into your accounting inventory file.")
+                    .arg(missingAmzSkus.size())
+                    .arg(missingAmzSkus.mid(0, 15).join(QLatin1String(", "))));
+            return;
+        }
+        if (rows.isEmpty()) {
+            QMessageBox::information(this, tr("Export Inventory CSV"), tr("No line items to export."));
+            return;
+        }
+
+        // Default filename matching accounting convention:
+        // YYYY-MM-DD__607010__stock-cj-<orderCode>__CJ__<amount>USD.csv
+        QString datePart = ord.createDate.left(10);
+        if (datePart.size() != 10 || datePart[4] != QLatin1Char('-'))
+            datePart = QDate::currentDate().toString(Qt::ISODate);
+        const double amt = (ord.totalAmountUsd > 0.0) ? ord.totalAmountUsd : ord.orderAmountUsd;
+        const QString defaultFile = QStringLiteral("%1__607010__stock-cj-%2__CJ__%3USD.csv")
+                                        .arg(datePart, batchId)
+                                        .arg(amt, 0, 'f', 2);
+        const QString lastDir = m_settings
+                                    ? m_settings->value(QStringLiteral("AmzFbmOffer/lastAccountingCsvDir"),
+                                                        m_workingDir.path()).toString()
+                                    : m_workingDir.path();
+        const QString defaultPath = QDir(lastDir).filePath(defaultFile);
+
+        const QString path = QFileDialog::getSaveFileName(
+            this, tr("Export CJ Inventory CSV (Tab-Separated)"),
+            defaultPath, tr("CSV files (*.csv);;All files (*)"));
+        if (path.isEmpty())
+            return;
+
+        QSaveFile f(path);
+        if (!f.open(QIODevice::WriteOnly)) {
+            QMessageBox::warning(this, tr("Export failed"), f.errorString());
+            return;
+        }
+        f.write(CjDropshippingApi::exportAccountingInventoryTsv(rows).toUtf8());
+        if (!f.commit()) {
+            QMessageBox::warning(this, tr("Export failed"), f.errorString());
+            return;
+        }
+        if (m_settings)
+            m_settings->setValue(QStringLiteral("AmzFbmOffer/lastAccountingCsvDir"), QFileInfo(path).absolutePath());
+        m_status->setText(tr("Exported %1 row(s) to %2.").arg(rows.size()).arg(path));
+    }
+
+    QString m_apiKey;
+    QDir m_workingDir;
+    QSettings *m_settings = nullptr;
+    CjSkuMappingStore *m_mappingStore = nullptr;
+    QHash<QString, QString> m_amzSkuByLower;
+    QHash<QString, QString> m_amzTitleByLower;
+
+    QLineEdit *m_editFilter = nullptr;
+    QPushButton *m_btnRefresh = nullptr;
+    QLabel *m_status = nullptr;
+    QTableWidget *m_ordersTable = nullptr;
+    QTableWidget *m_itemsTable = nullptr;
+    QLineEdit *m_editBatchId = nullptr;
+    QPushButton *m_btnExport = nullptr;
+
+    QList<CjDropshippingApi::PrivateOrder> m_orders;
+    QSet<QString> m_detailLoadedOrderCodes;
+    int m_selectedOrderIndex = -1;
+    quint64 m_detailSeq = 0;
+    bool m_loading = false;
+    bool m_populatingItems = false;
+    QCoro::Task<void> m_task;
+    QCoro::Task<void> m_detailTask;
+};
+
 } // namespace
 
 PaneAmzFbmOffer::PaneAmzFbmOffer(QWidget *parent)
@@ -541,6 +1063,12 @@ PaneAmzFbmOffer::PaneAmzFbmOffer(const QDir &workingDir, QWidget *parent)
         tr("Creates an UNPAID CJ private inventory order for checked rows with Buy Qty > 0. Never pays automatically."));
     actionBar->addWidget(m_btnCreateCjOrder);
 
+    m_btnViewCjOrders = new QPushButton(tr("View CJ Orders…"), this);
+    m_btnViewCjOrders->setObjectName(QStringLiteral("buttonViewCjOrders"));
+    m_btnViewCjOrders->setToolTip(
+        tr("Inspect your CJ Private Inventory (SY) orders and export tab-separated accounting inventory CSVs using Amazon SKUs."));
+    actionBar->addWidget(m_btnViewCjOrders);
+
     m_btnExportCjCsv = new QPushButton(tr("Export CJ Order CSV"), this);
     m_btnExportCjCsv->setObjectName(QStringLiteral("buttonExportCjCsv"));
     actionBar->addWidget(m_btnExportCjCsv);
@@ -622,6 +1150,7 @@ PaneAmzFbmOffer::PaneAmzFbmOffer(const QDir &workingDir, QWidget *parent)
 
     connect(btnPriceDeltas, &QPushButton::clicked, this, &PaneAmzFbmOffer::onEditPriceDeltas);
     connect(m_btnAssignCj, &QPushButton::clicked, this, &PaneAmzFbmOffer::onAssignCjVariants);
+    connect(m_btnViewCjOrders, &QPushButton::clicked, this, &PaneAmzFbmOffer::onViewCjOrders);
     connect(m_btnExportCjCsv, &QPushButton::clicked, this, &PaneAmzFbmOffer::onExportCjCsv);
     connect(m_btnCreateCjOrder, &QPushButton::clicked, this, [this] {
         if (!m_busy)
@@ -1284,6 +1813,13 @@ void PaneAmzFbmOffer::onAssignCjVariants()
     for (const auto &m : dlg.resultMappings())
         m_mappingStore.setMapping(m);
     m_mappingStore.save();
+    m_model->refreshFromMappingStore();
+}
+
+void PaneAmzFbmOffer::onViewCjOrders()
+{
+    DialogCjOrders dlg(cjApiKey(), m_working, &m_settings, &m_mappingStore, m_cachedRows, this);
+    dlg.exec();
     m_model->refreshFromMappingStore();
 }
 

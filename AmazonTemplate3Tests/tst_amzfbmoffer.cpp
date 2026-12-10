@@ -335,8 +335,34 @@ void AmzFbmOfferTests::cjDropshippingApiOfflineWorkflow()
                 {QStringLiteral("result"), true},
                 {QStringLiteral("data"), QJsonObject{
                     {QStringLiteral("content"), QJsonArray{
-                        QJsonObject{{QStringLiteral("orderCode"), QStringLiteral("SY-ORD-888")},
-                                    {QStringLiteral("storageId"), QStringLiteral("WH-CN-1")}},
+                        QJsonObject{
+                            {QStringLiteral("orderCode"), QStringLiteral("SY-ORD-888")},
+                            {QStringLiteral("createDate"), QStringLiteral("2026-12-08 14:22")},
+                            {QStringLiteral("statusDesc"), QStringLiteral("Awaiting Payment")},
+                            {QStringLiteral("storageId"), QStringLiteral("WH-CN-1")},
+                            {QStringLiteral("storageNo2Name"), QStringLiteral("Yiwu Warehouse")},
+                            {QStringLiteral("orderQuantity"), 2},
+                            {QStringLiteral("orderAmount"), 25.00},
+                            {QStringLiteral("amount"), 28.50},
+                            {QStringLiteral("supplierList"), QJsonArray{
+                                QJsonObject{{QStringLiteral("productList"), QJsonArray{
+                                    QJsonObject{
+                                        {QStringLiteral("productId"), QStringLiteral("pid-001")},
+                                        {QStringLiteral("productVariantListList"), QJsonArray{
+                                            QJsonObject{
+                                                {QStringLiteral("stanProductId"), QStringLiteral("vid-45")},
+                                                {QStringLiteral("sku"), QStringLiteral("CJNS226916001AB")},
+                                                {QStringLiteral("cjProductName"), QStringLiteral("Black Heels")},
+                                                {QStringLiteral("variantKey"), QStringLiteral("Black-45")},
+                                                {QStringLiteral("quantity"), 2},
+                                                {QStringLiteral("weight"), 610},
+                                                {QStringLiteral("price"), 12.50},
+                                            },
+                                        }},
+                                    },
+                                }}},
+                            }},
+                        },
                     }},
                 }},
             };
@@ -405,6 +431,47 @@ void AmzFbmOfferTests::cjDropshippingApiOfflineWorkflow()
             return new FakeReply(req, 200, QJsonDocument(resp).toJson(QJsonDocument::Compact));
         }
 
+        if (path.endsWith(QStringLiteral("/shopping/order/queryOrderInfo"))) {
+            const QJsonObject bodyObj = QJsonDocument::fromJson(body).object();
+            if (bodyObj.value(QStringLiteral("orderCode")).toString() != QStringLiteral("SY-ORD-888")) {
+                return new FakeReply(req, 400, R"({"code":400,"result":false,"message":"bad orderCode"})");
+            }
+            QJsonArray flatProducts;
+            for (int i = 1; i <= 8; ++i) {
+                flatProducts.append(QJsonObject{
+                    {QStringLiteral("stanProductId"), QStringLiteral("vid-%1").arg(i)},
+                    {QStringLiteral("cjProductId"), QStringLiteral("pid-001")},
+                    {QStringLiteral("sku"), QStringLiteral("CJNS2269160%1AB").arg(i, 2, 10, QLatin1Char('0'))},
+                    {QStringLiteral("cjProductName"), QStringLiteral("Autumn Pumps")},
+                    {QStringLiteral("variantKey"), QStringLiteral("[\"Beige\",\"%1\"]").arg(40 + i)},
+                    {QStringLiteral("quantity"), 1},
+                    {QStringLiteral("weight"), 1000 + i * 10},
+                    {QStringLiteral("price"), 15.50},
+                    {QStringLiteral("originalPrice"), 15.50},
+                });
+            }
+            const QJsonObject resp{
+                {QStringLiteral("code"), 200},
+                {QStringLiteral("result"), true},
+                {QStringLiteral("data"), QJsonObject{
+                    {QStringLiteral("orderCode"), QStringLiteral("SY-ORD-888")},
+                    {QStringLiteral("createDate"), QStringLiteral("1796888874000")},
+                    {QStringLiteral("createDateStr"), QStringLiteral("2026-12-10 07:47:54")},
+                    {QStringLiteral("status"), QStringLiteral("10")},
+                    {QStringLiteral("statusDesc"), QStringLiteral("Pending")},
+                    {QStringLiteral("storageId"), QStringLiteral("WH-CN-1")},
+                    {QStringLiteral("storageNo2Name"), QStringLiteral("Yiwu Warehouse")},
+                    {QStringLiteral("orderQuantity"), 8},
+                    {QStringLiteral("orderAmount"), 124.00},
+                    {QStringLiteral("amount"), 124.00},
+                    {QStringLiteral("supplierList"), QJsonArray{
+                        QJsonObject{{QStringLiteral("productList"), flatProducts}},
+                    }},
+                }},
+            };
+            return new FakeReply(req, 200, QJsonDocument(resp).toJson(QJsonDocument::Compact));
+        }
+
         return new FakeReply(req, 404, R"({"code":404,"result":false,"message":"not found"})");
     });
 
@@ -467,6 +534,47 @@ void AmzFbmOfferTests::cjDropshippingApiOfflineWorkflow()
     const QString csv = CjDropshippingApi::exportOrderCsv({item});
     QVERIFY(csv.contains(QStringLiteral("Amazon SKU,CJ Variant SKU,CJ VID,Quantity")));
     QVERIFY(csv.contains(QStringLiteral("CJNS2269160-BLACK-45,CJNS226916001AB,vid-45,2")));
+
+    // Private-inventory orders list + accounting inventory TSV export (using Amazon SKU & USD).
+    QList<CjDropshippingApi::PrivateOrder> orders;
+    runCoroBlocking([&] { return api.fetchPrivateInventoryOrders(QString(), 1, 50, &orders); });
+    QCOMPARE(api.lastError(), QString());
+    QCOMPARE(orders.size(), 1);
+    QCOMPARE(orders[0].orderCode, QStringLiteral("SY-ORD-888"));
+    QCOMPARE(orders[0].warehouseName, QStringLiteral("Yiwu Warehouse"));
+    QCOMPARE(orders[0].items.size(), 1);
+    QCOMPARE(orders[0].items[0].cjSku, QStringLiteral("CJNS226916001AB"));
+    QCOMPARE(orders[0].items[0].unitWeightG, 610.0);
+    QCOMPARE(orders[0].items[0].unitPriceUsd, 12.50);
+
+    // Full order detail via order/queryOrderInfo returns all flat items (> 5 preview cap)
+    // and prefers createDateStr over epoch ms createDate + formats JSON-array variantKey.
+    CjDropshippingApi::PrivateOrder fullOrder;
+    runCoroBlocking([&] { return api.fetchPrivateInventoryOrderDetail(QStringLiteral("SY-ORD-888"), &fullOrder); });
+    QCOMPARE(api.lastError(), QString());
+    QCOMPARE(fullOrder.orderCode, QStringLiteral("SY-ORD-888"));
+    QCOMPARE(fullOrder.createDate, QStringLiteral("2026-12-10 07:47:54"));
+    QCOMPARE(fullOrder.orderQuantity, 8);
+    QCOMPARE(fullOrder.items.size(), 8);
+    QCOMPARE(fullOrder.items[0].cjSku, QStringLiteral("CJNS226916001AB"));
+    QCOMPARE(fullOrder.items[0].variantKey, QStringLiteral("Beige / 41"));
+    QCOMPARE(fullOrder.items[7].cjSku, QStringLiteral("CJNS226916008AB"));
+    QCOMPARE(fullOrder.items[7].unitWeightG, 1080.0);
+    QCOMPARE(fullOrder.items[7].unitPriceUsd, 15.50);
+
+    CjDropshippingApi::AccountingInventoryRow accRow;
+    accRow.batchId     = orders[0].orderCode;
+    accRow.title       = QStringLiteral("Pradize Bottes\tNoires (45)");
+    accRow.amazonSku   = QStringLiteral("CJNS2269160-BLACK-45");
+    accRow.quantity    = 2;
+    accRow.unitWeightG = 610.0;
+    accRow.unitPrice   = 12.50;
+    accRow.currency    = QStringLiteral("USD");
+    const QString tsv = CjDropshippingApi::exportAccountingInventoryTsv({accRow});
+    const QStringList tsvLines = tsv.split(QLatin1Char('\n'));
+    QCOMPARE(tsvLines.size(), 2);
+    QCOMPARE(tsvLines[0], QStringLiteral("Batch ID\tTitle\tSKU\tQuantity\tUnit Weight\tUnit Price\tCurrency"));
+    QCOMPARE(tsvLines[1], QStringLiteral("SY-ORD-888\tPradize Bottes Noires (45)\tCJNS2269160-BLACK-45\t2\t610\t12.5\tUSD"));
 }
 
 void AmzFbmOfferTests::spApiOfferOnlyPutAndFbmQuantityPatch()
@@ -824,6 +932,7 @@ void AmzFbmOfferTests::paneAmzFbmOfferPresetsAndSelection()
 
     PaneAmzFbmOffer pane{QDir(dir.path())};
     QVERIFY(pane.findChild<QPushButton *>(QStringLiteral("buttonRefreshFbaStock")) != nullptr);
+    QVERIFY(pane.findChild<QPushButton *>(QStringLiteral("buttonViewCjOrders")) != nullptr);
     auto *presets = pane.findChild<QComboBox *>(QStringLiteral("comboBoxFilters"));
     QVERIFY(presets != nullptr);
     QCOMPARE(presets->count(), 3); // Default + Shoes big size (EU >= 44) + Shoes small size (EU <= 36)

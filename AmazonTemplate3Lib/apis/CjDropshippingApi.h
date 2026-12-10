@@ -64,6 +64,47 @@ public:
         QJsonObject rawResponse;
     };
 
+    struct PrivateOrderItem {
+        QString vid;            // stanProductId
+        QString pid;            // cjProductId / productId
+        QString cjSku;          // CJ variant SKU
+        QString productName;    // cjProductName
+        QString variantKey;     // e.g. "Black-44"
+        int     quantity = 0;
+        int     allocateNum = 0;
+        double  unitWeightG = 0.0;
+        double  unitPriceUsd = 0.0;
+        QString refundStatus;
+        bool    stockout = false;
+    };
+
+    struct PrivateOrder {
+        QString orderCode;      // e.g. SY...
+        QString createDate;     // e.g. "2026-12-08 14:22"
+        QString paymentDate;
+        QString status;
+        QString statusDesc;
+        QString storageId;
+        QString warehouseName;
+        QString logisticName;
+        int     orderQuantity = 0;
+        double  orderAmountUsd = 0.0;
+        double  postageUsd = 0.0;
+        double  serviceFeeUsd = 0.0;
+        double  totalAmountUsd = 0.0;
+        QList<PrivateOrderItem> items;
+    };
+
+    struct AccountingInventoryRow {
+        QString batchId;        // CJ orderCode (e.g. SY...)
+        QString title;          // Amazon product title
+        QString amazonSku;      // Amazon seller SKU (never CJ SKU unless identical)
+        int     quantity = 0;
+        double  unitWeightG = 0.0;
+        double  unitPrice = 0.0;
+        QString currency = QStringLiteral("USD");
+    };
+
     explicit CjDropshippingApi(QString apiKey, QObject *parent = nullptr);
 
     void setCacheDir(const QDir &cacheDir) { m_cacheDir = cacheDir; }
@@ -101,8 +142,26 @@ public:
                                                         QList<PreOrderItem> items,
                                                         PreOrderResult *out);
 
+    // POST /api2.0/v1/shopping/privateInventory/order/list (orderType=2)
+    // Queries CJ private-inventory stocking orders (note: CJ truncates each order's
+    // inline items preview to at most 5 variants; call fetchPrivateInventoryOrderDetail
+    // to retrieve the complete list of line items for an order).
+    QCoro::Task<void> fetchPrivateInventoryOrders(QString orderContentFilter,
+                                                  int pageNum,
+                                                  int pageSize,
+                                                  QList<PrivateOrder> *out);
+
+    // POST /api2.0/v1/shopping/order/queryOrderInfo
+    // Retrieves the complete detail and ALL line items for a single CJ order (e.g. SY...).
+    QCoro::Task<void> fetchPrivateInventoryOrderDetail(QString orderCode,
+                                                       PrivateOrder *out);
+
     // Pure CSV export of planned CJ pre-inventory order items.
     static QString exportOrderCsv(const QList<PreOrderItem> &items);
+
+    // Tab-separated accounting inventory export:
+    // Batch ID\tTitle\tSKU\tQuantity\tUnit Weight\tUnit Price\tCurrency
+    static QString exportAccountingInventoryTsv(const QList<AccountingInventoryRow> &rows);
 
 private:
     QNetworkAccessManager *_nam();
