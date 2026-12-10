@@ -46,6 +46,42 @@ APlusVersion *APlusElement::current()
     return &versions.first();
 }
 
+QString APlusElement::latestDesktopFile() const
+{
+    for (const APlusVersion &v : versions) {
+        if (!v.desktopFile.isEmpty())
+            return v.desktopFile;
+    }
+    return {};
+}
+
+QString APlusElement::latestMobileFile() const
+{
+    for (const APlusVersion &v : versions) {
+        if (!v.mobileFile.isEmpty())
+            return v.mobileFile;
+    }
+    return {};
+}
+
+QString APlusElement::latestDesktopFile(const QDir &aplusDir) const
+{
+    for (const APlusVersion &v : versions) {
+        if (!v.desktopFile.isEmpty() && QFileInfo::exists(aplusDir.filePath(v.desktopFile)))
+            return v.desktopFile;
+    }
+    return {};
+}
+
+QString APlusElement::latestMobileFile(const QDir &aplusDir) const
+{
+    for (const APlusVersion &v : versions) {
+        if (!v.mobileFile.isEmpty() && QFileInfo::exists(aplusDir.filePath(v.mobileFile)))
+            return v.mobileFile;
+    }
+    return {};
+}
+
 APlusContent::APlusContent(QObject *parent)
     : QObject(parent)
 {
@@ -191,14 +227,11 @@ APlusAssessmentParseResult APlusContent::parseAssessmentOutput(
     if (res.verdict != QLatin1String("FAIL"))
         return res;
 
-    // 2. Also include any expected image element whose active desktop or mobile file is missing
+    // 2. Also include any expected image element whose latest desktop or mobile file is missing
     for (const QString &expId : expectedImageElementIds) {
         const APlusElement *el = findElement(expId);
-        const APlusVersion *ver = el ? el->current() : nullptr;
-        const bool hasD = ver && !ver->desktopFile.isEmpty()
-                       && QFileInfo::exists(m_dir.filePath(ver->desktopFile));
-        const bool hasM = ver && !ver->mobileFile.isEmpty()
-                       && QFileInfo::exists(m_dir.filePath(ver->mobileFile));
+        const bool hasD = el && !el->latestDesktopFile(m_dir).isEmpty();
+        const bool hasM = el && !el->latestMobileFile(m_dir).isEmpty();
         if (!hasD && !hasM)
             addOrMergeFailure(expId, QStringLiteral("both"), QStringLiteral("Missing output image file."));
         else if (!hasD)
@@ -213,11 +246,12 @@ APlusAssessmentParseResult APlusContent::parseAssessmentOutput(
         for (const APlusElement &el : m_elements) {
             if (el.type == APlusElementType::SizeChart)
                 continue;
-            const APlusVersion *ver = el.current();
-            const QString dName = (ver && !ver->desktopFile.isEmpty())
-                                ? QFileInfo(ver->desktopFile).fileName() : QString{};
-            const QString mName = (ver && !ver->mobileFile.isEmpty())
-                                ? QFileInfo(ver->mobileFile).fileName() : QString{};
+            const QString dRel = el.latestDesktopFile(m_dir).isEmpty()
+                               ? el.latestDesktopFile() : el.latestDesktopFile(m_dir);
+            const QString mRel = el.latestMobileFile(m_dir).isEmpty()
+                               ? el.latestMobileFile() : el.latestMobileFile(m_dir);
+            const QString dName = !dRel.isEmpty() ? QFileInfo(dRel).fileName() : QString{};
+            const QString mName = !mRel.isEmpty() ? QFileInfo(mRel).fileName() : QString{};
             const bool mentionsId = !el.id.isEmpty() && trimmed.contains(el.id, Qt::CaseInsensitive);
             const bool mentionsD  = !dName.isEmpty() && trimmed.contains(dName, Qt::CaseInsensitive);
             const bool mentionsM  = !mName.isEmpty() && trimmed.contains(mName, Qt::CaseInsensitive);
@@ -475,12 +509,21 @@ void APlusContent::clearVersionFile(const QString &id, int versionIndex, bool de
     if (!e || versionIndex < 0 || versionIndex >= e->versions.size()) return;
     APlusVersion &ver = e->versions[versionIndex];
     const QString rel = desktop ? ver.desktopFile : ver.mobileFile;
-    if (!rel.isEmpty())
-        QFile::remove(m_dir.filePath(rel));
     if (desktop) ver.desktopFile.clear();
     else         ver.mobileFile.clear();
     if (ver.desktopFile.isEmpty() && ver.mobileFile.isEmpty())
         e->versions.removeAt(versionIndex);
+    if (!rel.isEmpty()) {
+        bool stillReferenced = false;
+        for (const APlusVersion &v : std::as_const(e->versions)) {
+            if (v.desktopFile == rel || v.mobileFile == rel) {
+                stillReferenced = true;
+                break;
+            }
+        }
+        if (!stillReferenced)
+            QFile::remove(m_dir.filePath(rel));
+    }
     save();
     emit elementChanged(id);
 }

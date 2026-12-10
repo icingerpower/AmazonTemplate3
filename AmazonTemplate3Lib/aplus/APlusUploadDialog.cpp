@@ -4,6 +4,8 @@
 #include <QCheckBox>
 #include <QColor>
 #include <QDialogButtonBox>
+#include <QDir>
+#include <QFile>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHash>
@@ -36,6 +38,52 @@ QString capitalizeFirst(const QString &s)
 }
 
 } // namespace
+
+// ---------------------------------------------------------------------------
+// Element extraction (latest available desktop + mobile across versions)
+// ---------------------------------------------------------------------------
+
+QList<APlusUploadDialog::ElementInfo>
+APlusUploadDialog::buildElementInfos(const APlusContent &content)
+{
+    QList<ElementInfo> infos;
+    const QDir aplusDir = content.dir();
+    for (const APlusElement &elem : content.elements()) {
+        if (elem.versions.isEmpty()) continue;
+
+        ElementInfo info;
+        info.id          = elem.id;
+        info.displayName = elem.displayName;
+        info.type        = elem.type;
+
+        if (elem.type == APlusElementType::Faq) {
+            const QString relDesktop = elem.latestDesktopFile(aplusDir);
+            if (relDesktop.isEmpty()) continue;
+            const QString txtPath = aplusDir.filePath(relDesktop);
+            QFile f(txtPath);
+            if (f.open(QIODevice::ReadOnly | QIODevice::Text))
+                info.textContent = QString::fromUtf8(f.readAll()).trimmed();
+            if (info.textContent.isEmpty()) continue;
+        } else if (elem.type == APlusElementType::Image) {
+            const QString relDesktop = elem.latestDesktopFile(aplusDir);
+            const QString relMobile  = elem.latestMobileFile(aplusDir);
+            if (relDesktop.isEmpty() || relMobile.isEmpty()) continue;
+            info.imagePath = aplusDir.filePath(relDesktop);
+            const QImage full(info.imagePath);
+            if (full.isNull()) continue;
+            info.thumbnail = full.scaled(120, 80, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        } else {
+            const QString relDesktop = elem.latestDesktopFile(aplusDir);
+            if (relDesktop.isEmpty()) continue;
+            info.imagePath = aplusDir.filePath(relDesktop);
+            const QImage full(info.imagePath);
+            if (full.isNull()) continue;
+            info.thumbnail = full.scaled(120, 80, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        }
+        infos.append(info);
+    }
+    return infos;
+}
 
 // ---------------------------------------------------------------------------
 // Marketplace -> suffix-key mappings

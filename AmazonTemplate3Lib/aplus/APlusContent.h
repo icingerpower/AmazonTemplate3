@@ -23,6 +23,14 @@ struct APlusElement {
 
     const APlusVersion *current() const;
     APlusVersion       *current();
+
+    // Returns the relative path of the newest (first in `versions`) non-empty
+    // desktop/mobile file, or an empty string if none is present.
+    QString latestDesktopFile() const;
+    QString latestMobileFile() const;
+    // Same as above, additionally requiring the file to exist inside `aplusDir`.
+    QString latestDesktopFile(const QDir &aplusDir) const;
+    QString latestMobileFile(const QDir &aplusDir) const;
 };
 
 struct APlusAssessmentFailure {

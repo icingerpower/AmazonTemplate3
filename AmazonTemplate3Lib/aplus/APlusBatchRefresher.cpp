@@ -1277,10 +1277,10 @@ QCoro::Task<void> APlusBatchRefresher::runPlan(IAPlusCatalogGateway *catalog,
         QList<APlusUnitImageRef>          allImages;
 
         for (const APlusElement &elem : content.elements()) {
-            const APlusVersion *ver = elem.current();
-            if (!ver || ver->desktopFile.isEmpty())
+            const QString relDesktop = elem.latestDesktopFile(aplusDir);
+            if (relDesktop.isEmpty())
                 continue;
-            const QString absDesktop = aplusDir.filePath(ver->desktopFile);
+            const QString absDesktop = aplusDir.filePath(relDesktop);
             if (!isPathStrictlyInsideDir(absDesktop, aplusDir))
                 continue;
 
@@ -1293,8 +1293,9 @@ QCoro::Task<void> APlusBatchRefresher::runPlan(IAPlusCatalogGateway *catalog,
                     faqs.insert(elem.id, absDesktop);
                 }
             } else if (elem.type == APlusElementType::Image) {
-                if (ver->mobileFile.isEmpty()) continue;
-                const QString absMobile = aplusDir.filePath(ver->mobileFile);
+                const QString relMobile = elem.latestMobileFile(aplusDir);
+                if (relMobile.isEmpty()) continue;
+                const QString absMobile = aplusDir.filePath(relMobile);
                 if (!isPathStrictlyInsideDir(absMobile, aplusDir)) continue;
                 allImages.append({elem.id, elem.displayName, absDesktop});
             }

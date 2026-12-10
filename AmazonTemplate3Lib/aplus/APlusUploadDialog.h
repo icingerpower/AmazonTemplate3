@@ -41,6 +41,7 @@ public:
     QList<QList<ElementInfo>>      selectedImagesByColor()  const;
     bool                           shouldSubmitForApproval()const;
 
+    static QList<ElementInfo> buildElementInfos(const APlusContent &content);
     static QString sizeChartKeyForMarketplace(const QString &marketplaceId);
     static QString faqLangKeyForMarketplace   (const QString &marketplaceId);
 

@@ -577,6 +577,183 @@ private slots:
         QVERIFY(sawSaUnit);
         QVERIFY(sawAeUnit);
     }
+
+    void testLatestAvailableImagesAcrossVersions()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const QDir aplusDir(QDir(tmp.path()).filePath(QStringLiteral("aplus")));
+        QVERIFY(QDir().mkpath(aplusDir.absolutePath()));
+
+        const QDateTime t1 = QDateTime::fromString(QStringLiteral("2026-11-09T21:39:14"), Qt::ISODate);
+        const QDateTime t2 = QDateTime::fromString(QStringLiteral("2026-11-09T21:42:40"), Qt::ISODate);
+        const QDateTime t3 = QDateTime::fromString(QStringLiteral("2026-11-09T21:45:00"), Qt::ISODate);
+
+        APlusContent content;
+        content.setDir(aplusDir);
+
+        // Case 1: v0 has desktop only, v1 has mobile only (CJNS1694462 scenario).
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_color_red/v1_mobile.png")), 600, 600, Qt::red);
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_color_red/v2_desktop.png")), 970, 600, Qt::red);
+        content.pushVersion(QStringLiteral("image_color_red"), APlusElementType::Image,
+                            QStringLiteral("Color - Red"),
+                            {t1, QString{}, QStringLiteral("image_color_red/v1_mobile.png")});
+        content.pushVersion(QStringLiteral("image_color_red"), APlusElementType::Image,
+                            QStringLiteral("Color - Red"),
+                            {t2, QStringLiteral("image_color_red/v2_desktop.png"), QString{}});
+
+        // Case 2: v0 has mobile only, v1 has desktop only (reverse split).
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_aspirational/v1_desktop.png")), 970, 600, Qt::blue);
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_aspirational/v2_mobile.png")), 600, 600, Qt::blue);
+        content.pushVersion(QStringLiteral("image_aspirational"), APlusElementType::Image,
+                            QStringLiteral("Aspirational"),
+                            {t1, QStringLiteral("image_aspirational/v1_desktop.png"), QString{}});
+        content.pushVersion(QStringLiteral("image_aspirational"), APlusElementType::Image,
+                            QStringLiteral("Aspirational"),
+                            {t2, QString{}, QStringLiteral("image_aspirational/v2_mobile.png")});
+
+        // Case 3: 3 versions — desktop only on oldest (v2), mobile on newest (v0) & middle (v1).
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_detail_red/v1_desktop.png")), 970, 600, Qt::green);
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_detail_red/v2_mobile.png")), 600, 600, Qt::green);
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_detail_red/v3_mobile.png")), 600, 600, Qt::green);
+        content.pushVersion(QStringLiteral("image_detail_red"), APlusElementType::Image,
+                            QStringLiteral("Detail - Red"),
+                            {t1, QStringLiteral("image_detail_red/v1_desktop.png"), QString{}});
+        content.pushVersion(QStringLiteral("image_detail_red"), APlusElementType::Image,
+                            QStringLiteral("Detail - Red"),
+                            {t2, QString{}, QStringLiteral("image_detail_red/v2_mobile.png")});
+        content.pushVersion(QStringLiteral("image_detail_red"), APlusElementType::Image,
+                            QStringLiteral("Detail - Red"),
+                            {t3, QString{}, QStringLiteral("image_detail_red/v3_mobile.png")});
+
+        // Case 4: v0 references a missing desktop file on disk; v1 has valid desktop + mobile.
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_fallback/v1_desktop.png")), 970, 600, Qt::cyan);
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_fallback/v1_mobile.png")), 600, 600, Qt::cyan);
+        content.pushVersion(QStringLiteral("image_fallback"), APlusElementType::Image,
+                            QStringLiteral("Fallback"),
+                            {t1, QStringLiteral("image_fallback/v1_desktop.png"),
+                             QStringLiteral("image_fallback/v1_mobile.png")});
+        content.pushVersion(QStringLiteral("image_fallback"), APlusElementType::Image,
+                            QStringLiteral("Fallback"),
+                            {t2, QStringLiteral("image_fallback/v2_missing_desktop.png"), QString{}});
+
+        // Case 5: Desktop only across all versions (no mobile anywhere) -> must be excluded.
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_desktop_only/v1_desktop.png")), 970, 600, Qt::yellow);
+        content.pushVersion(QStringLiteral("image_desktop_only"), APlusElementType::Image,
+                            QStringLiteral("Desktop Only"),
+                            {t1, QStringLiteral("image_desktop_only/v1_desktop.png"), QString{}});
+
+        // Case 6: Mobile only across all versions (no desktop anywhere) -> must be excluded.
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_mobile_only/v1_mobile.png")), 600, 600, Qt::magenta);
+        content.pushVersion(QStringLiteral("image_mobile_only"), APlusElementType::Image,
+                            QStringLiteral("Mobile Only"),
+                            {t1, QString{}, QStringLiteral("image_mobile_only/v1_mobile.png")});
+
+        // Case 7: Two full versions, then selectively delete mobile from v0 and desktop from v1
+        // (and share a file across versions to verify clearVersionFile preserves shared files).
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_selective/v1_desktop.png")), 970, 600, Qt::darkRed);
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_selective/v1_mobile.png")), 600, 600, Qt::darkRed);
+        writeSolidPng(aplusDir.filePath(QStringLiteral("image_selective/v2_desktop.png")), 970, 600, Qt::darkBlue);
+        content.pushVersion(QStringLiteral("image_selective"), APlusElementType::Image,
+                            QStringLiteral("Selective Delete"),
+                            {t1, QStringLiteral("image_selective/v1_desktop.png"),
+                             QStringLiteral("image_selective/v1_mobile.png")});
+        content.pushVersion(QStringLiteral("image_selective"), APlusElementType::Image,
+                            QStringLiteral("Selective Delete"),
+                            {t2, QStringLiteral("image_selective/v2_desktop.png"),
+                             QStringLiteral("image_selective/v1_mobile.png")});
+        // Delete mobile from v0 (index 0) -> shared v1_mobile.png must stay on disk for v1!
+        content.clearVersionFile(QStringLiteral("image_selective"), 0, /*desktop=*/false);
+        // Delete desktop from v1 (index 1) -> v1 keeps v1_mobile.png, v0 keeps v2_desktop.png.
+        content.clearVersionFile(QStringLiteral("image_selective"), 1, /*desktop=*/true);
+        QVERIFY(QFileInfo::exists(aplusDir.filePath(QStringLiteral("image_selective/v1_mobile.png"))));
+        QVERIFY(QFileInfo::exists(aplusDir.filePath(QStringLiteral("image_selective/v2_desktop.png"))));
+        QVERIFY(!QFileInfo::exists(aplusDir.filePath(QStringLiteral("image_selective/v1_desktop.png"))));
+
+        // Verify APlusElement::latestDesktopFile / latestMobileFile directly.
+        const APlusElement *elDet = content.findElement(QStringLiteral("image_detail_red"));
+        QVERIFY(elDet != nullptr);
+        QCOMPARE(elDet->latestDesktopFile(aplusDir), QStringLiteral("image_detail_red/v1_desktop.png"));
+        QCOMPARE(elDet->latestMobileFile(aplusDir), QStringLiteral("image_detail_red/v3_mobile.png"));
+
+        // Verify APlusUploadDialog::buildElementInfos picks up all 5 complete elements and skips incomplete ones.
+        const QList<APlusUploadDialog::ElementInfo> infos = APlusUploadDialog::buildElementInfos(content);
+        QHash<QString, QString> pathById;
+        for (const auto &info : infos)
+            pathById.insert(info.id, info.imagePath);
+
+        QCOMPARE(pathById.size(), 5);
+        QCOMPARE(pathById.value(QStringLiteral("image_color_red")),
+                 aplusDir.filePath(QStringLiteral("image_color_red/v2_desktop.png")));
+        QCOMPARE(pathById.value(QStringLiteral("image_aspirational")),
+                 aplusDir.filePath(QStringLiteral("image_aspirational/v1_desktop.png")));
+        QCOMPARE(pathById.value(QStringLiteral("image_detail_red")),
+                 aplusDir.filePath(QStringLiteral("image_detail_red/v1_desktop.png")));
+        QCOMPARE(pathById.value(QStringLiteral("image_fallback")),
+                 aplusDir.filePath(QStringLiteral("image_fallback/v1_desktop.png")));
+        QCOMPARE(pathById.value(QStringLiteral("image_selective")),
+                 aplusDir.filePath(QStringLiteral("image_selective/v2_desktop.png")));
+        QVERIFY(!pathById.contains(QStringLiteral("image_desktop_only")));
+        QVERIFY(!pathById.contains(QStringLiteral("image_mobile_only")));
+
+        // Verify APlusBatchRefresher::runPlan also includes split-version images.
+        const QDir batchRoot(QDir(tmp.path()).filePath(QStringLiteral("batch_root")));
+        const QDir sizing(batchRoot.filePath(QStringLiteral("sizing")));
+        QVERIFY(QDir().mkpath(sizing.absolutePath()));
+        createFixtureProduct(sizing, QStringLiteral("B0SPLIT0001-boots"), QStringLiteral("Shoes – Women"),
+                             QStringLiteral("2026-06-20T10:00:00"), QStringLiteral("B0SPLIT0001"),
+                             {QStringLiteral("B0SCH00001")}, {}, Qt::red);
+
+        const QDir prodAplus(sizing.filePath(QStringLiteral("B0SPLIT0001-boots/aplus")));
+        APlusContent prodContent;
+        prodContent.setDir(prodAplus);
+        QVERIFY(prodContent.load());
+        // Replace image_color_black with a split-version image_color_red (v0 desktop, v1 mobile)
+        // plus a reverse-split image_aspirational (v0 mobile, v1 desktop).
+        writeSolidPng(prodAplus.filePath(QStringLiteral("image_color_red/v1_mobile.png")), 600, 600, Qt::red);
+        writeSolidPng(prodAplus.filePath(QStringLiteral("image_color_red/v2_desktop.png")), 970, 600, Qt::red);
+        prodContent.pushVersion(QStringLiteral("image_color_red"), APlusElementType::Image,
+                                QStringLiteral("Color - Red"),
+                                {t1, QString{}, QStringLiteral("image_color_red/v1_mobile.png")});
+        prodContent.pushVersion(QStringLiteral("image_color_red"), APlusElementType::Image,
+                                QStringLiteral("Color - Red"),
+                                {t2, QStringLiteral("image_color_red/v2_desktop.png"), QString{}});
+        writeSolidPng(prodAplus.filePath(QStringLiteral("image_aspirational/v1_desktop.png")), 970, 600, Qt::blue);
+        writeSolidPng(prodAplus.filePath(QStringLiteral("image_aspirational/v2_mobile.png")), 600, 600, Qt::blue);
+        prodContent.pushVersion(QStringLiteral("image_aspirational"), APlusElementType::Image,
+                                QStringLiteral("Aspirational"),
+                                {t1, QStringLiteral("image_aspirational/v1_desktop.png"), QString{}});
+        prodContent.pushVersion(QStringLiteral("image_aspirational"), APlusElementType::Image,
+                                QStringLiteral("Aspirational"),
+                                {t2, QString{}, QStringLiteral("image_aspirational/v2_mobile.png")});
+
+        FakeCatalogGateway catGw;
+        APlusCatalogProductInfo pinfo;
+        pinfo.ok = true;
+        pinfo.parentAsin = QStringLiteral("B0SPLIT0001");
+        pinfo.title = QStringLiteral("Women Boots");
+        pinfo.activeMarketplaceIds = {QStringLiteral("A1PA6795UKMFR9")};
+        pinfo.colorNames = {QStringLiteral("Red")};
+        pinfo.colorToAsins.insert(QStringLiteral("red"), {QStringLiteral("B0SCH00001")});
+        pinfo.asinToSize.insert(QStringLiteral("B0SCH00001"), QStringLiteral("44"));
+        catGw.byAsin[QStringLiteral("B0SPLIT0001")] = pinfo;
+
+        APlusBatchRefresher refresher(batchRoot);
+        APlusBatchJournal journal;
+        APlusPlanOptions opts;
+        opts.limitFolders = 1;
+        runCoroSync(refresher.runPlan(&catGw, opts, &journal));
+
+        QCOMPARE(journal.units.size(), 1);
+        const auto &imgs = journal.units.first().imageElements;
+        QHash<QString, QString> batchPaths;
+        for (const auto &im : imgs)
+            batchPaths.insert(im.id, im.path);
+        QCOMPARE(batchPaths.value(QStringLiteral("image_color_red")),
+                 prodAplus.filePath(QStringLiteral("image_color_red/v2_desktop.png")));
+        QCOMPARE(batchPaths.value(QStringLiteral("image_aspirational")),
+                 prodAplus.filePath(QStringLiteral("image_aspirational/v1_desktop.png")));
+    }
 };
 
 QTEST_MAIN(APlusBatchRefresherTests)

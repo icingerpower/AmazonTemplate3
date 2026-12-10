@@ -2900,48 +2900,6 @@ void PaneSizing::_initAplusContent()
 
 namespace {
 
-QList<APlusUploadDialog::ElementInfo>
-buildAplusElementInfos(const APlusContent &content)
-{
-    QList<APlusUploadDialog::ElementInfo> infos;
-    const QDir aplusDir = content.dir();
-    for (const APlusElement &elem : content.elements()) {
-        const APlusVersion *ver = elem.current();
-        if (!ver) continue;
-
-        APlusUploadDialog::ElementInfo info;
-        info.id          = elem.id;
-        info.displayName = elem.displayName;
-        info.type        = elem.type;
-
-        if (elem.type == APlusElementType::Faq) {
-            if (ver->desktopFile.isEmpty()) continue;
-            const QString txtPath = aplusDir.filePath(ver->desktopFile);
-            QFile f(txtPath);
-            if (f.open(QIODevice::ReadOnly | QIODevice::Text))
-                info.textContent = QString::fromUtf8(f.readAll()).trimmed();
-            if (info.textContent.isEmpty()) continue;
-        } else if (elem.type == APlusElementType::Image) {
-            if (ver->desktopFile.isEmpty() || ver->mobileFile.isEmpty()) continue;
-            info.imagePath = aplusDir.filePath(ver->desktopFile);
-            if (!QFileInfo::exists(info.imagePath)
-                    || !QFileInfo::exists(aplusDir.filePath(ver->mobileFile)))
-                continue;
-            const QImage full(info.imagePath);
-            if (full.isNull()) continue;
-            info.thumbnail = full.scaled(120, 80, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        } else {
-            if (ver->desktopFile.isEmpty()) continue;
-            info.imagePath = aplusDir.filePath(ver->desktopFile);
-            const QImage full(info.imagePath);
-            if (full.isNull()) continue;
-            info.thumbnail = full.scaled(120, 80, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        }
-        infos.append(info);
-    }
-    return infos;
-}
-
 QList<QPair<QString, QString>>
 buildAplusMarketplaceList(QListWidget *countriesList)
 {
@@ -3687,7 +3645,7 @@ QCoro::Task<void> PaneSizing::_uploadAplusContent()
     const QString faqWorkDir = faqEffDir.isAbsolute() ? faqEffDir.path() : QString{};
 
     // --- Sync prep ---
-    QList<APlusUploadDialog::ElementInfo> infos = buildAplusElementInfos(*m_aplusContent);
+    QList<APlusUploadDialog::ElementInfo> infos = APlusUploadDialog::buildElementInfos(*m_aplusContent);
     if (infos.isEmpty()) {
         QMessageBox::information(this, tr("Upload A+ Content"),
             tr("No A+ content elements found. Generate content first."));
@@ -4730,12 +4688,10 @@ QCoro::Task<void> PaneSizing::onTemuCreateOrUpdate()
         for (const APlusElement &el : m_aplusContent->elements()) {
             if (el.type != APlusElementType::Image || hidden.contains(el.id))
                 continue;
-            const APlusVersion *v = el.current();
-            if (!v || v->mobileFile.isEmpty())
+            const QString relMobile = el.latestMobileFile(aplusDir);
+            if (relMobile.isEmpty())
                 continue;
-            const QString abs = aplusDir.filePath(v->mobileFile);
-            if (QFileInfo::exists(abs))
-                draft.extraImagePaths.append(abs);
+            draft.extraImagePaths.append(aplusDir.filePath(relMobile));
         }
     }
 
@@ -5771,15 +5727,17 @@ void PaneSizing::onAplusGenerateAll()
             const QString elemWorkDir = elemDir.absolutePath();
 
             const APlusElement *elemPtr = selfPtr->m_aplusContent->findElement(elemId);
-            const APlusVersion *curVer  = elemPtr ? elemPtr->current() : nullptr;
-            const bool curHasDesktop = curVer && !curVer->desktopFile.isEmpty();
-            const bool curHasMobile  = curVer && !curVer->mobileFile.isEmpty();
-            // Only skip one side when the current version has that side but lacks the other.
+            const QDir aplusDir = selfPtr->m_aplusContent->dir();
+            const QString curDesktopRel = elemPtr ? elemPtr->latestDesktopFile(aplusDir) : QString{};
+            const QString curMobileRel  = elemPtr ? elemPtr->latestMobileFile(aplusDir)  : QString{};
+            const bool curHasDesktop = !curDesktopRel.isEmpty();
+            const bool curHasMobile  = !curMobileRel.isEmpty();
+            // Only skip one side when one side exists and the other is missing.
             const bool doDesktop = !curHasDesktop || curHasMobile;
             const bool doMobile  = !curHasMobile  || curHasDesktop;
             // Relative paths to carry over from the surviving side (when regenerating only one).
-            const QString inheritedDesktopRel = !doDesktop ? curVer->desktopFile : QString{};
-            const QString inheritedMobileRel  = !doMobile  ? curVer->mobileFile  : QString{};
+            const QString inheritedDesktopRel = !doDesktop ? curDesktopRel : QString{};
+            const QString inheritedMobileRel  = !doMobile  ? curMobileRel  : QString{};
 
             const QString fixBlock = extraFixReason.isEmpty()
                 ? QString{}
@@ -6225,9 +6183,8 @@ void PaneSizing::onAplusGenerateAll()
         } else {
             for (const QString &elemId : std::as_const(expectedImageIds)) {
                 const APlusElement *el = selfPtr->m_aplusContent->findElement(elemId);
-                const APlusVersion *ver = el ? el->current() : nullptr;
 
-                const QString dRel = ver ? ver->desktopFile : QString{};
+                const QString dRel = el ? el->latestDesktopFile(aplusDir) : QString{};
                 const QString dAbs = dRel.isEmpty() ? QString{} : aplusDir.absoluteFilePath(dRel);
                 const bool dExists = !dAbs.isEmpty() && QFileInfo::exists(dAbs);
                 p += QStringLiteral("  [IMAGE element=%1 side=desktop] [%2] %3\n")
@@ -6235,7 +6192,7 @@ void PaneSizing::onAplusGenerateAll()
                               dExists ? QStringLiteral("EXISTS") : QStringLiteral("MISSING"),
                               dExists ? dAbs : QStringLiteral("(missing)"));
 
-                const QString mRel = ver ? ver->mobileFile : QString{};
+                const QString mRel = el ? el->latestMobileFile(aplusDir) : QString{};
                 const QString mAbs = mRel.isEmpty() ? QString{} : aplusDir.absoluteFilePath(mRel);
                 const bool mExists = !mAbs.isEmpty() && QFileInfo::exists(mAbs);
                 p += QStringLiteral("  [IMAGE element=%1 side=mobile]  [%2] %3\n")
@@ -7532,10 +7489,13 @@ void PaneSizing::onAplusGenerateSelected()
         auto *nameItem = new QTableWidgetItem(e.displayName);
         nameItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
         QString imgPath;
+        const QString latestDesktop = e.latestDesktopFile(aplusDir);
         if (ver) {
-            imgPath = aplusDir.filePath(ver->desktopFile);
             nameItem->setToolTip(tr("Generated: %1")
                 .arg(ver->generated.toString(QStringLiteral("yyyy-MM-dd HH:mm"))));
+        }
+        if (!latestDesktop.isEmpty()) {
+            imgPath = aplusDir.filePath(latestDesktop);
             const QImage thumb(imgPath);
             if (!thumb.isNull())
                 nameItem->setIcon(QIcon(QPixmap::fromImage(
@@ -7726,12 +7686,11 @@ void PaneSizing::onAplusGenerateSelected()
         elemDir.mkpath(QStringLiteral("."));
         const QString elemWorkDir = elemDir.absolutePath();
 
-        // Capture existing version paths at task-build time for partial-regen reuse
+        // Capture latest existing version paths at task-build time for partial-regen reuse
         const APlusElement *elem = m_aplusContent->findElement(elemId);
-        const QString existingDesktopRel = (elem && elem->current())
-            ? elem->current()->desktopFile : QString{};
-        const QString existingMobileRel  = (elem && elem->current())
-            ? elem->current()->mobileFile  : QString{};
+        const QDir aplusDir = m_aplusContent->dir();
+        const QString existingDesktopRel = elem ? elem->latestDesktopFile(aplusDir) : QString{};
+        const QString existingMobileRel  = elem ? elem->latestMobileFile(aplusDir)  : QString{};
 
         auto filePair   = QSharedPointer<QPair<QString,QString>>::create();
         auto beforeSnap = QSharedPointer<QStringList>::create();
@@ -7839,9 +7798,10 @@ void PaneSizing::onAplusGenerateSelected()
                 const QDir aDir = m_aplusContent->dir();
                 APlusVersion ver;
                 ver.generated   = QDateTime::currentDateTime();
-                ver.desktopFile = doDesktop ? aDir.relativeFilePath(filePair->first)
-                                            : existingDesktopRel;
-                ver.mobileFile  = aDir.relativeFilePath(filePair->second);
+                ver.desktopFile = doDesktop
+                    ? (hasDesktopImg ? aDir.relativeFilePath(filePair->first) : QString{})
+                    : existingDesktopRel;
+                ver.mobileFile  = hasMobileImg ? aDir.relativeFilePath(filePair->second) : QString{};
                 m_aplusContent->pushVersion(elemId, APlusElementType::Image, displayName, ver);
                 if (m_aplusModel) _rebuildAplusModel();
             };
