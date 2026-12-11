@@ -316,5 +316,26 @@ target_link_libraries(AmzFbmOfferTests PRIVATE AmazonTemplate3Lib_Tests Qt6::Tes
 add_test(NAME AmzFbmOfferTests COMMAND AmzFbmOfferTests)
 set_tests_properties(AmzFbmOfferTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
 
+add_executable(TemuCreateProductDialogTests tst_temucreateproductdialog.cpp
+    ../AmazonTemplate3/gui/DialogTemuCreateProduct.h
+    ../AmazonTemplate3/gui/DialogTemuCreateProduct.cpp
+    ../AmazonTemplate3/gui/DialogKeywordTemplates.h
+    ../AmazonTemplate3/gui/DialogKeywordTemplates.cpp
+    ../AmazonTemplate3/TemuStoreModel.h
+    ../AmazonTemplate3/TemuStoreModel.cpp
+    ../../common/aicli/AbstractCli.h
+    ../../common/aicli/AbstractCli.cpp
+    ../../common/workingdirectory/WorkingDirectoryManager.h
+    ../../common/workingdirectory/WorkingDirectoryManager.cpp)
+target_include_directories(TemuCreateProductDialogTests PRIVATE
+    ../AmazonTemplate3
+    ../AmazonTemplate3/gui
+    ../AmazonTemplate3Lib
+    ../../common
+    ../../common/aicli)
+target_link_libraries(TemuCreateProductDialogTests PRIVATE AmazonTemplate3Lib_Tests Qt6::Test Qt6::Widgets Qt6::Network QCoro6::Core)
+add_test(NAME TemuCreateProductDialogTests COMMAND TemuCreateProductDialogTests)
+set_tests_properties(TemuCreateProductDialogTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
+
 
 

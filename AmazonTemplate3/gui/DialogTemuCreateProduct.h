@@ -4,6 +4,7 @@
 #include <QDialog>
 #include <QList>
 #include <QMap>
+#include <QPixmap>
 #include <QString>
 #include <QStringList>
 #include <QHash>
@@ -107,16 +108,22 @@ public:
         QMap<QString, LangText> textByCountry;
     };
 
+    static constexpr const char *kSelectedCliSettingsKey = "temuCreateDialog/selectedCli";
+
     DialogTemuCreateProduct(const QString &appKey, const QString &appSecret,
                             const ImageHostConfig &imageHost, AbstractCli *cli,
                             Draft draft, QList<StorePick> stores,
                             AmazonPricingCtx pricing,
+                            const QList<AbstractCli *> &availableClis = {},
                             QWidget *parent = nullptr);
+
+    AbstractCli *selectedCli() const { return m_cli; }
 
 protected:
     // Save the manual setup (images + attributes) whenever the dialog closes,
     // so Cancel / window-close also preserves the work.
     void done(int r) override;
+    bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
     QCoro::Task<void> _onStoreChanged();     // lookup create/update + load template
@@ -189,6 +196,7 @@ private:
     // finished (or failed) yet.
     bool m_stockFetched = false;
     void _applyRowToAll();                   // copy current row's Base/Reference prices to all
+    void _applySelectedPriceCellToAll();     // copy only the selected Base or Reference cell to all
     void _applySamePrice();                  // Reference = Base for every row (no markup)
     // Persist / restore the image selection+order and the filled attributes to
     // the product's settings.ini, so a failed upload doesn't cost the ~3 min of
@@ -223,6 +231,7 @@ private:
     QString         m_appKey, m_appSecret;
     ImageHostConfig m_imageHost;
     AbstractCli *m_cli = nullptr;
+    QList<AbstractCli *> m_availableClis;
     Draft        m_draft;
     QList<StorePick> m_stores;
     AmazonPricingCtx m_pricing;
@@ -238,6 +247,7 @@ private:
 
     // Widgets.
     QComboBox      *m_storeCombo = nullptr;
+    QComboBox      *m_cliCombo = nullptr;
     QLabel         *m_statusLabel = nullptr;
     QLineEdit      *m_catIdEdit = nullptr;
     QLabel         *m_catNameLabel = nullptr;
@@ -251,6 +261,8 @@ private:
     // children. Publish gives each variation its colour's checked images.
     QTreeWidget    *m_imageTree = nullptr;
     QLabel         *m_imagePreview = nullptr;
+    QPixmap         m_previewPixmap;
+    void _updateImagePreview();
     QFormLayout    *m_attrForm = nullptr;
     QWidget        *m_attrContainer = nullptr;
     // Per-country editable text (title/bullets/description), swapped when the

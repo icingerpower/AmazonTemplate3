@@ -4510,7 +4510,19 @@ QCoro::Task<void> PaneSizing::_sanitizeDraftBullets(DialogTemuCreateProduct::Dra
         }
     }
 
-    AbstractCli *cli = ui->comboBoxCli->currentData().value<AbstractCli *>();
+    AbstractCli *cli = nullptr;
+    const QString savedTemuCli =
+        QSettings().value(QString::fromLatin1(DialogTemuCreateProduct::kSelectedCliSettingsKey)).toString();
+    if (!savedTemuCli.isEmpty()) {
+        for (AbstractCli *c : m_availableClis) {
+            if (c && c->getName() == savedTemuCli) {
+                cli = c;
+                break;
+            }
+        }
+    }
+    if (!cli)
+        cli = ui->comboBoxCli->currentData().value<AbstractCli *>();
     if (!cli) {
         qWarning() << "PaneSizing: no CLI selected — Temu draft bullets NOT sanitized";
         co_return;
@@ -4901,7 +4913,8 @@ QCoro::Task<void> PaneSizing::onTemuCreateOrUpdate()
 
     AbstractCli *cli = ui->comboBoxCli->currentData().value<AbstractCli *>();
     DialogTemuCreateProduct dlg(appKey, appSecret, imageHostCfg, cli,
-                                std::move(draft), std::move(picks), std::move(pricing), this);
+                                std::move(draft), std::move(picks), std::move(pricing),
+                                m_availableClis, this);
     dlg.exec();
     // The dialog records temu/publishedCountries in settings.ini on success.
     _updateTemuCreatedLabel();

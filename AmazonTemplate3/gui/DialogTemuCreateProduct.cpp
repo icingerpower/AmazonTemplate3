@@ -7,6 +7,7 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
@@ -201,16 +202,22 @@ int toMinorUnits(double euros) { return static_cast<int>(qRound(euros * 100.0));
 DialogTemuCreateProduct::DialogTemuCreateProduct(
     const QString &appKey, const QString &appSecret, const ImageHostConfig &imageHost,
     AbstractCli *cli, Draft draft, QList<StorePick> stores,
-    AmazonPricingCtx pricing, QWidget *parent)
+    AmazonPricingCtx pricing, const QList<AbstractCli *> &availableClis, QWidget *parent)
     : QDialog(parent)
     , m_appKey(appKey), m_appSecret(appSecret), m_imageHost(imageHost)
-    , m_cli(cli), m_draft(std::move(draft)), m_stores(std::move(stores))
+    , m_cli(cli), m_availableClis(availableClis)
+    , m_draft(std::move(draft)), m_stores(std::move(stores))
     , m_pricing(std::move(pricing))
 {
     setWindowTitle(tr("Create / update on Temu"));
     resize(920, 720);
 
-    // --- Header: store selector + create/update status ---
+    // Ensure the passed fallback CLI is always selectable even if the caller did
+    // not pass a separate available-CLI list (e.g. standalone callers / tests).
+    if (m_cli && !m_availableClis.contains(m_cli))
+        m_availableClis.prepend(m_cli);
+
+    // --- Header: store selector + create/update status + AI CLI selector ---
     m_storeCombo = new QComboBox(this);
     for (const StorePick &s : m_stores)
         m_storeCombo->addItem(QStringLiteral("%1 · %2").arg(s.country, s.label));
@@ -226,11 +233,54 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
     }
     m_statusLabel = new QLabel(tr("…"), this);
 
+    m_cliCombo = new QComboBox(this);
+    m_cliCombo->setObjectName(QStringLiteral("cliCombo"));
+    m_cliCombo->setToolTip(
+        tr("AI CLI used inside this dialog for text generation, attribute picking, "
+           "category auto-pick, and variation name translation.\n"
+           "Saved independently from the Sizing pane's image-generation CLI."));
+    {
+        QSignalBlocker block(m_cliCombo);
+        for (AbstractCli *c : m_availableClis) {
+            if (c)
+                m_cliCombo->addItem(c->getName(), QVariant::fromValue(c));
+        }
+        const QString savedCli =
+            QSettings().value(QString::fromLatin1(kSelectedCliSettingsKey)).toString();
+        int chosenIdx = -1;
+        if (!savedCli.isEmpty()) {
+            for (int i = 0; i < m_cliCombo->count(); ++i) {
+                auto *c = m_cliCombo->itemData(i).value<AbstractCli *>();
+                if (c && c->getName() == savedCli) {
+                    chosenIdx = i;
+                    break;
+                }
+            }
+        }
+        if (chosenIdx < 0 && m_cli) {
+            for (int i = 0; i < m_cliCombo->count(); ++i) {
+                if (m_cliCombo->itemData(i).value<AbstractCli *>() == m_cli) {
+                    chosenIdx = i;
+                    break;
+                }
+            }
+        }
+        if (chosenIdx < 0 && m_cliCombo->count() > 0)
+            chosenIdx = 0;
+        if (chosenIdx >= 0) {
+            m_cliCombo->setCurrentIndex(chosenIdx);
+            m_cli = m_cliCombo->currentData().value<AbstractCli *>();
+        }
+    }
+
     auto *header = new QHBoxLayout;
     header->addWidget(new QLabel(tr("Store:"), this));
     header->addWidget(m_storeCombo);
     header->addSpacing(16);
     header->addWidget(m_statusLabel, 1);
+    header->addSpacing(16);
+    header->addWidget(new QLabel(tr("AI CLI:"), this));
+    header->addWidget(m_cliCombo);
 
     // --- Category row ---
     m_catIdEdit  = new QLineEdit(this);
@@ -277,10 +327,21 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
     catRow->addWidget(m_browseBtn);
     catRow->addWidget(m_loadCatBtn);
 
+    // Helper so every splitter pane can shrink smoothly down to 0 (collapsed):
+    // in Qt, QWidget::minimumSize(0, 0) alone still falls back to the layout's
+    // minimumSizeHint(), which locks panes to large minimum heights/widths.
+    // QSizePolicy::Ignored lets QSplitter resize or collapse each area freely.
+    auto makeCollapsiblePane = [](QWidget *w) {
+        w->setMinimumSize(0, 0);
+        w->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    };
+
     // --- Left: images grouped by colour (check to upload, click to preview) ---
     m_imageTree = new QTreeWidget(this);
+    m_imageTree->setObjectName(QStringLiteral("imageTree"));
     m_imageTree->setHeaderHidden(true);
     m_imageTree->setSelectionMode(QAbstractItemView::SingleSelection);
+    makeCollapsiblePane(m_imageTree);
     // Adds a checkable image leaf under `parent`. Roles: UserRole=local path.
     auto addImageLeaf = [](QTreeWidgetItem *parent, const QString &path,
                            bool checked, const QString &tag) {
@@ -366,15 +427,19 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
     auto *imagesLay = new QVBoxLayout(imagesBox);
     imagesLay->addWidget(m_imageTree);
     imagesLay->addLayout(reorderRow);
+    makeCollapsiblePane(imagesBox);
 
     // --- Middle: preview of the selected image ---
     m_imagePreview = new QLabel(tr("(select an image)"), this);
+    m_imagePreview->setObjectName(QStringLiteral("imagePreview"));
     m_imagePreview->setAlignment(Qt::AlignCenter);
-    m_imagePreview->setMinimumWidth(240);
+    makeCollapsiblePane(m_imagePreview);
+    m_imagePreview->installEventFilter(this);
     m_imagePreview->setStyleSheet(QStringLiteral("QLabel { background:#f0f0f0; }"));
     auto *previewBox = new QGroupBox(tr("Preview"), this);
     auto *previewLay = new QVBoxLayout(previewBox);
     previewLay->addWidget(m_imagePreview);
+    makeCollapsiblePane(previewBox);
 
     // --- Right: attributes ---
     m_attrContainer = new QWidget;
@@ -382,6 +447,7 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
     auto *attrScroll = new QScrollArea(this);
     attrScroll->setWidgetResizable(true);
     attrScroll->setWidget(m_attrContainer);
+    makeCollapsiblePane(attrScroll);
     auto *attrBox = new QGroupBox(tr("Attributes (missing required ones in red)"), this);
     auto *attrBoxLay = new QVBoxLayout(attrBox);
     auto *aiPickAttrsBtn = new QPushButton(tr("Pick by AI (from images)"), this);
@@ -397,11 +463,17 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
             [this]() { m_attrAiTask = _aiPickAttributes(); });
     attrBoxLay->addWidget(aiPickAttrsBtn);
     attrBoxLay->addWidget(attrScroll);
+    makeCollapsiblePane(attrBox);
 
     m_topSplit = new QSplitter(Qt::Horizontal, this);
+    m_topSplit->setObjectName(QStringLiteral("topSplitter"));
+    m_topSplit->setChildrenCollapsible(true);
     m_topSplit->addWidget(imagesBox);
     m_topSplit->addWidget(previewBox);
     m_topSplit->addWidget(attrBox);
+    for (int i = 0; i < m_topSplit->count(); ++i)
+        m_topSplit->setCollapsible(i, true);
+    makeCollapsiblePane(m_topSplit);
     m_topSplit->setSizes({260, 320, 380});
 
     // --- Text (each field individually regenerable via the CLI) ---
@@ -410,7 +482,9 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
     // initial compactness comes from the splitter sizes instead.
     m_titleEdit = new QLineEdit(m_draft.title, this);
     m_bulletsEdit = new QPlainTextEdit(m_draft.bulletPoints.join(QLatin1Char('\n')), this);
+    m_bulletsEdit->setMinimumHeight(55);
     m_descEdit = new QPlainTextEdit(m_draft.description, this);
+    m_descEdit->setMinimumHeight(55);
     auto *genBtn = new QPushButton(tr("Generate all text"), this);
     auto *regenAllBtn = new QPushButton(tr("Regenerate all (every language)"), this);
     auto *resetTextBtn = new QPushButton(tr("Reset"), this);
@@ -475,6 +549,7 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
 
     // --- Per-variation table: price + packaging, one row per SKU ---
     m_skuTable = new QTableWidget(m_draft.skus.size(), kSkuColCount, this);
+    m_skuTable->setObjectName(QStringLiteral("skuTable"));
     m_skuTable->setHorizontalHeaderLabels({
         tr("SKU"), tr("Amazon €"), tr("Base € (retailPrice)"), tr("Reference € (listPrice)"),
         tr("Amz Qty"), tr("Stock"), tr("Weight g"), tr("L cm"), tr("W cm"), tr("H cm")});
@@ -557,13 +632,18 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
     }
     m_variantTree->resizeColumnToContents(0);
     m_variantTree->resizeColumnToContents(1);
-    m_variantTree->setMinimumHeight(90);
+    makeCollapsiblePane(m_variantTree);
 
     m_originEdit = new QLineEdit(m_draft.originCountry.isEmpty() ? QStringLiteral("China")
                                                                  : m_draft.originCountry, this);
     m_originEdit->setMaximumWidth(160);
     auto *fetchPriceBtn = new QPushButton(tr("Fetch Amazon prices + stock"), this);
     auto *applyAllBtn   = new QPushButton(tr("Apply selected row's prices to all"), this);
+    applyAllBtn->setObjectName(QStringLiteral("applyRowPricesBtn"));
+    auto *applyCellBtn  = new QPushButton(tr("Apply selected cell's price to all"), this);
+    applyCellBtn->setObjectName(QStringLiteral("applyPriceCellBtn"));
+    applyCellBtn->setToolTip(tr("Copies only the selected price cell (Base € or Reference €) "
+                                "from the current row to all variations."));
     auto *samePriceBtn  = new QPushButton(tr("Same price (no markup)"), this);
     samePriceBtn->setToolTip(tr("Sets Reference = Base for every variation in one click "
                                 "(no +20% markup)."));
@@ -573,6 +653,7 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
     priceRow->addSpacing(16);
     priceRow->addWidget(fetchPriceBtn);
     priceRow->addWidget(applyAllBtn);
+    priceRow->addWidget(applyCellBtn);
     priceRow->addWidget(samePriceBtn);
     priceRow->addStretch();
     priceRow->addWidget(genBtn);
@@ -599,17 +680,14 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
     // handle to give more room to whichever section they're working in — e.g.
     // enlarge the images/preview/attributes row when reordering images.
     m_mainSplit = new QSplitter(Qt::Vertical, this);
+    m_mainSplit->setObjectName(QStringLiteral("mainSplitter"));
     QSplitter *mainSplit = m_mainSplit;
-    // Collapsible (default): with 5 stacked sections, forcing every one to keep
-    // its full minimumSizeHint (false) left almost no range to actually drag a
-    // handle. Collapsible lets a section be squeezed down — even to zero — so
-    // dragging is free across the whole splitter; each section's label/header
-    // stays visible in the handle area either way.
     mainSplit->setChildrenCollapsible(true);
+    mainSplit->setMinimumSize(0, 0);
 
     mainSplit->addWidget(m_topSplit); // images | preview | attributes
 
-    auto *textWidget = new QWidget(mainSplit);
+    auto *textWidget = new QWidget;
     auto *textRow = new QHBoxLayout(textWidget);
     textRow->setContentsMargins(0, 0, 0, 0);
     {
@@ -620,15 +698,25 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
         textRow->addLayout(listCol);
     }
     textRow->addLayout(textForm, 1);
-    mainSplit->addWidget(textWidget);
+    // Wrap the text form in a frameless scroll area so shrinking this pane
+    // stays usable (scrolls cleanly instead of clipping fields) while allowing
+    // the splitter to shrink it freely all the way down to 0 (collapsed).
+    auto *textScroll = new QScrollArea(mainSplit);
+    textScroll->setWidgetResizable(true);
+    textScroll->setFrameShape(QFrame::NoFrame);
+    textScroll->setWidget(textWidget);
+    makeCollapsiblePane(textScroll);
+    mainSplit->addWidget(textScroll);
 
+    makeCollapsiblePane(m_skuTable);
     auto *varWidget = new QWidget(mainSplit);
     auto *varLay = new QVBoxLayout(varWidget);
     varLay->setContentsMargins(0, 0, 0, 0);
     varLay->addWidget(new QLabel(tr("Variations (price = base/selling; reference = base +20%):"),
                                  varWidget));
-    varLay->addWidget(m_skuTable);
+    varLay->addWidget(m_skuTable, 1);
     varLay->addLayout(priceRow);
+    makeCollapsiblePane(varWidget);
     mainSplit->addWidget(varWidget);
 
     auto *treeWidget = new QWidget(mainSplit);
@@ -649,17 +737,24 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
                                           "marketplace — edit any colour/size):"), treeWidget), 1);
         treeLay->addLayout(treeHead);
     }
-    treeLay->addWidget(m_variantTree);
+    treeLay->addWidget(m_variantTree, 1);
+    makeCollapsiblePane(treeWidget);
     mainSplit->addWidget(treeWidget);
 
+    makeCollapsiblePane(m_logEdit);
     auto *logWidget = new QWidget(mainSplit);
     auto *logLay = new QVBoxLayout(logWidget);
     logLay->setContentsMargins(0, 0, 0, 0);
     logLay->addWidget(new QLabel(tr("Log:"), logWidget));
-    logLay->addWidget(m_logEdit);
+    logLay->addWidget(m_logEdit, 1);
+    makeCollapsiblePane(logWidget);
     mainSplit->addWidget(logWidget);
 
-    // Sensible default share (images area gets the most).
+    for (int i = 0; i < mainSplit->count(); ++i)
+        mainSplit->setCollapsible(i, true);
+
+    // Sensible default share (images area gets the most). Must come AFTER
+    // makeCollapsiblePane() because setSizePolicy() resets stretch factors.
     mainSplit->setStretchFactor(0, 4); // images / preview / attributes
     mainSplit->setStretchFactor(1, 2); // text
     mainSplit->setStretchFactor(2, 3); // variations table
@@ -693,6 +788,14 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
     // --- Wiring ---
     connect(m_storeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [this](int) { m_storeTask = _onStoreChanged(); });
+    connect(m_cliCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) {
+                m_cli = m_cliCombo->currentData().value<AbstractCli *>();
+                if (m_cli) {
+                    QSettings().setValue(QString::fromLatin1(kSelectedCliSettingsKey),
+                                         m_cli->getName());
+                }
+            });
     connect(m_loadCatBtn, &QPushButton::clicked, this, [this]() { m_storeTask = _onStoreChanged(); });
     connect(m_suggestBtn, &QPushButton::clicked, this, [this]() { m_catTask = _suggestCategory(); });
     connect(m_aiPickBtn,  &QPushButton::clicked, this, [this]() { m_catTask = _aiPickCategory(); });
@@ -701,6 +804,7 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
             [this]() { if (_confirmKeywordTemplate()) m_textTask = _generateText(); });
     connect(fetchPriceBtn, &QPushButton::clicked, this, [this]() { m_priceTask = _fetchAmazonData(); });
     connect(applyAllBtn, &QPushButton::clicked, this, [this]() { _applyRowToAll(); });
+    connect(applyCellBtn, &QPushButton::clicked, this, [this]() { _applySelectedPriceCellToAll(); });
     connect(samePriceBtn, &QPushButton::clicked, this, [this]() { _applySamePrice(); });
     connect(m_completeVariantsBtn, &QPushButton::clicked, this,
             [this]() { m_completeTask = _completeVariantNames(); });
@@ -752,11 +856,19 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
     connect(m_imageTree, &QTreeWidget::currentItemChanged, this,
             [this](QTreeWidgetItem *cur, QTreeWidgetItem *) {
                 const QString path = cur ? cur->data(0, Qt::UserRole).toString() : QString{};
-                if (path.isEmpty()) { m_imagePreview->setText(tr("(select an image)")); return; }
+                if (path.isEmpty()) {
+                    m_previewPixmap = QPixmap();
+                    m_imagePreview->setText(tr("(select an image)"));
+                    return;
+                }
                 const QPixmap pm(path);
-                if (pm.isNull()) { m_imagePreview->setText(tr("(cannot load image)")); return; }
-                m_imagePreview->setPixmap(pm.scaled(m_imagePreview->size(),
-                    Qt::KeepAspectRatio, Qt::SmoothTransformation));
+                if (pm.isNull()) {
+                    m_previewPixmap = QPixmap();
+                    m_imagePreview->setText(tr("(cannot load image)"));
+                    return;
+                }
+                m_previewPixmap = pm;
+                _updateImagePreview();
             });
 
     // Seed the per-country text map from the Amazon-fetched localized text, then
@@ -1261,6 +1373,28 @@ void DialogTemuCreateProduct::done(int r)
     if (m_mainSplit) st.setValue(QStringLiteral("temuCreateDialog/mainSplitter"), m_mainSplit->saveState());
     if (m_topSplit)  st.setValue(QStringLiteral("temuCreateDialog/topSplitter"),  m_topSplit->saveState());
     QDialog::done(r);
+}
+
+bool DialogTemuCreateProduct::eventFilter(QObject *watched, QEvent *event)
+{
+    if (watched == m_imagePreview && event && event->type() == QEvent::Resize
+            && !m_previewPixmap.isNull()) {
+        _updateImagePreview();
+    }
+    return QDialog::eventFilter(watched, event);
+}
+
+void DialogTemuCreateProduct::_updateImagePreview()
+{
+    if (!m_imagePreview || m_previewPixmap.isNull())
+        return;
+    const QSize sz = m_imagePreview->contentsRect().size();
+    if (sz.width() <= 0 || sz.height() <= 0) {
+        m_imagePreview->clear();
+        return;
+    }
+    m_imagePreview->setPixmap(m_previewPixmap.scaled(
+        sz, Qt::KeepAspectRatio, Qt::SmoothTransformation));
 }
 
 // Original (pre-regeneration) text for a country: the Amazon-localized title +
@@ -1908,6 +2042,27 @@ void DialogTemuCreateProduct::_applyRowToAll()
     m_logEdit->appendPlainText(tr("Applied row %1's prices to all variations.").arg(src + 1));
 }
 
+void DialogTemuCreateProduct::_applySelectedPriceCellToAll()
+{
+    const int src = m_skuTable->currentRow();
+    const int col = m_skuTable->currentColumn();
+    if (src < 0 || (col != kColBase && col != kColRef)) {
+        QMessageBox::information(
+            this, tr("Apply price cell to all"),
+            tr("Select a Base € or Reference € price cell first."));
+        return;
+    }
+    const QString v = m_skuTable->item(src, col)->text();
+    for (int r = 0; r < m_skuTable->rowCount(); ++r) {
+        if (r != src)
+            m_skuTable->item(r, col)->setText(v);
+    }
+    const QString colName = (col == kColBase) ? tr("Base €") : tr("Reference €");
+    m_logEdit->appendPlainText(
+        tr("Applied row %1's %2 price (%3) to all variations.")
+            .arg(src + 1).arg(colName, v));
+}
+
 // Sets Reference = Base for every variation in one click, instead of typing
 // the same value into both columns for every row (or leaving Reference blank,
 // which defaults to base +20% at publish time).
@@ -2108,6 +2263,9 @@ QCoro::Task<void> DialogTemuCreateProduct::_completeVariantNames()
 QCoro::Task<CliRunResult> DialogTemuCreateProduct::_runCli(const QString &prompt,
                                                            const QString &workingDir)
 {
+    AbstractCli *cli = m_cli;
+    if (!cli)
+        co_return CliRunResult{};
     QPromise<CliRunResult> promise;
     promise.start();
     QFuture<CliRunResult> future = promise.future();
@@ -2118,9 +2276,9 @@ QCoro::Task<CliRunResult> DialogTemuCreateProduct::_runCli(const QString &prompt
             sp->finish();
         };
         if (workingDir.isEmpty())
-            m_cli->runPromptAsync(prompt, this, cb);
+            cli->runPromptAsync(prompt, this, cb);
         else
-            m_cli->runPromptAsync(prompt, workingDir, this, cb);
+            cli->runPromptAsync(prompt, workingDir, this, cb);
     }
     co_return co_await qCoro(future).result();
 }
@@ -2241,8 +2399,8 @@ QCoro::Task<void> DialogTemuCreateProduct::_regenerateField(int which)
         + _languageInstruction(field);
 
     m_logEdit->appendPlainText(_storeLanguage().isEmpty()
-        ? tr("Regenerating %1…").arg(field)
-        : tr("Regenerating %1 in %2…").arg(field, _storeLanguage()));
+        ? tr("Regenerating %1 with %2…").arg(field, m_cli->getName())
+        : tr("Regenerating %1 in %2 with %3…").arg(field, _storeLanguage(), m_cli->getName()));
     const CliRunResult r = co_await _runCli(prompt);
     const QString out = r.output.trimmed();
 
