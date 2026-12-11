@@ -87,8 +87,25 @@ QString SettingsTable::value(const QString &key, const QString &defaultValue) co
 {
     const QString ini = WorkingDirectoryManager::instance()->settings()->value(key, defaultValue).toString();
     if (isSensitiveKey(key)) {
+        auto it = m_secretCache.constFind(key);
+        if (it != m_secretCache.constEnd()) {
+            return it.value();
+        }
+        if (m_secretMissing.contains(key)) {
+            return ini;
+        }
         // Prefer the keychain; fall back to any legacy plaintext ini value.
-        return CredentialManager::lookup(kSecretApp, key, ini);
+        SecretStore store(kSecretApp);
+        if (store.isAvailable()) {
+            bool found = false;
+            const QString v = store.getSecret(key, &found);
+            if (found && !v.isEmpty()) {
+                m_secretCache.insert(key, v);
+                return v;
+            }
+        }
+        m_secretMissing.insert(key);
+        return ini;
     }
     return ini;
 }
@@ -97,13 +114,18 @@ void SettingsTable::setValue(const QString &key, const QString &value)
 {
     auto s = WorkingDirectoryManager::instance()->settings();
     if (isSensitiveKey(key)) {
+        m_secretCache.remove(key);
+        m_secretMissing.remove(key);
         CredentialManager cred(kSecretApp);
         if (cred.storeAvailable()) {
             QString err;
             if (value.isEmpty()) {
                 cred.store().removeSecret(key, &err);
+                m_secretMissing.insert(key);
             } else {
-                cred.set(key, value, &err);
+                if (cred.set(key, value, &err)) {
+                    m_secretCache.insert(key, value);
+                }
             }
             // Never keep a plaintext copy in settings.ini.
             if (s->contains(key)) {
@@ -111,8 +133,10 @@ void SettingsTable::setValue(const QString &key, const QString &value)
             }
         } else if (value.isEmpty()) {
             s->remove(key);
+            m_secretMissing.insert(key);
         } else {
             s->setValue(key, value);
+            m_secretMissing.insert(key);
         }
     } else if (value.isEmpty()) {
         s->remove(key);

@@ -71,34 +71,14 @@ QJsonArray defaultFbmPresets()
     };
 }
 
-QHash<QString, QString> extractParentSkusFromCache(const AmazonDataCache &cache)
+QHash<QString, QString> extractParentSkusFromRows(const QList<Pricing::Row> &rows)
 {
     QHash<QString, QString> map;
-    for (const QJsonObject &record : cache.all(QStringLiteral("listing"))) {
-        const QJsonObject payload = record.value(QStringLiteral("payload")).toObject();
-        const QString sku = payload.value(QStringLiteral("sku")).toString().trimmed();
-        if (sku.isEmpty())
-            continue;
-        const QString skuLower = sku.toLower();
-        if (map.contains(skuLower))
-            continue;
-        const QJsonObject body = payload.value(QStringLiteral("body")).toObject();
-        const QJsonArray relGroups = body.value(QStringLiteral("relationships")).toArray();
-        for (const QJsonValue &rgv : relGroups) {
-            const QJsonArray rels = rgv.toObject().value(QStringLiteral("relationships")).toArray();
-            for (const QJsonValue &rv : rels) {
-                const QJsonArray parents = rv.toObject().value(QStringLiteral("parentSkus")).toArray();
-                if (!parents.isEmpty()) {
-                    const QString pSku = parents.first().toString().trimmed();
-                    if (!pSku.isEmpty()) {
-                        map.insert(skuLower, pSku);
-                        break;
-                    }
-                }
-            }
-            if (map.contains(skuLower))
-                break;
-        }
+    map.reserve(rows.size());
+    for (const Pricing::Row &row : rows) {
+        const QString skuLower = row.sku.trimmed().toLower();
+        if (!skuLower.isEmpty() && !row.parentSku.isEmpty() && !map.contains(skuLower))
+            map.insert(skuLower, row.parentSku);
     }
     return map;
 }
@@ -1360,7 +1340,7 @@ void PaneAmzFbmOffer::loadCachedCatalogAndSales()
 {
     AmazonPricingRepository repo(m_working, pricingCredentials(false));
     m_cachedRows = repo.cachedRows(m_markets);
-    m_parentSkuBySkuLower = extractParentSkusFromCache(repo.cache());
+    m_parentSkuBySkuLower = extractParentSkusFromRows(m_cachedRows);
 
     // 1. Hydrate per-region FBA available + inbound stock.
     //    Priority 1: fbm/regional_inventory.json (NA & EU available + inbound)
@@ -1390,13 +1370,6 @@ void PaneAmzFbmOffer::loadCachedCatalogAndSales()
     if (euFromAmzCache > 0)
         invSources << tr("AmazonCache/inventory (EU)");
 
-    QHash<QString, int> rowStatsAvail;
-    for (const QJsonObject &rec : repo.cache().all(QStringLiteral("rowStats"))) {
-        const QString skuLower = rec.value(QStringLiteral("key")).toString().trimmed().toLower();
-        const int avail = rec.value(QStringLiteral("payload")).toObject().value(QStringLiteral("available")).toInt(-1);
-        if (!skuLower.isEmpty() && avail >= 0)
-            rowStatsAvail.insert(skuLower, avail);
-    }
     const QJsonObject legacyAvail =
         QJsonDocument::fromJson(m_settings.value(QStringLiteral("PaneStoreStockCache/available")).toString().toUtf8()).object();
     for (auto &row : m_cachedRows) {
@@ -1408,9 +1381,8 @@ void PaneAmzFbmOffer::loadCachedCatalogAndSales()
         }
         if (row.available >= 0)
             continue;
-        const auto rsIt = rowStatsAvail.constFind(skuLower);
-        if (rsIt != rowStatsAvail.constEnd()) {
-            row.available = rsIt.value();
+        if (row.anyScopeAvailable >= 0) {
+            row.available = row.anyScopeAvailable;
         } else if (legacyAvail.contains(skuLower)) {
             row.available = legacyAvail.value(skuLower).toInt(-1);
         }

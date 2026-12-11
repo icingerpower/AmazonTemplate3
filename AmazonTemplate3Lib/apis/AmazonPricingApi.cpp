@@ -223,8 +223,14 @@ double AmazonPricingApi::parseListingPrice(const QByteArray &json,
                                            const QString &marketplaceId,
                                            QString *productTypeOut)
 {
+    return parseListingPrice(QJsonDocument::fromJson(json).object(), marketplaceId, productTypeOut);
+}
+
+double AmazonPricingApi::parseListingPrice(const QJsonObject &root,
+                                           const QString &marketplaceId,
+                                           QString *productTypeOut)
+{
     if (productTypeOut) productTypeOut->clear();
-    const QJsonObject root = QJsonDocument::fromJson(json).object();
 
     // Product type from summaries
     if (productTypeOut) {
@@ -666,8 +672,7 @@ QCoro::Task<void> AmazonPricingApi::fetchListingsBatch(
                     res.body = filterItemForMarketplace(itemIt.value(), mpId, &exists);
                     res.exists = exists;
                     if (exists) {
-                        const QByteArray bytes = QJsonDocument(res.body).toJson(QJsonDocument::Compact);
-                        res.price = parseListingPrice(bytes, mpId);
+                        res.price = parseListingPrice(res.body, mpId);
                     }
                 }
                 (*out)[sku][mpId] = std::move(res);

@@ -54,6 +54,8 @@ private:
 
     QHash<QString, AmazonCatalogApi::StoreItem> m_asinToItem;
     QHash<QString, QPixmap>                     m_asinToPixmap;
+    QHash<QString, QString>                     m_asinToSizingImagePath;
+    QHash<QString, QString>                     m_asinToThumbImagePath;
     QList<AmazonCatalogApi::StoreItem>          m_items;
 
     // Orders use stable product/color group keys, with an independent list per node.
@@ -88,6 +90,7 @@ private:
     void _saveToDisk(const QString &marketplaceId,
                      const QList<AmazonCatalogApi::StoreItem> &items);
     void _applyItems(const QList<AmazonCatalogApi::StoreItem> &items);
+    QPixmap _pixmapForAsin(const QString &asin);
     void _buildTable(const QStringList &asins);
     void _onTreeSelectionChanged();
     void _onCountrySelectionChanged();

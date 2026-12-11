@@ -17,16 +17,15 @@ struct Market {
 struct Listing {
     bool exists = false;
     double price = -1;
-    QString productType, title, size, color, brand, gender, age, imageUrl, asin;
+    QString productType, title, size, color, brand, gender, age, imageUrl, asin, parentSku;
     QDate created;
     qint64 fetched = 0;
-    QJsonObject raw;
 };
 struct Row {
-    QString sku, asin, titleFr, titleEn, fallbackTitle, sizeFr, color, brand, productType;
+    QString sku, asin, parentSku, titleFr, titleEn, fallbackTitle, sizeFr, color, brand, productType;
     QString gender, age, imagePath;
     QDate created;
-    int sales90 = -1, available = -1;
+    int sales90 = -1, available = -1, anyScopeAvailable = -1;
     QHash<QString, Listing> listings;
     QHash<QString, double> manualPrices; // exact marketplace identity, local currency
     QSet<QString> resetMarkets;

@@ -2,6 +2,8 @@
 #define SETTINGSTABLE_H
 
 #include <QAbstractTableModel>
+#include <QHash>
+#include <QSet>
 
 #include "apis/ImageHostUploader.h"
 
@@ -64,6 +66,9 @@ private:
     };
     static const QList<Entry> ENTRIES;
     static SettingsTable *s_instance;
+
+    mutable QHash<QString, QString> m_secretCache;
+    mutable QSet<QString> m_secretMissing;
 };
 
 #endif // SETTINGSTABLE_H

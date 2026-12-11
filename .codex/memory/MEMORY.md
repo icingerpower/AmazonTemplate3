@@ -1,5 +1,6 @@
 # Memory Index
 
+- [Startup latency and RAM optimizations](project_startup_performance.md) — lazy `MainWindow` tabs, streaming `AmazonDataCache`, removed `Pricing::Listing::raw`, lazy `PaneStore` pixmaps, resident `QSettings`, and cached D-Bus secret lookups
 - [GSPR manufacturer parser and country mapping](project_gspr.md) — bare email detection, "Email address:" label collision fix, cache v4, and country aliases
 - [Middle East marketplaces (SA and AE)](project_middle_east_marketplaces.md) — `Region::MiddleEast` under EU Merchant Token, isolated FBA pools, EU-only GSPR, AED/SAR USD-peg rates, EU sizing, and Arabic/English bilingual A+ & listing handling
 - [Sales pane and monthly order counts](project_sales.md) — marketplace factory sales capability, Amazon storefront/Temu store rows, UTC month boundaries, API count semantics, and offline tests

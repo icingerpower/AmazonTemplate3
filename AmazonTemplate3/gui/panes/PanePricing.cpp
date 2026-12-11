@@ -71,10 +71,14 @@ class PriceDelegate : public QStyledItemDelegate {
             return QStyledItemDelegate::sizeHint(option, index);
         const auto *table = qobject_cast<const QTableView *>(parent());
         const int width = table ? table->columnWidth(index.column()) : 380;
+        const QString htmlStr = html.toString();
+        const int divCount = htmlStr.count(QLatin1String("<div"));
+        if (divCount == 0 || (divCount == 1 && width >= 260))
+            return QSize(width, 58);
         QTextDocument document;
         document.setDefaultFont(option.font);
         document.setDocumentMargin(3);
-        document.setHtml(html.toString());
+        document.setHtml(htmlStr);
         document.setTextWidth(qMax(40, width));
         return QSize(width, qMax(58, int(std::ceil(document.size().height())) + 4));
     }
@@ -257,10 +261,15 @@ PanePricing::PanePricing(const QDir &workingDir, QWidget *parent)
     ui->tableViewPricesToUpdate->setSelectionBehavior(QAbstractItemView::SelectRows);
     ui->tableViewPricesToUpdate->setSelectionMode(QAbstractItemView::ExtendedSelection);
     ui->tableViewPricesToUpdate->setItemDelegate(new PriceDelegate(ui->tableViewPricesToUpdate));
+    ui->tableViewPricesToUpdate->verticalHeader()->setDefaultSectionSize(58);
     ui->tableViewPricesToUpdate->verticalHeader()->setMinimumSectionSize(58);
-    ui->tableViewPricesToUpdate->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    connect(ui->tableViewPricesToUpdate->horizontalHeader(), &QHeaderView::sectionResized,
-            ui->tableViewPricesToUpdate, &QTableView::resizeRowsToContents);
+    ui->tableViewPricesToUpdate->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
+    connect(ui->tableViewPricesToUpdate->horizontalHeader(), &QHeaderView::sectionResized, this,
+            [this](int logicalIndex, int, int) {
+                if (!m_loading && Pricing::validPrice(m_default) &&
+                    logicalIndex == TableAmazonPricing::Changes)
+                    ui->tableViewPricesToUpdate->resizeRowsToContents();
+            });
     ui->tableViewPricesToUpdate->setColumnWidth(TableAmazonPricing::Title, 300);
     ui->tableViewPricesToUpdate->setColumnWidth(TableAmazonPricing::Sku, 180);
     ui->verticalLayout_2->addWidget(m_status);
@@ -440,6 +449,14 @@ void PanePricing::changed() {
                                                      : Pricing::Direction::Both;
     m_model->setRules(m_default, m_overrides, m_direction);
     m_proxy->setFilter(filter());
+    const auto targetResizeMode =
+        Pricing::validPrice(m_default) ? QHeaderView::ResizeToContents : QHeaderView::Fixed;
+    if (ui->tableViewPricesToUpdate->verticalHeader()->sectionResizeMode(0) != targetResizeMode &&
+        m_proxy->rowCount() > 0) {
+        ui->tableViewPricesToUpdate->verticalHeader()->setSectionResizeMode(targetResizeMode);
+    } else if (m_proxy->rowCount() == 0) {
+        ui->tableViewPricesToUpdate->verticalHeader()->setSectionResizeMode(targetResizeMode);
+    }
     ui->filterWidget->saveCurrentPreset();
     const bool valid = validRules();
     ui->pushButtonUpdatePrices->setEnabled(valid && !m_busy);
@@ -501,13 +518,15 @@ void PanePricing::viewAllPrices() {
     auto *proxy = new PricingFilterProxy(dialog);
     proxy->setSourceModel(model);
     proxy->setFilter(filter());
-    auto refreshPreview = [this, model, proxy] {
+    auto refreshPreview = [this, model, proxy, table] {
         if (m_busy)
             return; // Retrieval emits previewChanged() once complete via changed().
         model->setMarkets(marketsForRegion());
         model->setRows(m_model->rows(), false);
         model->setRules(m_default, m_overrides, m_direction);
         proxy->setFilter(filter());
+        table->verticalHeader()->setSectionResizeMode(
+            Pricing::validPrice(m_default) ? QHeaderView::ResizeToContents : QHeaderView::Fixed);
     };
     connect(this, &PanePricing::previewChanged, dialog, refreshPreview);
     // Manual edits, resets and fetched rows can change independently of the top controls.
@@ -523,10 +542,15 @@ void PanePricing::viewAllPrices() {
     table->setColumnWidth(TableAmazonPricing::AllPrice, 180);
     table->setColumnWidth(TableAmazonPricing::Changes, 380);
     table->setItemDelegate(new PriceDelegate(table));
+    table->verticalHeader()->setDefaultSectionSize(58);
     table->verticalHeader()->setMinimumSectionSize(58);
-    table->verticalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    table->verticalHeader()->setSectionResizeMode(
+        Pricing::validPrice(m_default) ? QHeaderView::ResizeToContents : QHeaderView::Fixed);
     connect(table->horizontalHeader(), &QHeaderView::sectionResized, table,
-            &QTableView::resizeRowsToContents);
+            [this, table](int logicalIndex, int, int) {
+                if (Pricing::validPrice(m_default) && logicalIndex == TableAmazonPricing::Changes)
+                    table->resizeRowsToContents();
+            });
     layout->addWidget(table);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::close);

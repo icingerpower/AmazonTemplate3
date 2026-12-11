@@ -41,6 +41,9 @@ public:
     // Parse only an offer/current seller price. Reference attributes.list_price
     // is never a fallback. Returns -1 when no current price is present.
     // Pure parser, also usable for cached responses and offline fixture tests.
+    static double parseListingPrice(const QJsonObject &root,
+                                    const QString &marketplaceId,
+                                    QString *productTypeOut = nullptr);
     static double parseListingPrice(const QByteArray &json,
                                     const QString &marketplaceId,
                                     QString *productTypeOut = nullptr);

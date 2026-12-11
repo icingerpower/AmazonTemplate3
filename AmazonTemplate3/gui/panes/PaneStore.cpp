@@ -29,6 +29,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -540,35 +541,78 @@ void PaneStore::_applyItems(const QList<AmazonCatalogApi::StoreItem> &items)
     for (const AmazonCatalogApi::StoreItem &item : std::as_const(m_items))
         m_asinToItem.insert(item.asin, item);
 
-    // Pre-load cached images: sizing folder first, then stores/thumbs/ fallback.
+    // Index cached image paths in a single directory pass; decode QPixmaps lazily
+    // when rows are actually displayed or exported.
     m_asinToPixmap.clear();
+    m_asinToSizingImagePath.clear();
+    m_asinToThumbImagePath.clear();
     if (!m_workingDir.path().isEmpty()) {
         const QDir sizingDir(m_workingDir.filePath(QStringLiteral("sizing")));
-        const QDir thumbsDir(m_workingDir.filePath(QStringLiteral("stores/thumbs")));
-        for (const AmazonCatalogApi::StoreItem &item : std::as_const(m_items)) {
-            // 1) Check sizing/{ASIN}-*/{ASIN}_main.jpg
-            const QStringList dirs = sizingDir.entryList(
-                {item.asin + QStringLiteral("-*")}, QDir::Dirs);
-            for (const QString &d : dirs) {
-                QPixmap px(sizingDir.filePath(
-                    d + QLatin1Char('/') + item.asin + QStringLiteral("_main.jpg")));
-                if (!px.isNull()) {
-                    m_asinToPixmap.insert(item.asin,
-                        px.scaled(54, 54, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-                    break;
-                }
+        if (sizingDir.exists()) {
+            const QStringList subDirs =
+                sizingDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+            for (const QString &d : subDirs) {
+                const int dash = d.indexOf(QLatin1Char('-'));
+                if (dash <= 0)
+                    continue;
+                const QString asin = d.left(dash);
+                if (m_asinToSizingImagePath.contains(asin) || !m_asinToItem.contains(asin))
+                    continue;
+                const QString candidate =
+                    sizingDir.filePath(d + QLatin1Char('/') + asin + QStringLiteral("_main.jpg"));
+                if (QFileInfo::exists(candidate))
+                    m_asinToSizingImagePath.insert(asin, candidate);
             }
-            if (m_asinToPixmap.contains(item.asin)) continue;
+        }
 
-            // 2) Fallback: stores/thumbs/{ASIN}.jpg (saved by _loadImages)
-            QPixmap px(thumbsDir.filePath(item.asin + QStringLiteral(".jpg")));
-            if (!px.isNull())
-                m_asinToPixmap.insert(item.asin, px);
+        const QDir thumbsDir(m_workingDir.filePath(QStringLiteral("stores/thumbs")));
+        QDirIterator thumbIt(thumbsDir.path(), {QStringLiteral("*.jpg")}, QDir::Files);
+        while (thumbIt.hasNext()) {
+            const QString fullPath = thumbIt.next();
+            const QString fileName = thumbIt.fileName();
+            if (fileName.size() <= 4)
+                continue;
+            const QString asin = fileName.chopped(4);
+            if (m_asinToItem.contains(asin))
+                m_asinToThumbImagePath.insert(asin, fullPath);
         }
     }
 
     m_treeModel->setItems(m_placements.treeItems(m_items), m_customPaths);
     m_storeModel->clear();
+}
+
+QPixmap PaneStore::_pixmapForAsin(const QString &asin)
+{
+    if (asin.isEmpty())
+        return {};
+    const auto cached = m_asinToPixmap.constFind(asin);
+    if (cached != m_asinToPixmap.constEnd())
+        return cached.value();
+
+    const QString sizingPath = m_asinToSizingImagePath.value(asin);
+    if (!sizingPath.isEmpty()) {
+        QPixmap px(sizingPath);
+        if (!px.isNull()) {
+            const QPixmap scaled =
+                px.scaled(54, 54, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            m_asinToPixmap.insert(asin, scaled);
+            return scaled;
+        }
+    }
+
+    const QString thumbPath = m_asinToThumbImagePath.value(asin);
+    if (!thumbPath.isEmpty()) {
+        QPixmap px(thumbPath);
+        if (!px.isNull()) {
+            if (px.width() > 54 || px.height() > 54)
+                px = px.scaled(54, 54, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            m_asinToPixmap.insert(asin, px);
+            return px;
+        }
+    }
+
+    return {};
 }
 
 QStringList PaneStore::_currentNodePath() const
@@ -1552,8 +1596,11 @@ QCoro::Task<void> PaneStore::_onRetrieve()
     _applyItems(items);
     // Invalidate stale disk thumbnails so _loadImages always re-downloads fresh images
     // after a retrieve (avoids serving a wrong cached thumb for a newly-fetched ASIN).
-    for (const auto &item : std::as_const(items))
+    for (const auto &item : std::as_const(items)) {
         m_asinToPixmap.remove(item.asin);
+        m_asinToSizingImagePath.remove(item.asin);
+        m_asinToThumbImagePath.remove(item.asin);
+    }
     _saveToDisk(marketplaceId, m_items);
     appendLog(tr("Saved %1 item(s) to stores/%2.json.").arg(m_items.size()).arg(marketplaceId));
 
@@ -1676,7 +1723,7 @@ void PaneStore::_buildTable(const QStringList &asins)
         row.duplicate = std::all_of(group.cbegin(), group.cend(), [&](const QString &asin) {
             return m_placements.isDuplicate(m_asinToItem.value(asin), currentScope);
         });
-        row.image                 = m_asinToPixmap.value(picked);
+        row.image                 = _pixmapForAsin(picked);
         row.createdDate           = si.createdDate;
         if (!row.createdDate.isValid()) {
             for (const QString &asin : group) {
@@ -2156,7 +2203,7 @@ QCoro::Task<void> PaneStore::_loadImages(QStringList asins)
     QNetworkAccessManager nam;
 
     for (const QString &asin : std::as_const(asins)) {
-        if (m_asinToPixmap.contains(asin)) continue; // already loaded
+        if (!_pixmapForAsin(asin).isNull()) continue; // already loaded
 
         const QString url = thumbUrl(m_asinToItem.value(asin).mainImageUrl);
         if (url.isEmpty()) continue;
@@ -2177,8 +2224,10 @@ QCoro::Task<void> PaneStore::_loadImages(QStringList asins)
                 // Persist for future sessions so _applyItems can reload without network.
                 if (!m_workingDir.path().isEmpty()) {
                     m_workingDir.mkpath(QStringLiteral("stores/thumbs"));
-                    thumb.save(m_workingDir.filePath(
-                        QStringLiteral("stores/thumbs/") + asin + QStringLiteral(".jpg")));
+                    const QString thumbPath = m_workingDir.filePath(
+                        QStringLiteral("stores/thumbs/") + asin + QStringLiteral(".jpg"));
+                    thumb.save(thumbPath);
+                    m_asinToThumbImagePath.insert(asin, thumbPath);
                 }
             }
         }
@@ -2218,8 +2267,10 @@ void PaneStore::_onGenStorefrontImage()
 
     QList<AmazonCatalogApi::StoreItem> items;
     items.reserve(asins.size());
-    for (const QString &asin : std::as_const(asins))
+    for (const QString &asin : std::as_const(asins)) {
         items.append(m_asinToItem.value(asin));
+        _pixmapForAsin(asin);
+    }
 
     AbstractCli *cli = ui->comboBoxGenCli->currentData().value<AbstractCli *>();
     if (!cli) {

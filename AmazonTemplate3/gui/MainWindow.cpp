@@ -15,9 +15,14 @@
 #include "panes/PaneStore.h"
 #include "panes/PaneSettings.h"
 #include "AbstractCli.h"
+#include "OpenAi2.h"
+#include "SettingsTable.h"
 
+#include <QApplication>
 #include <QDir>
+#include <QScopeGuard>
 #include <QStandardPaths>
+#include <QVBoxLayout>
 #include "../../common/workingdirectory/WorkingDirectoryManager.h"
 
 MainWindow::MainWindow(QWidget *parent)
@@ -45,56 +50,131 @@ MainWindow::MainWindow(QWidget *parent)
             m_availableClis.append(cli);
     }
 
-    auto *paneGenTemplate = new PaneGenTemplate(this);
-    paneGenTemplate->setAvailableClis(m_availableClis);
-    ui->tabWidget->addTab(paneGenTemplate, tr("Gen Template"));
+    // Preserve global OpenAi2 initialization that previously ran eagerly inside
+    // PaneSettings::_loadSettings(), even when Settings tab has not been opened yet.
+    const QString openAiKey = SettingsTable::instance()->value(SettingsTable::KEY_OPENAI_API_KEY);
+    if (!openAiKey.isEmpty()) {
+        OpenAi2::instance()->init(openAiKey);
+        OpenAi2::instance()->setMaxQueriesSameTime(10);
+    }
 
-    auto *paneSizing = new PaneSizing(this);
-    paneSizing->setWorkingDir(WorkingDirectoryManager::instance()->workingDir());
-    paneSizing->setAvailableClis(m_availableClis);
-    ui->tabWidget->addTab(paneSizing, tr("Sizing"));
+    _addLazyTab(tr("Gen Template"), [this](QWidget *parentWidget) {
+        auto *pane = new PaneGenTemplate(parentWidget);
+        pane->setAvailableClis(m_availableClis);
+        return pane;
+    });
 
-    auto *paneWarnings = new PaneWarnings(this);
-    paneWarnings->setWorkingDir(WorkingDirectoryManager::instance()->workingDir());
-    paneWarnings->setAvailableClis(m_availableClis);
-    ui->tabWidget->addTab(paneWarnings, tr("Warnings"));
+    _addLazyTab(tr("Sizing"), [this](QWidget *parentWidget) {
+        auto *pane = new PaneSizing(parentWidget);
+        pane->setWorkingDir(WorkingDirectoryManager::instance()->workingDir());
+        pane->setAvailableClis(m_availableClis);
+        return pane;
+    });
 
-    ui->tabWidget->addTab(new PaneMarketplaces(this), tr("Marketplaces"));
-    ui->tabWidget->addTab(new PaneAmzFbmOffer(this), tr("Amz FBM offer"));
-    ui->tabWidget->addTab(new PaneSales(this), tr("Sales"));
+    _addLazyTab(tr("Warnings"), [this](QWidget *parentWidget) {
+        auto *pane = new PaneWarnings(parentWidget);
+        pane->setWorkingDir(WorkingDirectoryManager::instance()->workingDir());
+        pane->setAvailableClis(m_availableClis);
+        return pane;
+    });
 
-    auto *panePricing = new PanePricing(this);
-    ui->tabWidget->addTab(panePricing, tr("Pricing"));
+    _addLazyTab(tr("Marketplaces"), [](QWidget *parentWidget) {
+        return new PaneMarketplaces(parentWidget);
+    });
 
-    auto *panePricingSync = new PanePricingSync(this);
-    panePricingSync->setAvailableClis(m_availableClis);
-    ui->tabWidget->addTab(panePricingSync, tr("Pricing Sync"));
+    _addLazyTab(tr("Amz FBM offer"), [](QWidget *parentWidget) {
+        return new PaneAmzFbmOffer(parentWidget);
+    });
 
-    ui->tabWidget->addTab(new PaneDiscount(this), tr("Discount"));
+    _addLazyTab(tr("Sales"), [](QWidget *parentWidget) {
+        return new PaneSales(parentWidget);
+    });
 
-    auto *paneCases = new PaneCases(this);
-    paneCases->setWorkingDir(WorkingDirectoryManager::instance()->workingDir());
-    paneCases->setAvailableClis(m_availableClis);
-    ui->tabWidget->addTab(paneCases, tr("Cases"));
+    _addLazyTab(tr("Pricing"), [](QWidget *parentWidget) {
+        return new PanePricing(parentWidget);
+    });
 
-    auto *paneGspr = new PaneGspr(this);
-    paneGspr->setWorkingDir(WorkingDirectoryManager::instance()->workingDir());
-    paneGspr->setAvailableClis(m_availableClis);
-    ui->tabWidget->addTab(paneGspr, tr("GSPR"));
+    _addLazyTab(tr("Pricing Sync"), [this](QWidget *parentWidget) {
+        auto *pane = new PanePricingSync(parentWidget);
+        pane->setAvailableClis(m_availableClis);
+        return pane;
+    });
 
-    auto *paneReviews = new PaneReviews(this);
-    paneReviews->setWorkingDir(WorkingDirectoryManager::instance()->workingDir());
-    paneReviews->setAvailableClis(m_availableClis);
-    ui->tabWidget->addTab(paneReviews, tr("Reviews"));
+    _addLazyTab(tr("Discount"), [](QWidget *parentWidget) {
+        return new PaneDiscount(parentWidget);
+    });
 
-    auto *paneStore = new PaneStore(this);
-    paneStore->setWorkingDir(WorkingDirectoryManager::instance()->workingDir());
-    paneStore->setAvailableClis(m_availableClis);
-    ui->tabWidget->addTab(paneStore, tr("Store"));
+    _addLazyTab(tr("Cases"), [this](QWidget *parentWidget) {
+        auto *pane = new PaneCases(parentWidget);
+        pane->setWorkingDir(WorkingDirectoryManager::instance()->workingDir());
+        pane->setAvailableClis(m_availableClis);
+        return pane;
+    });
 
-    auto *paneSettings = new PaneSettings(this);
-    paneSettings->setAvailableClis(m_availableClis);
-    ui->tabWidget->addTab(paneSettings, tr("Settings"));
+    _addLazyTab(tr("GSPR"), [this](QWidget *parentWidget) {
+        auto *pane = new PaneGspr(parentWidget);
+        pane->setWorkingDir(WorkingDirectoryManager::instance()->workingDir());
+        pane->setAvailableClis(m_availableClis);
+        return pane;
+    });
+
+    _addLazyTab(tr("Reviews"), [this](QWidget *parentWidget) {
+        auto *pane = new PaneReviews(parentWidget);
+        pane->setWorkingDir(WorkingDirectoryManager::instance()->workingDir());
+        pane->setAvailableClis(m_availableClis);
+        return pane;
+    });
+
+    _addLazyTab(tr("Store"), [this](QWidget *parentWidget) {
+        auto *pane = new PaneStore(parentWidget);
+        pane->setWorkingDir(WorkingDirectoryManager::instance()->workingDir());
+        pane->setAvailableClis(m_availableClis);
+        return pane;
+    });
+
+    _addLazyTab(tr("Settings"), [this](QWidget *parentWidget) {
+        auto *pane = new PaneSettings(parentWidget);
+        pane->setAvailableClis(m_availableClis);
+        return pane;
+    });
+
+    _ensureTabLoaded(0);
+    ui->tabWidget->setCurrentIndex(0);
+    connect(ui->tabWidget, &QTabWidget::currentChanged,
+            this, &MainWindow::_ensureTabLoaded);
+}
+
+void MainWindow::_addLazyTab(const QString &title, std::function<QWidget *(QWidget *)> factory)
+{
+    auto *container = new QWidget(ui->tabWidget);
+    auto *layout = new QVBoxLayout(container);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    m_tabs.append(TabSlot{container, std::move(factory), false});
+    ui->tabWidget->addTab(container, title);
+}
+
+void MainWindow::_ensureTabLoaded(int index)
+{
+    if (index < 0 || index >= m_tabs.size())
+        return;
+    TabSlot &slot = m_tabs[index];
+    if (slot.loaded || !slot.factory)
+        return;
+    slot.loaded = true;
+
+    const bool showBusyCursor = isVisible();
+    if (showBusyCursor)
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+    const auto cursorGuard = qScopeGuard([showBusyCursor]() {
+        if (showBusyCursor)
+            QApplication::restoreOverrideCursor();
+    });
+
+    QWidget *pane = slot.factory(slot.container);
+    slot.container->layout()->addWidget(pane);
+    if (slot.container->isVisible())
+        pane->show();
 }
 
 MainWindow::~MainWindow()

@@ -1,6 +1,7 @@
 #include "AmazonDataCache.h"
 #include "apis/AmazonPricingApi.h"
 #include <QCryptographicHash>
+#include <QDirIterator>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -37,14 +38,19 @@ QJsonObject AmazonDataCache::read(const QString &kind, const QString &key) const
         return {};
     return o;
 }
+void AmazonDataCache::forEach(const QString &kind,
+                              const std::function<void(const QJsonObject &)> &visitor) const {
+    const QString kindDirPath = m_root.filePath(hash(kind));
+    QDirIterator it(kindDirPath, {QStringLiteral("*.json")}, QDir::Files);
+    while (it.hasNext()) {
+        const auto o = load(it.next()).object();
+        if (o.value("schema").toInt() == 1 && o.value("kind").toString() == kind)
+            visitor(o);
+    }
+}
 QList<QJsonObject> AmazonDataCache::all(const QString &kind) const {
     QList<QJsonObject> records;
-    QDir dir(m_root.filePath(hash(kind)));
-    for (const auto &file : dir.entryList({"*.json"}, QDir::Files)) {
-        const auto o = load(dir.filePath(file)).object();
-        if (o.value("schema").toInt() == 1 && o.value("kind").toString() == kind)
-            records << o;
-    }
+    forEach(kind, [&](const QJsonObject &o) { records << o; });
     return records;
 }
 bool AmazonDataCache::fresh(const QJsonObject &o, qint64 ttl, qint64 now) {
@@ -146,24 +152,47 @@ QList<Pricing::Row> AmazonDataCache::seedRows(const QList<Pricing::Market> &mark
         }
     }
     // Restore current, account-scoped listing observations over historical hints.
-    for (const auto &record : all("listing")) {
+    QHash<QString, const Pricing::Market *> marketById;
+    marketById.reserve(markets.size());
+    for (const auto &market : markets)
+        marketById.insert(market.id, &market);
+
+    forEach("listing", [&](const QJsonObject &record) {
         const auto o = record.value("payload").toObject();
         const QString sku = o.value("sku").toString(), mp = o.value("marketplace").toString();
         if (sku.isEmpty())
-            continue;
-        for (const auto &market : markets)
-            if (market.id == mp) {
-                auto &row = rows[sku];
-                row.sku = sku;
+            return;
+        const auto *market = marketById.value(mp, nullptr);
+        if (!market) {
+            auto rowIt = rows.find(sku);
+            if (rowIt != rows.end() && rowIt->parentSku.isEmpty()) {
                 const auto body = o.value("body").toObject();
-                auto l = Pricing::parseListing(body, mp,
-                                               AmazonPricingApi::parseListingPrice(
-                                                   QJsonDocument(body).toJson(QJsonDocument::Compact), mp),
-                                               o.value("exists").toBool());
-                l.fetched = record.value("fetchedUtc").toInteger();
-                Pricing::applyListing(row, market, l);
+                for (const auto &rgv : body.value("relationships").toArray()) {
+                    for (const auto &rv : rgv.toObject().value("relationships").toArray()) {
+                        const auto parents = rv.toObject().value("parentSkus").toArray();
+                        if (!parents.isEmpty()) {
+                            const QString pSku = parents.first().toString().trimmed();
+                            if (!pSku.isEmpty()) {
+                                rowIt->parentSku = pSku;
+                                break;
+                            }
+                        }
+                    }
+                    if (!rowIt->parentSku.isEmpty())
+                        break;
+                }
             }
-    }
+            return;
+        }
+        auto &row = rows[sku];
+        row.sku = sku;
+        const auto body = o.value("body").toObject();
+        auto l = Pricing::parseListing(body, mp,
+                                       AmazonPricingApi::parseListingPrice(body, mp),
+                                       o.value("exists").toBool());
+        l.fetched = record.value("fetchedUtc").toInteger();
+        Pricing::applyListing(row, *market, l);
+    });
     // Legacy stock figures are display hints only. They never satisfy fresh reads.
     QSettings settings(m_working.filePath("settings.ini"), QSettings::IniFormat);
     const auto available =
@@ -184,6 +213,19 @@ QList<Pricing::Row> AmazonDataCache::seedRows(const QList<Pricing::Market> &mark
     QHash<QString, int> lowerCounts;
     for (auto it = rows.begin(); it != rows.end(); ++it)
         ++lowerCounts[it.key().toLower()];
+
+    QList<QSet<QString>> thumbsBySource;
+    thumbsBySource.reserve(sources.size());
+    for (const QDir &source : sources) {
+        QSet<QString> files;
+        QDirIterator tit(source.filePath("stores/thumbs"), {QStringLiteral("*.jpg")}, QDir::Files);
+        while (tit.hasNext()) {
+            tit.next();
+            files.insert(tit.fileName());
+        }
+        thumbsBySource.append(std::move(files));
+    }
+
     for (auto &row : rows) {
         if (lowerCounts.value(row.sku.toLower()) == 1) {
             if (mainlandOnly && !wanted.isEmpty())
@@ -191,14 +233,18 @@ QList<Pricing::Row> AmazonDataCache::seedRows(const QList<Pricing::Market> &mark
             if (wanted == legacySalesScope)
                 row.sales90 = sales.value(row.sku.toLower()).toInt(-1);
         }
-        for (auto it = sources.crbegin(); it != sources.crend(); ++it) {
-            const QString file = it->filePath("stores/thumbs/" + row.asin + ".jpg");
-            if (QFile::exists(file)) {
-                row.imagePath = file;
-                break;
+        if (!row.asin.isEmpty()) {
+            const QString thumbName = row.asin + QStringLiteral(".jpg");
+            for (int si = sources.size() - 1; si >= 0; --si) {
+                if (thumbsBySource[si].contains(thumbName)) {
+                    row.imagePath = sources[si].filePath(QStringLiteral("stores/thumbs/") + thumbName);
+                    break;
+                }
             }
         }
         const auto stats = read("rowStats", row.sku).value("payload").toObject();
+        if (!stats.isEmpty())
+            row.anyScopeAvailable = stats.value("available").toInt(-1);
         QSet<QString> stored;
         for (const auto &v : stats.value("scope").toArray())
             stored.insert(v.toString());

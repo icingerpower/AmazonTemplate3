@@ -135,10 +135,23 @@ QString convertSize(const QString &size, const QString &from, const QString &to,
 }
 Listing parseListing(const QJsonObject &body, const QString &marketplaceId, double price, bool exists) {
     Listing result;
-    result.raw = body;
     result.exists = exists;
     result.price = price;
     result.fetched = QDateTime::currentSecsSinceEpoch();
+    for (const auto &rgv : body.value("relationships").toArray()) {
+        for (const auto &rv : rgv.toObject().value("relationships").toArray()) {
+            const auto parents = rv.toObject().value("parentSkus").toArray();
+            if (!parents.isEmpty()) {
+                const QString pSku = parents.first().toString().trimmed();
+                if (!pSku.isEmpty()) {
+                    result.parentSku = pSku;
+                    break;
+                }
+            }
+        }
+        if (!result.parentSku.isEmpty())
+            break;
+    }
     for (const auto &v : body.value("summaries").toArray()) {
         const auto s = v.toObject();
         if (s.value("marketplaceId").toString() != marketplaceId)
@@ -186,6 +199,8 @@ Listing parseListing(const QJsonObject &body, const QString &marketplaceId, doub
 }
 void applyListing(Row &row, const Market &market, const Listing &listing) {
     row.listings[market.id] = listing;
+    if (row.parentSku.isEmpty() && !listing.parentSku.isEmpty())
+        row.parentSku = listing.parentSku;
     if (!listing.exists)
         return;
     if (row.asin.isEmpty())
