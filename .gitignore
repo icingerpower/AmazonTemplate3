@@ -5,3 +5,7 @@ tests
 .env
 __pycache__/
 *.pyc
+ai-skills/mena-translate-listings/schemas/
+!ai-skills/mena-translate-listings/build_*.py
+!ai-skills/mena-translate-listings/tests/
+!ai-skills/mena-translate-listings/tests/*.py

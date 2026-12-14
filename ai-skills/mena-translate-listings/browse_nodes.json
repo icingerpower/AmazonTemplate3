@@ -1,0 +1,60 @@
+{
+  "_notes": "Authoritative Amazon UAE (AE, A2VIGQ35RCS4UG) and Saudi Arabia (SA, A17E79C6D8DWNP) browse node IDs. Verified via live SP-API Catalog 2022-04-01 classifications and downloaded Seller Central templates (folders 92 & 93).",
+  "SHOES": {
+    "default": {
+      "AE": "11996239031",
+      "SA": "16667335031",
+      "label": "Fashion > Women > Shoes > Pumps"
+    },
+    "pumps": {
+      "AE": "11996239031",
+      "SA": "16667335031",
+      "label": "Fashion > Women > Shoes > Pumps"
+    }
+  },
+  "SANDAL": {
+    "default": {
+      "AE": "11996241031",
+      "SA": "16667332031",
+      "label": "Fashion > Women > Shoes > Sandals"
+    }
+  },
+  "DRESS": {
+    "default": {
+      "AE": "15844133031",
+      "SA": "21034525031",
+      "label": "Fashion > Women > Clothing > Arabic Clothing > Dresses"
+    },
+    "abaya": {
+      "AE": "12066263031",
+      "SA": "21034520031",
+      "label": "Fashion > Women > Clothing > Arabic Clothing > Abayas"
+    },
+    "casual": {
+      "AE": "15242344031",
+      "SA": "90137273031",
+      "label": "Fashion > Women > Clothing > Dresses > Casual"
+    }
+  },
+  "SWIMWEAR": {
+    "default": {
+      "AE": "15242320031",
+      "SA": "21034531031",
+      "label": "Fashion > Women > Clothing > Arabic Clothing > Modest Swimwear"
+    }
+  },
+  "ROBE": {
+    "default": {
+      "AE": "15242322031",
+      "SA": "67526360031",
+      "label": "Fashion > Men > Clothing > Arabic Clothing > Thobes & Dishdasha"
+    }
+  },
+  "BOOT": {
+    "default": {
+      "AE": "11996237031",
+      "SA": "16667329031",
+      "label": "Fashion > Women > Shoes > Boots"
+    }
+  }
+}

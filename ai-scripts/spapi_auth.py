@@ -45,9 +45,9 @@ MARKETPLACES = {
     "BE": ("AMEN7PMS3EDWL",  "EU", "sellingpartnerapi-eu.amazon.com", "nl_BE"),
     "IE": ("A28R8C7NBKEWEA", "EU", "sellingpartnerapi-eu.amazon.com", "en_IE"),
     "TR": ("A33AVAJ2PDY3EV", "EU", "sellingpartnerapi-eu.amazon.com", "tr_TR"),
-    # Middle East (under EU Merchant Token / EU SP-API endpoint)
-    "AE": ("A2VIGQ35RCS4UG", "EU", "sellingpartnerapi-eu.amazon.com", "en_AE"),
-    "SA": ("A17E79C6D8DWNP", "EU", "sellingpartnerapi-eu.amazon.com", "ar_SA"),
+    # Middle East (EU SP-API host, separate per-account Seller IDs & LWA refresh tokens)
+    "AE": ("A2VIGQ35RCS4UG", "AE", "sellingpartnerapi-eu.amazon.com", "en_AE"),
+    "SA": ("A17E79C6D8DWNP", "SA", "sellingpartnerapi-eu.amazon.com", "ar_AE"),
     # NA
     "US": ("ATVPDKIKX0DER",  "NA", "sellingpartnerapi-na.amazon.com", "en_US"),
     "CA": ("A2EUQ1WTGCTBG2", "NA", "sellingpartnerapi-na.amazon.com", "en_CA"),
@@ -79,6 +79,41 @@ def get_keyring_secret(account: str, app: str = SECRET_APP) -> Optional[str]:
     return bytes(sec[2]).decode("utf-8")
 
 
+def store_keyring_secret(account: str, secret: str, app: str = SECRET_APP) -> None:
+    """Store a secret in org.freedesktop.secrets matching common/secrets/SecretStore.cpp."""
+    bus = dbus.SessionBus()
+    svc = dbus.Interface(
+        bus.get_object("org.freedesktop.secrets", "/org/freedesktop/secrets"),
+        "org.freedesktop.Secret.Service",
+    )
+    _, session = svc.OpenSession("plain", dbus.String("", variant_level=1))
+    default_path = "/org/freedesktop/secrets/aliases/default"
+    svc.Unlock([default_path])
+    coll = dbus.Interface(
+        bus.get_object("org.freedesktop.secrets", default_path),
+        "org.freedesktop.Secret.Collection",
+    )
+    properties = dbus.Dictionary(
+        {
+            "org.freedesktop.Secret.Item.Label": dbus.String(f"{app}: {account}"),
+            "org.freedesktop.Secret.Item.Attributes": dbus.Dictionary(
+                {"application": app, "account": account}, signature="ss"
+            ),
+        },
+        signature="sv",
+    )
+    sec_struct = dbus.Struct(
+        (
+            dbus.ObjectPath(session),
+            dbus.ByteArray(b""),
+            dbus.ByteArray(secret.encode("utf-8")),
+            dbus.String("text/plain; charset=utf8"),
+        ),
+        signature=None,
+    )
+    coll.CreateItem(properties, sec_struct, dbus.Boolean(True))
+
+
 @dataclass
 class SpApiCredentials:
     lwa_client_id: str
@@ -106,7 +141,7 @@ def load_credentials(
 
     refresh_tokens: Dict[str, str] = {}
     seller_ids: Dict[str, str] = {}
-    for reg in ("EU", "NA", "JP"):
+    for reg in ("EU", "NA", "JP", "AE", "SA"):
         rlow = reg.lower()
         rt = get_keyring_secret(f"AmazonApi/{rlow}/lwaRefreshToken") or ini_val(
             "AmazonApi", f"{rlow}\\lwarefreshtoken"
