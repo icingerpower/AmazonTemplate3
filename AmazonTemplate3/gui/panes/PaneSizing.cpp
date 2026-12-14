@@ -58,6 +58,7 @@
 #include <QIcon>
 #include <QStringListModel>
 #include <QTableWidget>
+#include <QStyledItemDelegate>
 #include <QDialog>
 #include <QComboBox>
 #include <QLineEdit>
@@ -346,6 +347,9 @@ PaneSizing::PaneSizing(QWidget *parent)
             });
     connect(ui->buttonTemuCreateOrUpdate, &QPushButton::clicked,
             this, [this]() { m_temuDialogTask = onTemuCreateOrUpdate(); });
+    ui->buttonTemuDelete->setStyleSheet(QStringLiteral("QPushButton { color: #b00020; }"));
+    connect(ui->buttonTemuDelete, &QPushButton::clicked,
+            this, [this]() { m_temuDeleteTask = onTemuDeletePages(); });
     // "All country": when checked, (un)selecting a store also (un)selects every
     // store of the same brand. Checked by default; persisted in QSettings.
     ui->checkBoxTemuAllCountry->setChecked(
@@ -4920,6 +4924,201 @@ QCoro::Task<void> PaneSizing::onTemuCreateOrUpdate()
     _updateTemuCreatedLabel();
 }
 
+QCoro::Task<void> PaneSizing::onTemuDeletePages()
+{
+    if (m_temuDialogOpen)
+        co_return;
+    m_temuDialogOpen = true;
+    auto reentryGuard = qScopeGuard([this] { m_temuDialogOpen = false; });
+
+    const QList<QPair<QString, QString>> stores = _selectedTemuStores();
+    if (stores.isEmpty()) {
+        QMessageBox::information(this, tr("Delete Temu page"),
+            tr("Select at least one store (one per country) first."));
+        co_return;
+    }
+    if (!m_productWorkingDir.exists()) {
+        QMessageBox::information(this, tr("Delete Temu page"),
+            tr("Load a product first."));
+        co_return;
+    }
+
+    QStringList storeLabels;
+    for (const auto &sel : stores)
+        storeLabels << tr("%1 · %2").arg(sel.first, sel.second);
+    if (QMessageBox::question(
+            this, tr("Delete Temu page"),
+            tr("Delete the existing Temu page for this product on the selected countries?\n\n%1")
+                .arg(storeLabels.join(QLatin1Char('\n'))),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
+        co_return;
+    }
+
+    // Collect seller SKUs for this product from the ASIN tree and settings.ini cache
+    // (skipping excluded colors and never using an ASIN as a SKU).
+    QStringList sns;
+    QList<AsinSku> missing;
+    {
+        QSettings ps(m_productWorkingDir.filePath(QStringLiteral("settings.ini")),
+                     QSettings::IniFormat);
+        const QSet<QString> excluded = _excludedColorAsins();
+        if (m_treeModel) {
+            for (int i = 0; i < m_treeModel->rowCount(); ++i) {
+                const QModelIndex pi = m_treeModel->index(i, 0);
+                for (int j = 0; j < m_treeModel->rowCount(pi); ++j) {
+                    const QString asin = m_treeModel->data(
+                        m_treeModel->index(j, TreeSizingAsins::ASIN, pi), Qt::DisplayRole).toString().trimmed();
+                    if (asin.isEmpty() || excluded.contains(asin))
+                        continue;
+                    QString sku = m_treeModel->data(
+                        m_treeModel->index(j, TreeSizingAsins::SKU, pi), Qt::DisplayRole).toString().trimmed();
+                    if (sku == asin)
+                        sku.clear();
+                    if (sku.isEmpty()) {
+                        const QString cached = ps.value(QStringLiteral("sizing/skus/") + asin).toString().trimmed();
+                        if (!cached.isEmpty() && cached != asin)
+                            sku = cached;
+                    }
+                    if (!sku.isEmpty()) {
+                        if (!sns.contains(sku))
+                            sns << sku;
+                    } else {
+                        missing.append(AsinSku{asin, QString{}});
+                    }
+                }
+            }
+        }
+        // Fallback: if the tree had no SKUs yet, check any saved sizing/skus/* entries.
+        if (sns.isEmpty()) {
+            ps.beginGroup(QStringLiteral("sizing/skus"));
+            for (const QString &asinKey : ps.childKeys()) {
+                if (excluded.contains(asinKey))
+                    continue;
+                const QString cached = ps.value(asinKey).toString().trimmed();
+                if (!cached.isEmpty() && cached != asinKey && !sns.contains(cached))
+                    sns << cached;
+            }
+            ps.endGroup();
+        }
+    }
+
+    if (sns.isEmpty() && !missing.isEmpty()) {
+        bool cancelled = false;
+        co_await _resolveSkus(missing, QStringLiteral("A13V1IB3VIYZZH"), &cancelled);
+        if (cancelled)
+            co_return;
+        for (const auto &m : missing) {
+            if (!m.sku.isEmpty() && m.sku != m.asin && !sns.contains(m.sku)) {
+                sns << m.sku;
+                if (m_treeModel)
+                    m_treeModel->setSku(m.asin, m.sku);
+            }
+        }
+    }
+    if (sns.isEmpty()) {
+        QMessageBox::warning(this, tr("Delete Temu page"),
+            tr("No seller SKUs found for this product — cannot look up existing Temu pages."));
+        co_return;
+    }
+
+    auto *settingsTbl = SettingsTable::instance();
+    const QString appKey    = settingsTbl->value(SettingsTable::KEY_TEMU_APP_KEY);
+    const QString appSecret = settingsTbl->value(SettingsTable::KEY_TEMU_APP_SECRET);
+
+    TemuStoreModel storeModel;
+    QHash<QString, TemuStore> byKey;
+    for (const TemuStore &st : storeModel.stores())
+        byKey.insert(st.country + QLatin1Char('|') + st.label, st);
+
+    ui->buttonTemuDelete->setEnabled(false);
+    ui->buttonTemuCreateOrUpdate->setEnabled(false);
+    auto btnGuard = qScopeGuard([this]() {
+        ui->buttonTemuDelete->setEnabled(true);
+        ui->buttonTemuCreateOrUpdate->setEnabled(true);
+    });
+
+    QProgressDialog prog(tr("Deleting Temu pages…"), QString{}, 0, stores.size(), this);
+    prog.setWindowModality(Qt::WindowModal);
+    prog.setMinimumDuration(0);
+    prog.show();
+    QCoreApplication::processEvents();
+    auto progGuard = qScopeGuard([&prog]() { prog.close(); });
+
+    QStringList summary;
+    QSet<QString> deletedCountries;
+    QSet<QString> notFoundCountries;
+    QSet<QString> failedCountries;
+
+    for (int idx = 0; idx < stores.size(); ++idx) {
+        const auto &sel = stores.at(idx);
+        const QString cc = sel.first.toUpper();
+        const QString storeLabel = tr("%1 · %2").arg(sel.first, sel.second);
+        prog.setValue(idx);
+        prog.setLabelText(tr("Deleting on %1…").arg(storeLabel));
+        QCoreApplication::processEvents();
+
+        const TemuStore st = byKey.value(sel.first + QLatin1Char('|') + sel.second);
+        if (st.token.isEmpty()) {
+            failedCountries.insert(cc);
+            summary << tr("%1: FAILED (no store token configured)").arg(storeLabel);
+            continue;
+        }
+
+        TemuInventoryApi api(appKey, appSecret, st.token,
+                             st.proxyHost, st.proxyPort,
+                             st.proxyUser, st.proxyPassword, this);
+        TemuInventoryApi::ExistingGoods existing;
+        co_await api.lookupGoods(sns, &existing);
+        if (!api.lastError().isEmpty()) {
+            failedCountries.insert(cc);
+            summary << tr("%1: lookup FAILED (%2)").arg(storeLabel, api.lastError());
+            continue;
+        }
+        if (!existing.found || existing.goodsId == 0) {
+            notFoundCountries.insert(cc);
+            summary << tr("%1: not found (nothing to delete)").arg(storeLabel);
+            continue;
+        }
+
+        bool delisted = false;
+        const bool ok = co_await api.deleteGoodsWithDelistFallback(existing.goodsId, &delisted);
+        if (ok) {
+            deletedCountries.insert(cc);
+            summary << tr("%1: deleted (goodsId %2)%3")
+                           .arg(storeLabel).arg(existing.goodsId)
+                           .arg(delisted ? tr(" [delisted first]") : QString{});
+        } else {
+            failedCountries.insert(cc);
+            summary << tr("%1: delete FAILED (%2)").arg(storeLabel, api.lastError());
+        }
+    }
+    prog.setValue(stores.size());
+    prog.close();
+
+    // Update temu/publishedCountries in settings.ini and refresh the status label.
+    const QSet<QString> toRemove = (deletedCountries + notFoundCountries) - failedCountries;
+    if (!toRemove.isEmpty() && m_productWorkingDir.exists()) {
+        QSettings ps(m_productWorkingDir.filePath(QStringLiteral("settings.ini")),
+                     QSettings::IniFormat);
+        const QStringList prev = ps.value(QStringLiteral("temu/publishedCountries")).toStringList();
+        QStringList updated;
+        for (const QString &c : prev) {
+            const QString upper = c.toUpper();
+            if (!toRemove.contains(upper))
+                updated << upper;
+        }
+        updated.removeDuplicates();
+        updated.sort();
+        ps.setValue(QStringLiteral("temu/publishedCountries"), updated);
+    }
+    _updateTemuCreatedLabel();
+
+    QMessageBox::information(this, tr("Delete Temu page"),
+        tr("Delete results:\n\n%1\n\nYou can now click \"Create or update\" to recreate "
+           "the page(s) (if Temu briefly reports SKU duplicated 150010090, wait ~1 min "
+           "and retry).").arg(summary.join(QLatin1Char('\n'))));
+}
+
 void PaneSizing::onAplusExcludedColors()
 {
     if (m_colorVariants.isEmpty()) {
@@ -8789,9 +8988,30 @@ QCoro::Task<void> PaneSizing::_resolveSkus(QList<AsinSku> &items,
             table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
             table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
             table->verticalHeader()->setVisible(false);
+            // Keep ASIN cells editable so double-clicking opens a selectable
+            // QLineEdit for easy copying, while preventing any edit from writing
+            // back to the model (no setData).
+            class ReadOnlyCopyDelegate : public QStyledItemDelegate {
+            public:
+                using QStyledItemDelegate::QStyledItemDelegate;
+                QWidget *createEditor(QWidget *parent, const QStyleOptionViewItem &option,
+                                      const QModelIndex &index) const override
+                {
+                    QWidget *editor = QStyledItemDelegate::createEditor(parent, option, index);
+                    if (auto *le = qobject_cast<QLineEdit *>(editor))
+                        le->setReadOnly(true);
+                    return editor;
+                }
+                void setModelData(QWidget *, QAbstractItemModel *,
+                                  const QModelIndex &) const override
+                {
+                    // Intentionally do not call setData — ASIN values are immutable.
+                }
+            };
+            table->setItemDelegateForColumn(0, new ReadOnlyCopyDelegate(table));
             for (int i = 0; i < items.size(); ++i) {
                 auto *asinItem = new QTableWidgetItem(items.at(i).asin);
-                asinItem->setFlags(asinItem->flags() & ~Qt::ItemIsEditable);
+                asinItem->setFlags(asinItem->flags() | Qt::ItemIsEditable);
                 table->setItem(i, 0, asinItem);
                 table->setItem(i, 1, new QTableWidgetItem(items.at(i).sku));
             }

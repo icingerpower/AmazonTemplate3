@@ -1916,6 +1916,76 @@ QCoro::Task<bool> TemuInventoryApi::updateGoodsPartial(qint64 goodsId, const QJs
     co_return m_lastError.isEmpty();
 }
 
+QCoro::Task<bool> TemuInventoryApi::setGoodsSaleStatus(qint64 goodsId, bool onSale)
+{
+    if (goodsId <= 0) {
+        m_lastError = QStringLiteral("Invalid goodsId");
+        co_return false;
+    }
+    QJsonObject businessParams;
+    businessParams.insert(QStringLiteral("goodsId"), goodsId);
+    businessParams.insert(QStringLiteral("onsale"), onSale ? 1 : 0);
+    QJsonObject result;
+    co_await _postRequest(QStringLiteral("bg.local.goods.sale.status.set"), businessParams, &result);
+    if (!m_lastError.isEmpty())
+        co_return false;
+    if (result.contains(QStringLiteral("success"))
+            && !result.value(QStringLiteral("success")).toBool()) {
+        const QString msg = result.value(QStringLiteral("errorMsg")).toString();
+        m_lastError = msg.isEmpty()
+            ? QStringLiteral("bg.local.goods.sale.status.set returned result.success=false")
+            : msg;
+        co_return false;
+    }
+    co_return true;
+}
+
+QCoro::Task<bool> TemuInventoryApi::deleteGoods(qint64 goodsId)
+{
+    if (goodsId <= 0) {
+        m_lastError = QStringLiteral("Invalid goodsId");
+        co_return false;
+    }
+    QJsonObject businessParams;
+    businessParams.insert(QStringLiteral("goodsId"), goodsId);
+    QJsonObject result;
+    co_await _postRequest(QStringLiteral("temu.local.goods.delete"), businessParams, &result);
+    if (!m_lastError.isEmpty())
+        co_return false;
+    if (result.contains(QStringLiteral("success"))
+            && !result.value(QStringLiteral("success")).toBool()) {
+        const QString msg = result.value(QStringLiteral("errorMsg")).toString();
+        m_lastError = msg.isEmpty()
+            ? QStringLiteral("temu.local.goods.delete returned result.success=false")
+            : msg;
+        co_return false;
+    }
+    co_return true;
+}
+
+QCoro::Task<bool> TemuInventoryApi::deleteGoodsWithDelistFallback(qint64 goodsId, bool *delistedOut)
+{
+    if (delistedOut)
+        *delistedOut = false;
+    if (co_await deleteGoods(goodsId))
+        co_return true;
+
+    const QString firstErr = m_lastError;
+    if (firstErr.contains(QStringLiteral("3000032"))
+            || firstErr.startsWith(QStringLiteral("HTTP "))) {
+        co_return false;
+    }
+
+    const bool delisted = co_await setGoodsSaleStatus(goodsId, false);
+    if (!delisted) {
+        m_lastError = firstErr;
+        co_return false;
+    }
+    if (delistedOut)
+        *delistedOut = true;
+    co_return co_await deleteGoods(goodsId);
+}
+
 QCoro::Task<bool> TemuInventoryApi::submitCompliance(qint64 goodsId, qint64 manufacturerRepId,
                                                      qint64 gsprRepId,
                                                      const QString &productIdentifier)

@@ -1,6 +1,8 @@
 #ifndef DIALOGTEMUCREATEPRODUCT_H
 #define DIALOGTEMUCREATEPRODUCT_H
 
+#include <functional>
+
 #include <QDialog>
 #include <QList>
 #include <QMap>
@@ -119,6 +121,9 @@ public:
 
     AbstractCli *selectedCli() const { return m_cli; }
 
+    using CliRunner = std::function<QCoro::Task<CliRunResult>(const QString &, const QString &)>;
+    void setCliRunnerForTests(CliRunner runner) { m_testCliRunner = std::move(runner); }
+
 protected:
     // Save the manual setup (images + attributes) whenever the dialog closes,
     // so Cancel / window-close also preserves the work.
@@ -232,6 +237,7 @@ private:
     ImageHostConfig m_imageHost;
     AbstractCli *m_cli = nullptr;
     QList<AbstractCli *> m_availableClis;
+    CliRunner    m_testCliRunner;
     Draft        m_draft;
     QList<StorePick> m_stores;
     AmazonPricingCtx m_pricing;
@@ -309,7 +315,14 @@ private:
     // labels ("Einheitsgröße") are translated by the CLI into each country's
     // language, all in one batched call. Cells the user edited are never touched.
     QCoro::Task<void> _completeVariantNames();
+    // Interactive AI pass over ALL per-country Color/Size cells: asks the CLI
+    // to fill missing values and fix incomplete/inconsistent ones (e.g. missing
+    // "Narrow" qualifier or untranslated colours), shows the proposed changes in
+    // a checkable review table with "Select all" / "Unselect all" and an
+    // iterative "Keep fixing" prompt loop, then applies checked changes.
+    QCoro::Task<void> _guessFixVariantNames();
     QPushButton    *m_completeVariantsBtn = nullptr;
+    QPushButton    *m_guessFixVariantsBtn = nullptr;
     QPlainTextEdit *m_logEdit = nullptr;
     QPushButton    *m_publishBtn = nullptr;
     // Unchecked by default — see the constructor comment where it's created.
@@ -330,6 +343,7 @@ private:
     QCoro::Task<void> m_priceTask;  // fetch Amazon prices
     QCoro::Task<void> m_publishTask;
     QCoro::Task<void> m_completeTask; // Complete button (variant names)
+    QCoro::Task<void> m_guessFixTask; // Guess / fix button (variant names)
 };
 
 #endif // DIALOGTEMUCREATEPRODUCT_H

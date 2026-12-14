@@ -394,6 +394,7 @@ private:
     void _updateTemuCreatedLabel();
     QList<QPair<QString, QString>> _selectedTemuStores() const;
     QCoro::Task<void> onTemuCreateOrUpdate();
+    QCoro::Task<void> onTemuDeletePages();
     // Cleans the draft's source bullet points before the Temu dialog opens:
     // gathers the bullets of every ACTIVE (non-excluded) colour's listing and
     // asks the CLI to keep the reliable set and remove forbidden claims
@@ -406,6 +407,7 @@ private:
     // lookup, so the Temu category can be remembered per Amazon category.
     QCoro::Task<void> _ensureProductType();
     QCoro::Task<void> m_temuDialogTask;
+    QCoro::Task<void> m_temuDeleteTask;
     // True while onTemuCreateOrUpdate() is assembling the draft or showing the
     // dialog, so a second click during the (async) build can't open it twice.
     bool m_temuDialogOpen = false;

@@ -212,6 +212,21 @@ public:
     // creation) with 150010205. Returns false on error (see lastError()).
     QCoro::Task<bool> updateGoodsPartial(qint64 goodsId, const QJsonObject &fields);
 
+    // Sets a product's listing status (bg.local.goods.sale.status.set):
+    // onSale=false delists an active product (onsale=0) so it can be deleted;
+    // onSale=true re-lists an inactive product (onsale=1).
+    QCoro::Task<bool> setGoodsSaleStatus(qint64 goodsId, bool onSale);
+
+    // Deletes an existing product listing (temu.local.goods.delete).
+    // Checks both the outer response and nested result.success/result.errorMsg.
+    // Returns false on error (see lastError()).
+    QCoro::Task<bool> deleteGoods(qint64 goodsId);
+
+    // Deletes an existing product listing, automatically delisting it first
+    // (bg.local.goods.sale.status.set onsale=0) and retrying once if the initial
+    // delete fails for a non-auth / non-HTTP reason (e.g. product still on sale).
+    QCoro::Task<bool> deleteGoodsWithDelistFallback(qint64 goodsId, bool *delistedOut = nullptr);
+
     // Submits GPSR compliance for a created goods (bg.local.goods.compliance.edit).
     // Verified shapes: manufacturer (repType 3) + EU responsible person (repType 2)
     // via gpsrInfo, and Product Identification (templateId 51) via extraTemplate.

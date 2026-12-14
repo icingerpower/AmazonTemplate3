@@ -606,6 +606,7 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
             variantCountries << cc;
     }
     m_variantTree = new QTreeWidget(this);
+    m_variantTree->setObjectName(QStringLiteral("variantTree"));
     m_variantTree->setColumnCount(3);
     m_variantTree->setHeaderLabels({tr("SKU / Country"), tr("Color"), tr("Size")});
     m_variantTree->setEditTriggers(QAbstractItemView::DoubleClicked
@@ -733,6 +734,15 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
                "into each country's language.\n"
                "Cells you edited are never overwritten."));
         treeHead->addWidget(m_completeVariantsBtn);
+        m_guessFixVariantsBtn = new QPushButton(tr("Guess / fix"), treeWidget);
+        m_guessFixVariantsBtn->setObjectName(QStringLiteral("guessFixVariantsBtn"));
+        m_guessFixVariantsBtn->setToolTip(
+            tr("Asks the AI CLI to review ALL per-country colours and sizes, fill missing "
+               "values (e.g. missing Italy sizes), and fix incomplete/inconsistent entries "
+               "(e.g. missing 'Narrow' qualifiers or untranslated colours).\n"
+               "Opens a review dialog where you can uncheck items, give extra instructions "
+               "and click 'Keep fixing', then apply checked changes."));
+        treeHead->addWidget(m_guessFixVariantsBtn);
         treeHead->addWidget(new QLabel(tr("Per-country variation names (from each Amazon "
                                           "marketplace — edit any colour/size):"), treeWidget), 1);
         treeLay->addLayout(treeHead);
@@ -808,6 +818,8 @@ DialogTemuCreateProduct::DialogTemuCreateProduct(
     connect(samePriceBtn, &QPushButton::clicked, this, [this]() { _applySamePrice(); });
     connect(m_completeVariantsBtn, &QPushButton::clicked, this,
             [this]() { m_completeTask = _completeVariantNames(); });
+    connect(m_guessFixVariantsBtn, &QPushButton::clicked, this,
+            [this]() { m_guessFixTask = _guessFixVariantNames(); });
     connect(editKwBtn, &QPushButton::clicked, this, [this]() {
         DialogKeywordTemplates dlg(this);
         // Offer the country codes of the configured Temu stores as the pick-list.
@@ -1094,6 +1106,11 @@ QCoro::Task<void> DialogTemuCreateProduct::_onStoreChanged()
 
     // Show this store's country/language text in the editors.
     _loadCountryText(store.country.toUpper());
+
+    if (store.token.isEmpty()) {
+        m_statusLabel->setText(tr("(no store token configured)"));
+        co_return;
+    }
 
     delete m_api;
     m_api = new TemuInventoryApi(m_appKey, m_appSecret, store.token,
@@ -2084,7 +2101,13 @@ QCoro::Task<void> DialogTemuCreateProduct::_completeVariantNames()
     if (!m_variantTree || !m_completeVariantsBtn || !m_completeVariantsBtn->isEnabled())
         co_return;
     m_completeVariantsBtn->setEnabled(false);
-    auto guard = qScopeGuard([this] { m_completeVariantsBtn->setEnabled(true); });
+    if (m_guessFixVariantsBtn)
+        m_guessFixVariantsBtn->setEnabled(false);
+    auto guard = qScopeGuard([this] {
+        m_completeVariantsBtn->setEnabled(true);
+        if (m_guessFixVariantsBtn)
+            m_guessFixVariantsBtn->setEnabled(true);
+    });
 
     // The conversion table comes from the sizing category selected in
     // PaneSizing (women/men × clothing/shoes have different FR/DE/IT offsets —
@@ -2260,9 +2283,681 @@ QCoro::Task<void> DialogTemuCreateProduct::_completeVariantNames()
     m_logEdit->appendPlainText(tr("Complete: %1 value(s) translated and filled.").arg(applied));
 }
 
+namespace {
+
+struct VariantTreeRowSnapshot {
+    int row = 0;
+    QString sku;
+    QString srcColor;
+    QString srcSize;
+    struct CountryCell {
+        int child = 0;
+        QString country;
+        QString language;
+        QString color;
+        QString size;
+    };
+    QList<CountryCell> countries;
+};
+
+struct VariantFixProposal {
+    int row = 0;
+    int child = 0;
+    int column = 2; // 1 = Color, 2 = Size
+    QString sku;
+    QString country;
+    QString currentValue;
+    QString suggestedValue;
+    QString reason;
+    bool checked = true;
+
+    QString key() const
+    {
+        return QStringLiteral("%1|%2|%3").arg(row).arg(country.toUpper()).arg(column);
+    }
+};
+
+QString buildVariantGuessFixPrompt(
+    const QString &productTitle,
+    const QString &brand,
+    const QString &categoryInfo,
+    const QString &sizeTableDesc,
+    const QList<VariantTreeRowSnapshot> &rows,
+    const QList<VariantFixProposal> &validatedProposals,
+    const QList<VariantFixProposal> &rejectedProposals,
+    const QStringList &extraInstructions)
+{
+    QString prompt = QObject::tr(
+        "You review and fix per-country e-commerce product variation names (Color and Size) "
+        "for a Temu listing.\n\n"
+        "Product context:\n"
+        "- Title: %1\n"
+        "- Brand: %2\n"
+        "- Category: %3\n"
+        "- Sizing category: %4\n\n"
+        "Your task:\n"
+        "1. Fill EVERY missing (empty) Color or Size value for every country.\n"
+        "2. Fix INCOMPLETE or INCONSISTENT values across countries and SKUs. For example:\n"
+        "   - If some countries or SKUs specify a fit/width qualifier (like Narrow / Schmal / "
+        "Étroit / Estrecho / Stretto, Wide / Breit / Large / Ancho / Largo, etc.) and other "
+        "countries or SKUs of the same product omit it, add the matching localized qualifier "
+        "consistently.\n"
+        "   - Translate any Color or Size word left in English or another country's language "
+        "into the target country's language.\n"
+        "   - Keep size formatting and conversions accurate and consistent across all SKUs and "
+        "countries for this product's sizing category.\n"
+        "3. Only include entries whose value should actually CHANGE (omit cells that are already "
+        "complete, accurate, and localized).\n\n"
+        "Reply with STRICT JSON ONLY — no markdown fences, no commentary:\n"
+        "{\"changes\":[{\"row\":0,\"country\":\"IT\",\"field\":\"size\","
+        "\"value\":\"39 EU Stretto\",\"reason\":\"Filled missing IT size with Narrow qualifier\"}]}\n"
+        "Valid values for \"field\" are \"color\" and \"size\".\n\n"
+        "Current variation table:\n")
+        .arg(productTitle,
+             brand.isEmpty() ? QObject::tr("(none)") : brand,
+             categoryInfo.isEmpty() ? QObject::tr("(unknown)") : categoryInfo,
+             sizeTableDesc);
+
+    for (const auto &r : rows) {
+        prompt += QStringLiteral("row=%1 | SKU=%2 | source Color=\"%3\" | source Size=\"%4\"\n")
+                      .arg(r.row).arg(r.sku, r.srcColor, r.srcSize);
+        for (const auto &c : r.countries) {
+            prompt += QStringLiteral("  - %1 (%2): color=\"%3\", size=\"%4\"\n")
+                          .arg(c.country,
+                               c.language.isEmpty() ? c.country : c.language,
+                               c.color.isEmpty() ? QStringLiteral("(empty)") : c.color,
+                               c.size.isEmpty() ? QStringLiteral("(empty)") : c.size);
+        }
+    }
+
+    if (!validatedProposals.isEmpty()) {
+        prompt += QStringLiteral(
+            "\nALREADY VALIDATED BY USER (keep these values unless the extra instructions below "
+            "ask to change them):\n");
+        for (const auto &p : validatedProposals) {
+            prompt += QStringLiteral("  - row=%1 (%2) %3 %4: \"%5\" -> \"%6\"\n")
+                          .arg(p.row).arg(p.sku, p.country,
+                               p.column == 1 ? QStringLiteral("color") : QStringLiteral("size"),
+                               p.currentValue.isEmpty() ? QStringLiteral("(empty)") : p.currentValue,
+                               p.suggestedValue);
+        }
+    }
+
+    if (!rejectedProposals.isEmpty()) {
+        prompt += QStringLiteral(
+            "\nUNCHECKED / NOT VALIDATED BY USER (revise these or omit them if no change is wanted, "
+            "following the extra instructions below):\n");
+        for (const auto &p : rejectedProposals) {
+            prompt += QStringLiteral("  - row=%1 (%2) %3 %4: current=\"%5\", previous suggestion=\"%6\"\n")
+                          .arg(p.row).arg(p.sku, p.country,
+                               p.column == 1 ? QStringLiteral("color") : QStringLiteral("size"),
+                               p.currentValue.isEmpty() ? QStringLiteral("(empty)") : p.currentValue,
+                               p.suggestedValue);
+        }
+    }
+
+    if (!extraInstructions.isEmpty()) {
+        prompt += QStringLiteral("\nUSER EXTRA INSTRUCTIONS (follow these strictly):\n");
+        for (int i = 0; i < extraInstructions.size(); ++i)
+            prompt += QStringLiteral("%1. %2\n").arg(i + 1).arg(extraInstructions.at(i));
+    }
+
+    return prompt;
+}
+
+QList<VariantFixProposal> parseVariantGuessFixReply(
+    const QString &rawOutput,
+    const QList<VariantTreeRowSnapshot> &rows,
+    bool *parsedJsonOk)
+{
+    if (parsedJsonOk)
+        *parsedJsonOk = false;
+
+    QString out = rawOutput.trimmed();
+    if (out.startsWith(QStringLiteral("```"))) {
+        const int nl = out.indexOf(QLatin1Char('\n'));
+        if (nl >= 0)
+            out = out.mid(nl + 1);
+        if (out.endsWith(QStringLiteral("```")))
+            out.chop(3);
+        out = out.trimmed();
+    }
+
+    QJsonArray arr;
+    QJsonParseError err;
+    QJsonDocument doc = QJsonDocument::fromJson(out.toUtf8(), &err);
+    if (err.error != QJsonParseError::NoError || doc.isNull()) {
+        const int objStart = out.indexOf(QLatin1Char('{'));
+        const int objEnd   = out.lastIndexOf(QLatin1Char('}'));
+        if (objStart >= 0 && objEnd > objStart) {
+            doc = QJsonDocument::fromJson(out.mid(objStart, objEnd - objStart + 1).toUtf8(), &err);
+        }
+        if (err.error != QJsonParseError::NoError || doc.isNull()) {
+            const int arrStart = out.indexOf(QLatin1Char('['));
+            const int arrEnd   = out.lastIndexOf(QLatin1Char(']'));
+            if (arrStart >= 0 && arrEnd > arrStart) {
+                doc = QJsonDocument::fromJson(out.mid(arrStart, arrEnd - arrStart + 1).toUtf8(), &err);
+            }
+        }
+    }
+    if (err.error != QJsonParseError::NoError || doc.isNull())
+        return {};
+
+    if (doc.isObject()) {
+        const QJsonObject obj = doc.object();
+        if (obj.contains(QStringLiteral("changes")))
+            arr = obj.value(QStringLiteral("changes")).toArray();
+        else if (obj.contains(QStringLiteral("items")))
+            arr = obj.value(QStringLiteral("items")).toArray();
+        else
+            return {};
+    } else if (doc.isArray()) {
+        arr = doc.array();
+    } else {
+        return {};
+    }
+
+    if (parsedJsonOk)
+        *parsedJsonOk = true;
+
+    QHash<QString, int> rowBySku;
+    for (const auto &r : rows)
+        rowBySku.insert(r.sku.trimmed().toUpper(), r.row);
+
+    QHash<QString, VariantFixProposal> byKey;
+    for (const QJsonValue &v : arr) {
+        const QJsonObject o = v.toObject();
+        int rowIdx = -1;
+        if (o.contains(QStringLiteral("row"))) {
+            const QJsonValue rv = o.value(QStringLiteral("row"));
+            bool okRow = rv.isDouble();
+            rowIdx = okRow ? rv.toInt() : rv.toString().toInt(&okRow);
+            if (!okRow)
+                rowIdx = -1;
+        }
+        if (rowIdx < 0 || rowIdx >= rows.size()) {
+            const QString skuKey = o.value(QStringLiteral("sku")).toString().trimmed().toUpper();
+            rowIdx = rowBySku.value(skuKey, -1);
+        }
+        if (rowIdx < 0 || rowIdx >= rows.size())
+            continue;
+
+        const QString country = o.value(QStringLiteral("country")).toString().trimmed().toUpper();
+        const QString field = o.value(QStringLiteral("field")).toString().trimmed().toLower();
+        const QString value = o.value(QStringLiteral("value")).toString().trimmed();
+        const QString reason = o.value(QStringLiteral("reason")).toString().trimmed();
+        if (country.isEmpty() || value.isEmpty())
+            continue;
+
+        int col = -1;
+        if (field == QLatin1String("color") || field == QLatin1String("colour"))
+            col = 1;
+        else if (field == QLatin1String("size"))
+            col = 2;
+        if (col < 0)
+            continue;
+
+        const auto &rowSnap = rows.at(rowIdx);
+        int childIdx = -1;
+        QString curVal;
+        for (const auto &c : rowSnap.countries) {
+            if (c.country.compare(country, Qt::CaseInsensitive) == 0) {
+                childIdx = c.child;
+                curVal = (col == 1) ? c.color : c.size;
+                break;
+            }
+        }
+        if (childIdx < 0)
+            continue;
+        if (value == curVal.trimmed())
+            continue; // no-op
+
+        VariantFixProposal p;
+        p.row = rowIdx;
+        p.child = childIdx;
+        p.column = col;
+        p.sku = rowSnap.sku;
+        p.country = country;
+        p.currentValue = curVal;
+        p.suggestedValue = value;
+        p.reason = reason;
+        p.checked = true;
+        byKey.insert(p.key(), p);
+    }
+
+    QList<VariantFixProposal> outList = byKey.values();
+    std::sort(outList.begin(), outList.end(), [](const VariantFixProposal &a, const VariantFixProposal &b) {
+        if (a.row != b.row) return a.row < b.row;
+        if (a.child != b.child) return a.child < b.child;
+        return a.column < b.column;
+    });
+    return outList;
+}
+
+class DialogVariantGuessFix : public QDialog
+{
+public:
+    using RunCliFn = std::function<QCoro::Task<CliRunResult>(const QString &)>;
+
+    DialogVariantGuessFix(
+        const QString &cliName,
+        const QString &productTitle,
+        const QString &brand,
+        const QString &categoryInfo,
+        const QString &sizeTableDesc,
+        QList<VariantTreeRowSnapshot> rows,
+        QList<VariantFixProposal> initialProposals,
+        bool initialParseOk,
+        RunCliFn runCli,
+        QWidget *parent = nullptr)
+        : QDialog(parent)
+        , m_cliName(cliName)
+        , m_productTitle(productTitle)
+        , m_brand(brand)
+        , m_categoryInfo(categoryInfo)
+        , m_sizeTableDesc(sizeTableDesc)
+        , m_rows(std::move(rows))
+        , m_proposals(std::move(initialProposals))
+        , m_runCli(std::move(runCli))
+    {
+        setObjectName(QStringLiteral("dialogVariantGuessFix"));
+        setWindowTitle(tr("Guess / fix per-country variation names"));
+        resize(880, 620);
+
+        auto *lay = new QVBoxLayout(this);
+
+        m_statusLabel = new QLabel(this);
+        m_statusLabel->setObjectName(QStringLiteral("guessFixStatusLabel"));
+        m_statusLabel->setWordWrap(true);
+        lay->addWidget(m_statusLabel);
+
+        auto *selRow = new QHBoxLayout;
+        m_selectAllBtn = new QPushButton(tr("Select all"), this);
+        m_selectAllBtn->setObjectName(QStringLiteral("selectAllBtn"));
+        m_unselectAllBtn = new QPushButton(tr("Unselect all"), this);
+        m_unselectAllBtn->setObjectName(QStringLiteral("unselectAllBtn"));
+        selRow->addWidget(m_selectAllBtn);
+        selRow->addWidget(m_unselectAllBtn);
+        selRow->addStretch();
+        lay->addLayout(selRow);
+
+        m_table = new QTableWidget(0, 7, this);
+        m_table->setObjectName(QStringLiteral("guessFixTable"));
+        m_table->setHorizontalHeaderLabels({
+            tr("Apply"), tr("SKU"), tr("Country"), tr("Field"),
+            tr("Current"), tr("Suggested (editable)"), tr("Note")});
+        m_table->verticalHeader()->setVisible(false);
+        m_table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        m_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+        m_table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        m_table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+        m_table->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Interactive);
+        m_table->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Stretch);
+        m_table->horizontalHeader()->setSectionResizeMode(6, QHeaderView::Stretch);
+        lay->addWidget(m_table, 1);
+
+        auto *promptLabel = new QLabel(
+            tr("Extra instructions for %1 (uncheck items you want revised, add details below, "
+               "then click \"Keep fixing\"):").arg(m_cliName), this);
+        promptLabel->setWordWrap(true);
+        lay->addWidget(promptLabel);
+
+        auto *promptRow = new QHBoxLayout;
+        m_extraPromptEdit = new QPlainTextEdit(this);
+        m_extraPromptEdit->setObjectName(QStringLiteral("extraPromptEdit"));
+        m_extraPromptEdit->setPlaceholderText(
+            tr("e.g. Use 'Stretto' for Italian Narrow, keep 'EU' in every size, translate IT colors…"));
+        m_extraPromptEdit->setMaximumHeight(75);
+        m_keepFixingBtn = new QPushButton(tr("Keep fixing"), this);
+        m_keepFixingBtn->setObjectName(QStringLiteral("keepFixingBtn"));
+        promptRow->addWidget(m_extraPromptEdit, 1);
+        promptRow->addWidget(m_keepFixingBtn);
+        lay->addLayout(promptRow);
+
+        auto *bb = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
+        m_applyBtn = bb->addButton(tr("Apply checked"), QDialogButtonBox::AcceptRole);
+        m_applyBtn->setObjectName(QStringLiteral("applyCheckedBtn"));
+        connect(bb, &QDialogButtonBox::rejected, this, &QDialog::reject);
+        connect(bb, &QDialogButtonBox::accepted, this, [this]() {
+            if (m_busy)
+                return;
+            _syncProposalsFromTable();
+            accept();
+        });
+        lay->addWidget(bb);
+
+        connect(m_selectAllBtn, &QPushButton::clicked, this, [this]() {
+            _setAllChecked(true);
+        });
+        connect(m_unselectAllBtn, &QPushButton::clicked, this, [this]() {
+            _setAllChecked(false);
+        });
+        connect(m_table, &QTableWidget::itemChanged, this, [this](QTableWidgetItem *it) {
+            if (!it || m_populating)
+                return;
+            if (it->column() == 0)
+                _updateStatusLabel();
+        });
+        connect(m_keepFixingBtn, &QPushButton::clicked, this, [this]() {
+            m_keepFixingTask = _runKeepFixing();
+        });
+
+        _rebuildTable();
+        if (!initialParseOk) {
+            m_statusLabel->setText(
+                tr("%1 returned no parseable JSON. Add extra instructions below and click \"Keep fixing\".")
+                    .arg(m_cliName));
+        }
+    }
+
+    QList<VariantFixProposal> checkedProposals() const
+    {
+        QList<VariantFixProposal> out;
+        for (const auto &p : m_proposals) {
+            if (p.checked && !p.suggestedValue.trimmed().isEmpty())
+                out.append(p);
+        }
+        return out;
+    }
+
+protected:
+    void reject() override
+    {
+        if (m_busy)
+            return;
+        QDialog::reject();
+    }
+
+private:
+    void _setAllChecked(bool checked)
+    {
+        m_populating = true;
+        for (int r = 0; r < m_table->rowCount(); ++r) {
+            if (auto *it = m_table->item(r, 0))
+                it->setCheckState(checked ? Qt::Checked : Qt::Unchecked);
+        }
+        m_populating = false;
+        _updateStatusLabel();
+    }
+
+    void _syncProposalsFromTable()
+    {
+        for (int r = 0; r < m_table->rowCount() && r < m_proposals.size(); ++r) {
+            if (auto *chk = m_table->item(r, 0))
+                m_proposals[r].checked = (chk->checkState() == Qt::Checked);
+            if (auto *sug = m_table->item(r, 5))
+                m_proposals[r].suggestedValue = sug->text().trimmed();
+        }
+    }
+
+    void _rebuildTable()
+    {
+        m_populating = true;
+        m_table->setRowCount(m_proposals.size());
+        for (int r = 0; r < m_proposals.size(); ++r) {
+            const auto &p = m_proposals.at(r);
+            auto *chk = new QTableWidgetItem();
+            chk->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+            chk->setCheckState(p.checked ? Qt::Checked : Qt::Unchecked);
+            m_table->setItem(r, 0, chk);
+
+            auto makeRo = [](const QString &text) {
+                auto *it = new QTableWidgetItem(text);
+                it->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+                return it;
+            };
+            m_table->setItem(r, 1, makeRo(p.sku));
+            m_table->setItem(r, 2, makeRo(p.country));
+            m_table->setItem(r, 3, makeRo(p.column == 1 ? tr("Color") : tr("Size")));
+
+            auto *curIt = makeRo(p.currentValue.isEmpty() ? tr("(empty)") : p.currentValue);
+            if (p.currentValue.isEmpty()) {
+                QFont f = curIt->font();
+                f.setItalic(true);
+                curIt->setFont(f);
+                curIt->setForeground(Qt::gray);
+            }
+            m_table->setItem(r, 4, curIt);
+
+            auto *sugIt = new QTableWidgetItem(p.suggestedValue);
+            sugIt->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsEditable);
+            m_table->setItem(r, 5, sugIt);
+
+            m_table->setItem(r, 6, makeRo(p.reason));
+        }
+        m_table->resizeColumnToContents(0);
+        m_table->resizeColumnToContents(1);
+        m_table->resizeColumnToContents(2);
+        m_table->resizeColumnToContents(3);
+        m_populating = false;
+        _updateStatusLabel();
+    }
+
+    void _updateStatusLabel(const QString &extraNote = {})
+    {
+        int checkedCount = 0;
+        for (int r = 0; r < m_table->rowCount(); ++r) {
+            if (auto *it = m_table->item(r, 0))
+                if (it->checkState() == Qt::Checked)
+                    ++checkedCount;
+        }
+        QString text = m_table->rowCount() == 0
+            ? tr("No changes proposed. You can add instructions below and click \"Keep fixing\".")
+            : tr("%1 proposed change(s) — %2 checked. Uncheck anything you don't validate, or edit "
+                 "any Suggested cell directly.").arg(m_table->rowCount()).arg(checkedCount);
+        if (!extraNote.isEmpty())
+            text += QStringLiteral("  ") + extraNote;
+        m_statusLabel->setText(text);
+    }
+
+    void _setBusy(bool busy)
+    {
+        m_busy = busy;
+        m_table->setEnabled(!busy);
+        m_selectAllBtn->setEnabled(!busy);
+        m_unselectAllBtn->setEnabled(!busy);
+        m_extraPromptEdit->setEnabled(!busy);
+        m_keepFixingBtn->setEnabled(!busy);
+        m_applyBtn->setEnabled(!busy);
+    }
+
+    QCoro::Task<void> _runKeepFixing()
+    {
+        if (m_busy || !m_runCli)
+            co_return;
+        _syncProposalsFromTable();
+
+        const QString userExtra = m_extraPromptEdit->toPlainText().trimmed();
+        if (!userExtra.isEmpty())
+            m_extraHistory.append(userExtra);
+
+        QList<VariantFixProposal> validated;
+        QList<VariantFixProposal> rejected;
+        for (const auto &p : m_proposals) {
+            if (p.checked)
+                validated.append(p);
+            else
+                rejected.append(p);
+        }
+
+        const QString prompt = buildVariantGuessFixPrompt(
+            m_productTitle, m_brand, m_categoryInfo, m_sizeTableDesc,
+            m_rows, validated, rejected, m_extraHistory);
+
+        _setBusy(true);
+        m_statusLabel->setText(tr("Asking %1 to refine variation suggestions…").arg(m_cliName));
+        auto guard = qScopeGuard([this]() { _setBusy(false); });
+
+        const CliRunResult res = co_await m_runCli(prompt);
+        bool okJson = false;
+        const QList<VariantFixProposal> returned =
+            parseVariantGuessFixReply(res.output, m_rows, &okJson);
+        if (!okJson) {
+            _updateStatusLabel(tr("(%1 returned no parseable JSON — previous table kept.)")
+                                   .arg(m_cliName));
+            co_return;
+        }
+
+        // Merge: preserve previously validated (checked) proposals unless the CLI
+        // returned an updated value for the same cell, and apply all newly
+        // returned proposals (checked by default for validation).
+        QHash<QString, VariantFixProposal> merged;
+        for (const auto &p : validated)
+            merged.insert(p.key(), p);
+        for (const auto &p : returned)
+            merged.insert(p.key(), p);
+
+        m_proposals = merged.values();
+        std::sort(m_proposals.begin(), m_proposals.end(),
+                  [](const VariantFixProposal &a, const VariantFixProposal &b) {
+                      if (a.row != b.row) return a.row < b.row;
+                      if (a.child != b.child) return a.child < b.child;
+                      return a.column < b.column;
+                  });
+        m_extraPromptEdit->clear();
+        _rebuildTable();
+    }
+
+    QString m_cliName;
+    QString m_productTitle;
+    QString m_brand;
+    QString m_categoryInfo;
+    QString m_sizeTableDesc;
+    QList<VariantTreeRowSnapshot> m_rows;
+    QList<VariantFixProposal> m_proposals;
+    QStringList m_extraHistory;
+    RunCliFn m_runCli;
+
+    QLabel *m_statusLabel = nullptr;
+    QTableWidget *m_table = nullptr;
+    QPushButton *m_selectAllBtn = nullptr;
+    QPushButton *m_unselectAllBtn = nullptr;
+    QPlainTextEdit *m_extraPromptEdit = nullptr;
+    QPushButton *m_keepFixingBtn = nullptr;
+    QPushButton *m_applyBtn = nullptr;
+    bool m_populating = false;
+    bool m_busy = false;
+    QCoro::Task<void> m_keepFixingTask;
+};
+
+} // namespace
+
+QCoro::Task<void> DialogTemuCreateProduct::_guessFixVariantNames()
+{
+    if (!m_variantTree || !m_guessFixVariantsBtn || !m_guessFixVariantsBtn->isEnabled())
+        co_return;
+    if (!m_cli && !m_testCliRunner) {
+        QMessageBox::warning(this, tr("Guess / fix"), tr("No CLI selected."));
+        co_return;
+    }
+    if (m_variantTree->topLevelItemCount() == 0) {
+        QMessageBox::information(this, tr("Guess / fix"), tr("No variations loaded."));
+        co_return;
+    }
+
+    m_guessFixVariantsBtn->setEnabled(false);
+    if (m_completeVariantsBtn)
+        m_completeVariantsBtn->setEnabled(false);
+    auto btnGuard = qScopeGuard([this]() {
+        if (m_guessFixVariantsBtn)
+            m_guessFixVariantsBtn->setEnabled(true);
+        if (m_completeVariantsBtn)
+            m_completeVariantsBtn->setEnabled(true);
+    });
+
+    QList<VariantTreeRowSnapshot> rows;
+    bool hasAnyCountry = false;
+    for (int r = 0; r < m_variantTree->topLevelItemCount(); ++r) {
+        QTreeWidgetItem *top = m_variantTree->topLevelItem(r);
+        VariantTreeRowSnapshot snap;
+        snap.row = r;
+        snap.sku = top->text(0).trimmed();
+        snap.srcColor = top->text(1).trimmed();
+        snap.srcSize = top->text(2).trimmed();
+        for (int k = 0; k < top->childCount(); ++k) {
+            QTreeWidgetItem *child = top->child(k);
+            VariantTreeRowSnapshot::CountryCell cc;
+            cc.child = k;
+            cc.country = child->text(0).trimmed().toUpper();
+            cc.language = languageForCountry(cc.country);
+            cc.color = child->text(1).trimmed();
+            cc.size = child->text(2).trimmed();
+            snap.countries.append(cc);
+            hasAnyCountry = true;
+        }
+        rows.append(snap);
+    }
+    if (!hasAnyCountry) {
+        QMessageBox::information(this, tr("Guess / fix"),
+                                 tr("No per-country variation rows available."));
+        co_return;
+    }
+
+    const QString sizeTableDesc =
+        m_draft.sizeTable == SizeTable::ShoesFemale    ? QStringLiteral("women's shoes")
+      : m_draft.sizeTable == SizeTable::ShoesMale      ? QStringLiteral("men's shoes")
+      : m_draft.sizeTable == SizeTable::ClothingFemale ? QStringLiteral("women's clothing")
+      : m_draft.sizeTable == SizeTable::ClothingMale   ? QStringLiteral("men's clothing")
+                                                       : QStringLiteral("unknown");
+    QString catInfo = m_draft.amazonProductType;
+    if (m_catNameLabel && !m_catNameLabel->text().startsWith(QLatin1Char('('))) {
+        if (!catInfo.isEmpty())
+            catInfo += QStringLiteral(" / ");
+        catInfo += m_catNameLabel->text();
+    }
+
+    const QString cliName = m_cli ? m_cli->getName() : QStringLiteral("CLI");
+    const QString initialPrompt = buildVariantGuessFixPrompt(
+        m_draft.title, m_draft.brand, catInfo, sizeTableDesc, rows, {}, {}, {});
+
+    m_logEdit->appendPlainText(
+        tr("Guess / fix: asking %1 to complete and fix per-country variation names…").arg(cliName));
+
+    const CliRunResult res = co_await _runCli(initialPrompt);
+    bool parsedOk = false;
+    const QList<VariantFixProposal> proposals =
+        parseVariantGuessFixReply(res.output, rows, &parsedOk);
+
+    m_logEdit->appendPlainText(
+        parsedOk
+            ? tr("Guess / fix: %1 proposed %2 change(s).").arg(cliName).arg(proposals.size())
+            : tr("Guess / fix: %1 returned no parseable JSON.").arg(cliName));
+
+    DialogVariantGuessFix reviewDlg(
+        cliName, m_draft.title, m_draft.brand, catInfo, sizeTableDesc,
+        rows, proposals, parsedOk,
+        [this](const QString &p) -> QCoro::Task<CliRunResult> {
+            co_return co_await _runCli(p);
+        },
+        this);
+
+    if (reviewDlg.exec() != QDialog::Accepted) {
+        m_logEdit->appendPlainText(tr("Guess / fix: cancelled."));
+        co_return;
+    }
+
+    const QList<VariantFixProposal> chosen = reviewDlg.checkedProposals();
+    int applied = 0;
+    for (const auto &p : chosen) {
+        if (p.row < 0 || p.row >= m_variantTree->topLevelItemCount())
+            continue;
+        QTreeWidgetItem *top = m_variantTree->topLevelItem(p.row);
+        if (p.child < 0 || p.child >= top->childCount())
+            continue;
+        QTreeWidgetItem *cell = top->child(p.child);
+        if (p.column != 1 && p.column != 2)
+            continue;
+        cell->setText(p.column, p.suggestedValue);
+        ++applied;
+    }
+    m_logEdit->appendPlainText(tr("Guess / fix: applied %1 change(s).").arg(applied));
+}
+
 QCoro::Task<CliRunResult> DialogTemuCreateProduct::_runCli(const QString &prompt,
                                                            const QString &workingDir)
 {
+    if (m_testCliRunner)
+        co_return co_await m_testCliRunner(prompt, workingDir);
     AbstractCli *cli = m_cli;
     if (!cli)
         co_return CliRunResult{};
