@@ -363,6 +363,11 @@ QCoro::Task<void> DialogAttributes::_fillMissingPossibleTodoAsync()
         st->value(SettingsTable::KEY_JP_SELLER_ID),
         st->value(SettingsTable::KEY_IMGBB_API_KEY),
         this);
+    api.setMiddleEastCredentials(
+        st->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+        st->value(SettingsTable::KEY_AE_SELLER_ID),
+        st->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN),
+        st->value(SettingsTable::KEY_SA_SELLER_ID));
     api.setImageHostConfig(st->imageHostConfig());
 
     auto *progress = new QProgressDialog(

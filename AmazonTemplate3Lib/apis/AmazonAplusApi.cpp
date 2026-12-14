@@ -74,9 +74,22 @@ QString AmazonAplusApi::lwaRegionForMarketplace(const QString &marketplaceId)
     static const QStringList jpIds = {
         QStringLiteral("A1VC38T7YXB528")
     };
+    if (marketplaceId == QLatin1String("A2VIGQ35RCS4UG")) return QStringLiteral("AE");
+    if (marketplaceId == QLatin1String("A17E79C6D8DWNP")) return QStringLiteral("SA");
     if (naIds.contains(marketplaceId)) return QStringLiteral("NA");
     if (jpIds.contains(marketplaceId)) return QStringLiteral("JP");
     return QStringLiteral("EU");
+}
+
+void AmazonAplusApi::setMiddleEastCredentials(const QString &aeRefreshToken,
+                                              const QString &saRefreshToken)
+{
+    m_aeRefresh = aeRefreshToken;
+    m_saRefresh = saRefreshToken;
+    m_tokenAe.clear();
+    m_expiryAe = QDateTime();
+    m_tokenSa.clear();
+    m_expirySa = QDateTime();
 }
 
 QString AmazonAplusApi::localeForMarketplace(const QString &marketplaceId)
@@ -264,10 +277,20 @@ QCoro::Task<void> AmazonAplusApi::_getAccessToken(QString lwaRegion, QString *ou
 {
     const bool isNa = (lwaRegion == QStringLiteral("NA"));
     const bool isJp = (lwaRegion == QStringLiteral("JP"));
-    QString   *const pToken   = isNa ? &m_tokenNa  : (isJp ? &m_tokenJp  : &m_tokenEu);
-    QDateTime *const pExpiry  = isNa ? &m_expiryNa : (isJp ? &m_expiryJp : &m_expiryEu);
+    const bool isAe = (lwaRegion == QStringLiteral("AE"));
+    const bool isSa = (lwaRegion == QStringLiteral("SA"));
+    QString   *const pToken   = isNa ? &m_tokenNa
+                              : isJp ? &m_tokenJp
+                              : isAe ? &m_tokenAe
+                              : isSa ? &m_tokenSa : &m_tokenEu;
+    QDateTime *const pExpiry  = isNa ? &m_expiryNa
+                              : isJp ? &m_expiryJp
+                              : isAe ? &m_expiryAe
+                              : isSa ? &m_expirySa : &m_expiryEu;
     const QString *const pRefresh = isNa ? &m_naRefresh
-                                          : (isJp ? &m_jpRefresh : &m_euRefresh);
+                                  : isJp ? &m_jpRefresh
+                                  : isAe ? &m_aeRefresh
+                                  : isSa ? &m_saRefresh : &m_euRefresh;
 
     if (!pToken->isEmpty() && pExpiry->isValid()
             && QDateTime::currentDateTimeUtc() < *pExpiry) {

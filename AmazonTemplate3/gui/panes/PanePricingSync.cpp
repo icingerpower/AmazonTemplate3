@@ -307,6 +307,11 @@ QCoro::Task<void> PanePricingSync::_onRetrieve()
         st->value(SettingsTable::KEY_EU_SELLER_ID),
         st->value(SettingsTable::KEY_NA_SELLER_ID),
         this);
+    pricingApi.setMiddleEastCredentials(
+        st->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+        st->value(SettingsTable::KEY_AE_SELLER_ID),
+        st->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN),
+        st->value(SettingsTable::KEY_SA_SELLER_ID));
     AmazonDataCache sharedPriceCache(WorkingDirectoryManager::instance()->workingDir(),
         st->value(SettingsTable::KEY_EU_SELLER_ID) + "|" + st->value(SettingsTable::KEY_NA_SELLER_ID));
     pricingApi.setDataCache(&sharedPriceCache);
@@ -443,6 +448,11 @@ QCoro::Task<void> PanePricingSync::_onUpdate()
         st->value(SettingsTable::KEY_EU_SELLER_ID),
         st->value(SettingsTable::KEY_NA_SELLER_ID),
         this);
+    pricingApi.setMiddleEastCredentials(
+        st->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+        st->value(SettingsTable::KEY_AE_SELLER_ID),
+        st->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN),
+        st->value(SettingsTable::KEY_SA_SELLER_ID));
     AmazonDataCache sharedPriceCache(WorkingDirectoryManager::instance()->workingDir(),
         st->value(SettingsTable::KEY_EU_SELLER_ID) + "|" + st->value(SettingsTable::KEY_NA_SELLER_ID));
     pricingApi.setDataCache(&sharedPriceCache);

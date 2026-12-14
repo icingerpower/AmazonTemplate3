@@ -381,6 +381,11 @@ AmazonWarningsApi *PaneWarnings::_api()
             st->value(SettingsTable::KEY_NA_SELLER_ID),
             st->value(SettingsTable::KEY_JP_SELLER_ID),
             this);
+        m_api->setMiddleEastCredentials(
+            st->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+            st->value(SettingsTable::KEY_AE_SELLER_ID),
+            st->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN),
+            st->value(SettingsTable::KEY_SA_SELLER_ID));
     }
     return m_api;
 }
@@ -400,6 +405,11 @@ AmazonCatalogApi *PaneWarnings::_catalogApi()
             st->value(SettingsTable::KEY_JP_SELLER_ID),
             st->value(SettingsTable::KEY_IMGBB_API_KEY),
             this);
+        m_catalogApi->setMiddleEastCredentials(
+            st->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+            st->value(SettingsTable::KEY_AE_SELLER_ID),
+            st->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN),
+            st->value(SettingsTable::KEY_SA_SELLER_ID));
         m_catalogApi->setImageHostConfig(st->imageHostConfig());
     } else {
         m_catalogApi->setImageHostConfig(SettingsTable::instance()->imageHostConfig());

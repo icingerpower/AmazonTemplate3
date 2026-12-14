@@ -86,6 +86,12 @@ void PaneSettings::_loadSettings()
     ui->lineEditJpLwaRefreshToken->setText(st->value(SettingsTable::KEY_JP_LWA_REFRESH_TOKEN));
     ui->lineEditJpSellerId->setText(st->value(SettingsTable::KEY_JP_SELLER_ID));
 
+    ui->lineEditAeLwaRefreshToken->setText(st->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN));
+    ui->lineEditAeSellerId->setText(st->value(SettingsTable::KEY_AE_SELLER_ID));
+
+    ui->lineEditSaLwaRefreshToken->setText(st->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN));
+    ui->lineEditSaSellerId->setText(st->value(SettingsTable::KEY_SA_SELLER_ID));
+
     {
         QSignalBlocker b1(ui->comboBoxImageHostProvider);
         ui->comboBoxImageHostProvider->clear();
@@ -180,6 +186,16 @@ void PaneSettings::_connectSlots()
             this, [st](const QString &v){ st->setValue(SettingsTable::KEY_JP_LWA_REFRESH_TOKEN, v); });
     connect(ui->lineEditJpSellerId, &QLineEdit::textChanged,
             this, [st](const QString &v){ st->setValue(SettingsTable::KEY_JP_SELLER_ID, v); });
+
+    connect(ui->lineEditAeLwaRefreshToken, &QLineEdit::textChanged,
+            this, [st](const QString &v){ st->setValue(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN, v); });
+    connect(ui->lineEditAeSellerId, &QLineEdit::textChanged,
+            this, [st](const QString &v){ st->setValue(SettingsTable::KEY_AE_SELLER_ID, v); });
+
+    connect(ui->lineEditSaLwaRefreshToken, &QLineEdit::textChanged,
+            this, [st](const QString &v){ st->setValue(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN, v); });
+    connect(ui->lineEditSaSellerId, &QLineEdit::textChanged,
+            this, [st](const QString &v){ st->setValue(SettingsTable::KEY_SA_SELLER_ID, v); });
 
     connect(ui->comboBoxImageHostProvider, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [this, st](int) {

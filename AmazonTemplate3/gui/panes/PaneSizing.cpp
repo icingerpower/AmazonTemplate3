@@ -131,6 +131,11 @@ PaneSizing::PaneSizing(QWidget *parent)
         s->value(SettingsTable::KEY_NA_SELLER_ID),
         s->value(SettingsTable::KEY_JP_SELLER_ID),
         s->value(SettingsTable::KEY_IMGBB_API_KEY));
+    m_api->setMiddleEastCredentials(
+        s->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+        s->value(SettingsTable::KEY_AE_SELLER_ID),
+        s->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN),
+        s->value(SettingsTable::KEY_SA_SELLER_ID));
     m_api->setImageHostConfig(s->imageHostConfig());
     connect(s, &QAbstractItemModel::dataChanged, this, [this]() {
         if (m_api)
@@ -142,6 +147,9 @@ PaneSizing::PaneSizing(QWidget *parent)
         s->value(SettingsTable::KEY_EU_LWA_REFRESH_TOKEN),
         s->value(SettingsTable::KEY_NA_LWA_REFRESH_TOKEN),
         s->value(SettingsTable::KEY_JP_LWA_REFRESH_TOKEN));
+    m_aplusApi->setMiddleEastCredentials(
+        s->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+        s->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN));
 
     connect(ui->buttonAddFromASIN,     &QPushButton::clicked,
             this, &PaneSizing::onAddFromAsinClicked);
@@ -429,6 +437,11 @@ void PaneSizing::_refreshApi()
         s->value(SettingsTable::KEY_NA_SELLER_ID),
         s->value(SettingsTable::KEY_JP_SELLER_ID),
         s->value(SettingsTable::KEY_IMGBB_API_KEY));
+    m_api->setMiddleEastCredentials(
+        s->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+        s->value(SettingsTable::KEY_AE_SELLER_ID),
+        s->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN),
+        s->value(SettingsTable::KEY_SA_SELLER_ID));
     m_api->setImageHostConfig(s->imageHostConfig());
     m_aplusApi = std::make_unique<AmazonAplusApi>(
         s->value(SettingsTable::KEY_LWA_CLIENT_ID),
@@ -436,6 +449,9 @@ void PaneSizing::_refreshApi()
         s->value(SettingsTable::KEY_EU_LWA_REFRESH_TOKEN),
         s->value(SettingsTable::KEY_NA_LWA_REFRESH_TOKEN),
         s->value(SettingsTable::KEY_JP_LWA_REFRESH_TOKEN));
+    m_aplusApi->setMiddleEastCredentials(
+        s->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+        s->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN));
     if (m_treeModel)
         m_treeModel->setApiClient(m_api.get());
 }
@@ -3245,6 +3261,11 @@ AmazonWarningsApi *PaneSizing::_warningsApi()
             st->value(SettingsTable::KEY_NA_SELLER_ID),
             st->value(SettingsTable::KEY_JP_SELLER_ID),
             this);
+        m_warningsApi->setMiddleEastCredentials(
+            st->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+            st->value(SettingsTable::KEY_AE_SELLER_ID),
+            st->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN),
+            st->value(SettingsTable::KEY_SA_SELLER_ID));
     }
     return m_warningsApi;
 }

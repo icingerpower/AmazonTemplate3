@@ -359,12 +359,16 @@ AmazonPricingRepository::Credentials PanePricing::credentials(bool secrets) cons
     AmazonPricingRepository::Credentials c;
     c.sellerEu = m_settings.value(SettingsTable::KEY_EU_SELLER_ID).toString();
     c.sellerNa = m_settings.value(SettingsTable::KEY_NA_SELLER_ID).toString();
+    c.sellerAe = m_settings.value(SettingsTable::KEY_AE_SELLER_ID).toString();
+    c.sellerSa = m_settings.value(SettingsTable::KEY_SA_SELLER_ID).toString();
     if (secrets) {
         const auto *s = SettingsTable::instance();
         c.client = s->value(SettingsTable::KEY_LWA_CLIENT_ID);
         c.secret = s->value(SettingsTable::KEY_LWA_CLIENT_SECRET);
         c.tokenEu = s->value(SettingsTable::KEY_EU_LWA_REFRESH_TOKEN);
         c.tokenNa = s->value(SettingsTable::KEY_NA_LWA_REFRESH_TOKEN);
+        c.tokenAe = s->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN);
+        c.tokenSa = s->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN);
     }
     return c;
 }

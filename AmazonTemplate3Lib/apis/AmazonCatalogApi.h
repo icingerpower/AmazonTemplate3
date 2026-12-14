@@ -101,10 +101,17 @@ public:
     void setImageHostConfig(const ImageHostConfig &config) { m_imageHostConfig = config; }
     const ImageHostConfig &imageHostConfig() const { return m_imageHostConfig; }
 
+    // Configure separate per-account LWA refresh tokens and Seller IDs for UAE (AE)
+    // and Saudi Arabia (SA) (both share sellingpartnerapi-eu.amazon.com).
+    void setMiddleEastCredentials(const QString &lwaRefreshTokenAe,
+                                  const QString &sellerIdAe,
+                                  const QString &lwaRefreshTokenSa,
+                                  const QString &sellerIdSa);
+
     // Returns the seller ID configured for the given marketplace's region.
     QString sellerIdForMarketplace(const QString& marketplaceId) const;
     bool isConfiguredForMarketplace(const QString& marketplaceId) const;
-    // Maps a marketplace ID to its LWA region name ("EU", "NA", "JP").
+    // Maps a marketplace ID to its LWA region name ("EU", "AE", "SA", "NA", "JP").
     static QString lwaRegionForMarketplace(const QString& marketplaceId);
 
     // Lightweight existence check: returns true in *out if the ASIN is listed
@@ -613,15 +620,21 @@ private:
     QString m_lwaRefreshTokenEu;
     QString m_lwaRefreshTokenNa;
     QString m_lwaRefreshTokenJp;
+    QString m_lwaRefreshTokenAe;
+    QString m_lwaRefreshTokenSa;
     QString m_sellerIdEu;
     QString m_sellerIdNa;
     QString m_sellerIdJp;
+    QString m_sellerIdAe;
+    QString m_sellerIdSa;
     ImageHostConfig m_imageHostConfig;
 
-    // LWA access token cache — one entry per geographic region (EU / NA / JP)
+    // LWA access token cache — one entry per account region (EU / AE / SA / NA / JP)
     QString   m_accessTokenEu;   QDateTime m_accessTokenExpiryEu;
     QString   m_accessTokenNa;   QDateTime m_accessTokenExpiryNa;
     QString   m_accessTokenJp;   QDateTime m_accessTokenExpiryJp;
+    QString   m_accessTokenAe;   QDateTime m_accessTokenExpiryAe;
+    QString   m_accessTokenSa;   QDateTime m_accessTokenExpirySa;
 
     QNetworkAccessManager* m_nam = nullptr;
 

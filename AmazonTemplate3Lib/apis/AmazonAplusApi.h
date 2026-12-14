@@ -23,6 +23,9 @@ public:
         QObject *parent = nullptr);
     ~AmazonAplusApi() override;
 
+    void setMiddleEastCredentials(const QString &aeRefreshToken,
+                                  const QString &saRefreshToken);
+
     enum class ErrorKind {
         None,
         ThrottledOrBlocked, // HTTP 429/503/502/504, QuotaExceeded, unexpected 403
@@ -107,11 +110,13 @@ private:
     QNetworkAccessManager *_nam();
 
     QString m_clientId, m_clientSecret;
-    QString m_euRefresh, m_naRefresh, m_jpRefresh;
+    QString m_euRefresh, m_naRefresh, m_jpRefresh, m_aeRefresh, m_saRefresh;
 
     QString   m_tokenEu; QDateTime m_expiryEu;
     QString   m_tokenNa; QDateTime m_expiryNa;
     QString   m_tokenJp; QDateTime m_expiryJp;
+    QString   m_tokenAe; QDateTime m_expiryAe;
+    QString   m_tokenSa; QDateTime m_expirySa;
 
     QNetworkAccessManager *m_nam = nullptr;
     QString   m_lastError;

@@ -101,6 +101,8 @@ QString AmazonWarningsApi::lwaRegionForMarketplace(const QString& marketplaceId)
     static const QStringList jpIds = {
         "A1VC38T7YXB528"
     };
+    if (marketplaceId == QLatin1String("A2VIGQ35RCS4UG")) return QStringLiteral("AE");
+    if (marketplaceId == QLatin1String("A17E79C6D8DWNP")) return QStringLiteral("SA");
     if (naIds.contains(marketplaceId)) return QStringLiteral("NA");
     if (jpIds.contains(marketplaceId)) return QStringLiteral("JP");
     return QStringLiteral("EU"); // all European marketplaces + default
@@ -111,7 +113,24 @@ QString AmazonWarningsApi::sellerIdForMarketplace(const QString& marketplaceId) 
     const QString lwaReg = lwaRegionForMarketplace(marketplaceId);
     if (lwaReg == "NA") return m_sellerIdNa;
     if (lwaReg == "JP") return m_sellerIdJp;
+    if (lwaReg == "AE") return m_sellerIdAe;
+    if (lwaReg == "SA") return m_sellerIdSa;
     return m_sellerIdEu;
+}
+
+void AmazonWarningsApi::setMiddleEastCredentials(const QString &lwaRefreshTokenAe,
+                                                 const QString &sellerIdAe,
+                                                 const QString &lwaRefreshTokenSa,
+                                                 const QString &sellerIdSa)
+{
+    m_lwaRefreshTokenAe = lwaRefreshTokenAe;
+    m_sellerIdAe        = sellerIdAe;
+    m_lwaRefreshTokenSa = lwaRefreshTokenSa;
+    m_sellerIdSa        = sellerIdSa;
+    m_accessTokenAe.clear();
+    m_accessTokenExpiryAe = QDateTime();
+    m_accessTokenSa.clear();
+    m_accessTokenExpirySa = QDateTime();
 }
 
 // ---------------------------------------------------------------------------
@@ -160,9 +179,20 @@ QCoro::Task<void> AmazonWarningsApi::_getAccessToken(QString lwaRegion, QString*
     // (raw pointers are trivially destructible — safe across co_await with GCC 13)
     const bool isNa = (lwaRegion == "NA");
     const bool isJp = (lwaRegion == "JP");
-    QString*   const pToken   = isNa ? &m_accessTokenNa   : (isJp ? &m_accessTokenJp   : &m_accessTokenEu);
-    QDateTime* const pExpiry  = isNa ? &m_accessTokenExpiryNa : (isJp ? &m_accessTokenExpiryJp : &m_accessTokenExpiryEu);
-    const QString* const pRefresh = isNa ? &m_lwaRefreshTokenNa : (isJp ? &m_lwaRefreshTokenJp : &m_lwaRefreshTokenEu);
+    const bool isAe = (lwaRegion == "AE");
+    const bool isSa = (lwaRegion == "SA");
+    QString*   const pToken   = isNa ? &m_accessTokenNa
+                              : isJp ? &m_accessTokenJp
+                              : isAe ? &m_accessTokenAe
+                              : isSa ? &m_accessTokenSa : &m_accessTokenEu;
+    QDateTime* const pExpiry  = isNa ? &m_accessTokenExpiryNa
+                              : isJp ? &m_accessTokenExpiryJp
+                              : isAe ? &m_accessTokenExpiryAe
+                              : isSa ? &m_accessTokenExpirySa : &m_accessTokenExpiryEu;
+    const QString* const pRefresh = isNa ? &m_lwaRefreshTokenNa
+                                  : isJp ? &m_lwaRefreshTokenJp
+                                  : isAe ? &m_lwaRefreshTokenAe
+                                  : isSa ? &m_lwaRefreshTokenSa : &m_lwaRefreshTokenEu;
 
     if (!pToken->isEmpty() && pExpiry->isValid()
         && QDateTime::currentDateTimeUtc() < *pExpiry) {

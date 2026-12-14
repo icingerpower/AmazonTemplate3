@@ -13,6 +13,7 @@ class AmazonPricingRepository {
   public:
     struct Credentials {
         QString client, secret, tokenEu, tokenNa, sellerEu, sellerNa;
+        QString tokenAe, sellerAe, tokenSa, sellerSa;
     };
     using Log = std::function<void(const QString &)>;
     using Progress =

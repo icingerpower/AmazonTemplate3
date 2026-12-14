@@ -295,6 +295,11 @@ AmazonCatalogApi *PaneStore::_catalogApi()
             st->value(SettingsTable::KEY_JP_SELLER_ID),
             st->value(SettingsTable::KEY_IMGBB_API_KEY),
             this);
+        m_catalogApi->setMiddleEastCredentials(
+            st->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+            st->value(SettingsTable::KEY_AE_SELLER_ID),
+            st->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN),
+            st->value(SettingsTable::KEY_SA_SELLER_ID));
         m_catalogApi->setImageHostConfig(st->imageHostConfig());
     } else {
         m_catalogApi->setImageHostConfig(SettingsTable::instance()->imageHostConfig());
@@ -2006,18 +2011,19 @@ void PaneStore::_onSortBySales()
 QList<QStringList> PaneStore::_salesRegions()
 {
     QList<QStringList> result;
-    const QList<QList<AmazonMarketplace::Region>> regionGroups = {
-        {AmazonMarketplace::Region::Europe, AmazonMarketplace::Region::MiddleEast},
-        {AmazonMarketplace::Region::NorthAmerica},
-        {AmazonMarketplace::Region::Japan},
+    const QStringList lwaOrder = {
+        QStringLiteral("EU"), QStringLiteral("AE"), QStringLiteral("SA"),
+        QStringLiteral("NA"), QStringLiteral("JP"),
     };
-    for (const auto &group : regionGroups) {
-        QStringList ids;
-        for (const auto region : group) {
-            for (const auto *mp : AmazonMarketplace::forRegion(region))
-                if (_catalogApi()->isConfiguredForMarketplace(mp->marketplaceId())) ids.append(mp->marketplaceId());
-        }
-        if (!ids.isEmpty()) result.append(ids);
+    QHash<QString, QStringList> grouped;
+    for (const auto &mp : AmazonMarketplace::all()) {
+        if (_catalogApi()->isConfiguredForMarketplace(mp.marketplaceId()))
+            grouped[AmazonCatalogApi::lwaRegionForMarketplace(mp.marketplaceId())].append(mp.marketplaceId());
+    }
+    for (const QString &key : lwaOrder) {
+        const QStringList ids = grouped.value(key);
+        if (!ids.isEmpty())
+            result.append(ids);
     }
     return result;
 }

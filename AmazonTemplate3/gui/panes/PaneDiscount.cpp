@@ -241,13 +241,21 @@ QCoro::Task<void> PaneDiscount::_onLoad()
 
     // --- Build APIs from settings ---
     const auto *st = SettingsTable::instance();
+    const QString regionRefreshKey =
+        region.homeMp == QLatin1String("A2VIGQ35RCS4UG") ? SettingsTable::KEY_AE_LWA_REFRESH_TOKEN :
+        region.homeMp == QLatin1String("A17E79C6D8DWNP") ? SettingsTable::KEY_SA_LWA_REFRESH_TOKEN :
+        region.isNa                                      ? SettingsTable::KEY_NA_LWA_REFRESH_TOKEN
+                                                         : SettingsTable::KEY_EU_LWA_REFRESH_TOKEN;
+    const QString regionSellerKey =
+        region.homeMp == QLatin1String("A2VIGQ35RCS4UG") ? SettingsTable::KEY_AE_SELLER_ID :
+        region.homeMp == QLatin1String("A17E79C6D8DWNP") ? SettingsTable::KEY_SA_SELLER_ID :
+        region.isNa                                      ? SettingsTable::KEY_NA_SELLER_ID
+                                                         : SettingsTable::KEY_EU_SELLER_ID;
     AmazonInventoryApi inventoryApi(
         st->value(SettingsTable::KEY_LWA_CLIENT_ID),
         st->value(SettingsTable::KEY_LWA_CLIENT_SECRET),
-        st->value(region.isNa ? SettingsTable::KEY_NA_LWA_REFRESH_TOKEN
-                              : SettingsTable::KEY_EU_LWA_REFRESH_TOKEN),
-        st->value(region.isNa ? SettingsTable::KEY_NA_SELLER_ID
-                              : SettingsTable::KEY_EU_SELLER_ID),
+        st->value(regionRefreshKey),
+        st->value(regionSellerKey),
         region.homeMp,
         this);
     AmazonPricingApi pricingApi(
@@ -258,6 +266,11 @@ QCoro::Task<void> PaneDiscount::_onLoad()
         st->value(SettingsTable::KEY_EU_SELLER_ID),
         st->value(SettingsTable::KEY_NA_SELLER_ID),
         this);
+    pricingApi.setMiddleEastCredentials(
+        st->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+        st->value(SettingsTable::KEY_AE_SELLER_ID),
+        st->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN),
+        st->value(SettingsTable::KEY_SA_SELLER_ID));
     AmazonDataCache sharedPriceCache(WorkingDirectoryManager::instance()->workingDir(),
         st->value(SettingsTable::KEY_EU_SELLER_ID) + "|" + st->value(SettingsTable::KEY_NA_SELLER_ID));
     pricingApi.setDataCache(&sharedPriceCache);
@@ -273,6 +286,11 @@ QCoro::Task<void> PaneDiscount::_onLoad()
         st->value(SettingsTable::KEY_JP_SELLER_ID),
         QString(),
         this);
+    catalogApi.setMiddleEastCredentials(
+        st->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+        st->value(SettingsTable::KEY_AE_SELLER_ID),
+        st->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN),
+        st->value(SettingsTable::KEY_SA_SELLER_ID));
 
     // --- Fetch aged inventory (defines the SKU universe) ---
     setStatus(tr("Fetching FBA inventory health report…"));
@@ -456,6 +474,11 @@ QCoro::Task<void> PaneDiscount::_onApply()
         st->value(SettingsTable::KEY_EU_SELLER_ID),
         st->value(SettingsTable::KEY_NA_SELLER_ID),
         this);
+    pricingApi.setMiddleEastCredentials(
+        st->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN),
+        st->value(SettingsTable::KEY_AE_SELLER_ID),
+        st->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN),
+        st->value(SettingsTable::KEY_SA_SELLER_ID));
     AmazonDataCache sharedPriceCache(WorkingDirectoryManager::instance()->workingDir(),
         st->value(SettingsTable::KEY_EU_SELLER_ID) + "|" + st->value(SettingsTable::KEY_NA_SELLER_ID));
     pricingApi.setDataCache(&sharedPriceCache);

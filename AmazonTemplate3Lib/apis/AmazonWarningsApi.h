@@ -31,6 +31,11 @@ public:
                                QObject* parent = nullptr);
     ~AmazonWarningsApi() override;
 
+    void setMiddleEastCredentials(const QString &lwaRefreshTokenAe,
+                                  const QString &sellerIdAe,
+                                  const QString &lwaRefreshTokenSa,
+                                  const QString &sellerIdSa);
+
     // Main entry point: enumerates FBA listings for the given marketplace, then
     // calls the Listings Items API on each one and appends to *out one
     // WarningRow per violation found.
@@ -141,14 +146,20 @@ private:
     QString m_lwaRefreshTokenEu;
     QString m_lwaRefreshTokenNa;
     QString m_lwaRefreshTokenJp;
+    QString m_lwaRefreshTokenAe;
+    QString m_lwaRefreshTokenSa;
     QString m_sellerIdEu;
     QString m_sellerIdNa;
     QString m_sellerIdJp;
+    QString m_sellerIdAe;
+    QString m_sellerIdSa;
 
-    // LWA access token cache — one entry per geographic region (EU / NA / JP)
+    // LWA access token cache — one entry per account region (EU / AE / SA / NA / JP)
     QString   m_accessTokenEu;   QDateTime m_accessTokenExpiryEu;
     QString   m_accessTokenNa;   QDateTime m_accessTokenExpiryNa;
     QString   m_accessTokenJp;   QDateTime m_accessTokenExpiryJp;
+    QString   m_accessTokenAe;   QDateTime m_accessTokenExpiryAe;
+    QString   m_accessTokenSa;   QDateTime m_accessTokenExpirySa;
 
     QNetworkAccessManager* m_nam = nullptr;
 

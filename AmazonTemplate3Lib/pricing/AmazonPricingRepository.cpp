@@ -110,31 +110,52 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
     };
     report("Loading cache", 0, 0, "Reading saved observations");
     auto makeCatalog = [&]() -> std::shared_ptr<AmazonCatalogApi> {
-        return m_catalogFactory
-                   ? m_catalogFactory()
-                   : std::make_shared<AmazonCatalogApi>(c.client, c.secret, c.tokenEu, c.tokenNa, QString(),
-                                                        c.sellerEu, c.sellerNa);
+        if (m_catalogFactory)
+            return m_catalogFactory();
+        auto api = std::make_shared<AmazonCatalogApi>(c.client, c.secret, c.tokenEu, c.tokenNa, QString(),
+                                                      c.sellerEu, c.sellerNa);
+        api->setMiddleEastCredentials(c.tokenAe, c.sellerAe, c.tokenSa, c.sellerSa);
+        return api;
     };
     auto makePricing = [&]() -> std::shared_ptr<AmazonPricingApi> {
-        return m_pricingFactory
-                   ? m_pricingFactory()
-                   : std::make_shared<AmazonPricingApi>(c.client, c.secret, c.tokenEu, c.tokenNa, c.sellerEu,
-                                                        c.sellerNa);
+        if (m_pricingFactory)
+            return m_pricingFactory();
+        auto api = std::make_shared<AmazonPricingApi>(c.client, c.secret, c.tokenEu, c.tokenNa, c.sellerEu,
+                                                      c.sellerNa);
+        api->setMiddleEastCredentials(c.tokenAe, c.sellerAe, c.tokenSa, c.sellerSa);
+        return api;
     };
     const qint64 now = QDateTime::currentSecsSinceEpoch();
     PricingFilterProxy filtering;
     filtering.setFilter(filter);
 
-    auto isEuAccount = [](const Pricing::Market &m) {
-        return m.continent == "Europe" || m.continent == "Middle East";
+    auto accountKey = [](const Pricing::Market &m) -> QString {
+        if (m.id == QLatin1String("A2VIGQ35RCS4UG"))
+            return QStringLiteral("AE");
+        if (m.id == QLatin1String("A17E79C6D8DWNP"))
+            return QStringLiteral("SA");
+        return m.continent == QLatin1String("Europe") ? QStringLiteral("EU") : QStringLiteral("NA");
+    };
+    auto isEuHost = [&](const Pricing::Market &m) {
+        const QString k = accountKey(m);
+        return k == QLatin1String("EU") || k == QLatin1String("AE") || k == QLatin1String("SA");
+    };
+    auto credsForMarket = [&](const Pricing::Market &m) -> QPair<QString, QString> {
+        const QString k = accountKey(m);
+        if (k == QLatin1String("AE"))
+            return {c.tokenAe, c.sellerAe};
+        if (k == QLatin1String("SA"))
+            return {c.tokenSa, c.sellerSa};
+        if (k == QLatin1String("EU"))
+            return {c.tokenEu, c.sellerEu};
+        return {c.tokenNa, c.sellerNa};
     };
     QList<Pricing::Market> enabled;
     bool completeCredentials = true;
     for (const auto &m : markets)
         if (m.enabled) {
-            const bool eu = isEuAccount(m);
-            if ((eu ? c.tokenEu.isEmpty() || c.sellerEu.isEmpty()
-                    : c.tokenNa.isEmpty() || c.sellerNa.isEmpty())) {
+            const auto [tok, sel] = credsForMarket(m);
+            if (tok.isEmpty() || sel.isEmpty()) {
                 completeCredentials = false;
                 log(QString("%1: missing seller credentials; disabled for this retrieval").arg(m.country));
                 continue;
@@ -173,12 +194,11 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
     auto clientFor = [&](const Pricing::Market &m) -> AmazonInventoryApi & {
         auto &client = inventoryClients[m.id];
         if (!client) {
-            const bool eu = isEuAccount(m);
+            const auto [tok, sel] = credsForMarket(m);
             client =
                 m_inventoryFactory
                     ? m_inventoryFactory(m)
-                    : std::make_shared<AmazonInventoryApi>(c.client, c.secret, eu ? c.tokenEu : c.tokenNa,
-                                                           eu ? c.sellerEu : c.sellerNa, m.id);
+                    : std::make_shared<AmazonInventoryApi>(c.client, c.secret, tok, sel, m.id);
             client->setReadCancellation(cancelled);
             client->setReadProgress(log);
         }
@@ -186,13 +206,13 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
     };
 
     // -----------------------------------------------------------------------
-    // Phase 1: Discover all SKUs (EU and NA regions concurrently; paced per region)
+    // Phase 1: Discover all SKUs (EU/MENA and NA regions concurrently; paced per region)
     // -----------------------------------------------------------------------
     int discoveryDone = 0;
     log("Discovering marketplace listings");
     QList<Pricing::Market> euDiscovery, naDiscovery;
     for (const auto &m : enabled)
-        (isEuAccount(m) ? euDiscovery : naDiscovery) << m;
+        (isEuHost(m) ? euDiscovery : naDiscovery) << m;
 
     auto runDiscoveryRegion = [&](QList<Pricing::Market> regionMarkets) -> QCoro::Task<void> {
         if (regionMarkets.isEmpty())
@@ -262,9 +282,12 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
     }
     candidates.sort();
 
-    QList<Pricing::Market> euOrdered, naOrdered;
+    QHash<QString, QList<Pricing::Market>> orderedByAccount;
+    const QStringList accountOrder = {
+        QStringLiteral("EU"), QStringLiteral("AE"), QStringLiteral("SA"), QStringLiteral("NA")
+    };
     for (const auto &m : ordered)
-        (isEuAccount(m) ? euOrdered : naOrdered) << m;
+        orderedByAccount[accountKey(m)] << m;
 
     auto isListingFresh = [now](const Pricing::Row &row, const QString &mpId) {
         const auto it = row.listings.constFind(mpId);
@@ -272,47 +295,49 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
                (now - it->fetched) < 3600;
     };
 
-    QStringList euMissingSkus, naMissingSkus;
+    QHash<QString, QStringList> missingSkusByAccount;
     QSet<QString> alreadyCompleteSkus;
     for (const QString &sku : candidates) {
         const auto &row = rows[sku];
-        bool needEu = false;
-        for (const auto &m : euOrdered) {
-            if (!m.enabled && m.country != "FR" && !row.titleFr.isEmpty())
+        bool anyNeeded = false;
+        for (const QString &acct : accountOrder) {
+            const auto &acctMarkets = orderedByAccount.value(acct);
+            if (acctMarkets.isEmpty())
                 continue;
-            if (!isListingFresh(row, m.id)) {
-                needEu = true;
-                break;
+            bool needAcct = false;
+            for (const auto &m : acctMarkets) {
+                if (!m.enabled && m.country != "FR" && !row.titleFr.isEmpty())
+                    continue;
+                if (!isListingFresh(row, m.id)) {
+                    needAcct = true;
+                    break;
+                }
+            }
+            if (needAcct) {
+                missingSkusByAccount[acct] << sku;
+                anyNeeded = true;
             }
         }
-        bool needNa = false;
-        for (const auto &m : naOrdered) {
-            if (!isListingFresh(row, m.id)) {
-                needNa = true;
-                break;
-            }
-        }
-        if (needEu)
-            euMissingSkus << sku;
-        if (needNa)
-            naMissingSkus << sku;
-        if (!needEu && !needNa)
+        if (!anyNeeded)
             alreadyCompleteSkus.insert(sku);
     }
 
-    log(QString("Reading listing prices and metadata for %1 candidate SKUs (%2 cached; fetching %3 EU, %4 NA in 20-SKU batches)")
+    log(QString("Reading listing prices and metadata for %1 candidate SKUs (%2 cached; fetching %3 EU, %4 AE, %5 SA, %6 NA in 20-SKU batches)")
             .arg(candidates.size())
             .arg(alreadyCompleteSkus.size())
-            .arg(euMissingSkus.size())
-            .arg(naMissingSkus.size()));
+            .arg(missingSkusByAccount.value(QStringLiteral("EU")).size())
+            .arg(missingSkusByAccount.value(QStringLiteral("AE")).size())
+            .arg(missingSkusByAccount.value(QStringLiteral("SA")).size())
+            .arg(missingSkusByAccount.value(QStringLiteral("NA")).size()));
 
     for (const QString &sku : candidates) {
         if (alreadyCompleteSkus.contains(sku))
             onRow(rows[sku]);
     }
 
-    const int totalListingBatches =
-        (euMissingSkus.size() + 19) / 20 + (naMissingSkus.size() + 19) / 20;
+    int totalListingBatches = 0;
+    for (const QString &acct : accountOrder)
+        totalListingBatches += (missingSkusByAccount.value(acct).size() + 19) / 20;
     int listingBatchesDone = 0;
 
     auto fetchRegionListings = [&](QString regionLabel, QList<Pricing::Market> regionMarkets,
@@ -378,10 +403,11 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
 
     {
         std::vector<QCoro::Task<void>> listingTasks;
-        if (!euMissingSkus.isEmpty())
-            listingTasks.push_back(fetchRegionListings(QStringLiteral("EU"), euOrdered, euMissingSkus));
-        if (!naMissingSkus.isEmpty())
-            listingTasks.push_back(fetchRegionListings(QStringLiteral("NA"), naOrdered, naMissingSkus));
+        for (const QString &acct : accountOrder) {
+            const QStringList skus = missingSkusByAccount.value(acct);
+            if (!skus.isEmpty())
+                listingTasks.push_back(fetchRegionListings(acct, orderedByAccount.value(acct), skus));
+        }
         co_await AmazonRead::runAll(std::move(listingTasks));
     }
     if (*cancelled)
@@ -420,7 +446,7 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
 
     QStringList euPools, naPools;
     for (auto it = pools.cbegin(); it != pools.cend(); ++it)
-        (isEuAccount(it.value()) ? euPools : naPools) << it.key();
+        (isEuHost(it.value()) ? euPools : naPools) << it.key();
 
     auto runInventoryPools = [&](QStringList poolKeys) -> QCoro::Task<void> {
         for (const QString &poolKey : poolKeys) {
@@ -462,7 +488,7 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
                     quantities[poolKey][r.sku] = r.available;
                     QString error;
                     if (!m_cache.write("inventory", AmazonDataCache::listingKey(poolKey, r.sku),
-                                       {{"available", r.available}, {"asin", r.asin}},
+                                       {{"available", r.available}, {"inbound", r.inbound}, {"asin", r.asin}},
                                        QDateTime::currentSecsSinceEpoch(), &error))
                         log(error);
                 }
@@ -501,10 +527,14 @@ QCoro::Task<void> AmazonPricingRepository::retrieve(QList<Pricing::Market> marke
     QHash<QString, QHash<QString, int>> salesByMpSku;
     QSet<QString> mpCompleteFromReport;
 
-    // Group Europe and Middle East under one EU-account sales report key so they
-    // share a single 3×30-day bulk orders report pass against the EU SP-API quota.
+    // Each Seller Central account (EU, AE, SA, NA) runs its own bulk orders report pass.
     auto salesRegionKey = [&](const Pricing::Market &m) {
-        return isEuAccount(m) ? QStringLiteral("Europe") : m.continent;
+        const QString k = accountKey(m);
+        if (k == QLatin1String("EU"))
+            return QStringLiteral("Europe");
+        if (k == QLatin1String("NA"))
+            return QStringLiteral("North America");
+        return k; // "AE" or "SA"
     };
 
     QHash<QString, QList<Pricing::Market>> regionEnabled;
@@ -895,6 +925,8 @@ QCoro::Task<void> AmazonPricingRepository::update(QList<Update> updates, std::sh
     auto prices = m_pricingFactory ? m_pricingFactory()
                                    : std::make_shared<AmazonPricingApi>(c.client, c.secret, c.tokenEu,
                                                                         c.tokenNa, c.sellerEu, c.sellerNa);
+    if (!m_pricingFactory)
+        prices->setMiddleEastCredentials(c.tokenAe, c.sellerAe, c.tokenSa, c.sellerSa);
     int submitted = 0, skipped = 0, failed = 0, processed = 0;
     for (const auto &u : updates) {
         if (*cancelled)

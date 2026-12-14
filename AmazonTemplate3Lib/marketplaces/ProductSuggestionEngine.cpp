@@ -713,12 +713,17 @@ QCoro::Task<void> ProductSuggestionEngine::fetchMonthlySales30d(
     const QString tokenEu      = lookupCredential(settings, QStringLiteral("AmazonApi/eu/lwaRefreshToken"));
     const QString tokenNa      = lookupCredential(settings, QStringLiteral("AmazonApi/na/lwaRefreshToken"));
     const QString tokenJp      = lookupCredential(settings, QStringLiteral("AmazonApi/jp/lwaRefreshToken"));
+    const QString tokenAe      = lookupCredential(settings, QStringLiteral("AmazonApi/ae/lwaRefreshToken"));
+    const QString tokenSa      = lookupCredential(settings, QStringLiteral("AmazonApi/sa/lwaRefreshToken"));
     const QString sellerEu     = settings->value(QStringLiteral("AmazonApi/eu/sellerId")).toString();
     const QString sellerNa     = settings->value(QStringLiteral("AmazonApi/na/sellerId")).toString();
     const QString sellerJp     = settings->value(QStringLiteral("AmazonApi/jp/sellerId")).toString();
+    const QString sellerAe     = settings->value(QStringLiteral("AmazonApi/ae/sellerId")).toString();
+    const QString sellerSa     = settings->value(QStringLiteral("AmazonApi/sa/sellerId")).toString();
 
     AmazonCatalogApi catalogApi(clientId, clientSecret, tokenEu, tokenNa, tokenJp,
                                 sellerEu, sellerNa, sellerJp);
+    catalogApi.setMiddleEastCredentials(tokenAe, sellerAe, tokenSa, sellerSa);
 
     QStringList euMpIds;
     for (const AmazonMarketplace *mp : AmazonMarketplace::forRegion(AmazonMarketplace::Region::Europe)) {

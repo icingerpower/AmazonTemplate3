@@ -39,8 +39,10 @@ private:
 
 QList<AbstractSalesChannel *> AmazonSalesChannelFactory::createSalesChannels(QSettings *settings) const
 {
-    const auto secret = [settings](const QString &key) {
-        return CredentialManager::lookup(QStringLiteral("AmazonTemplate3"), key,
+    const auto secret = [this, settings](const QString &key) {
+        if (m_credentialApp.isEmpty())
+            return settings->value(key).toString();
+        return CredentialManager::lookup(m_credentialApp, key,
                                          settings->value(key).toString());
     };
     const auto client = secret(QStringLiteral("AmazonApi/lwaClientId"));
@@ -48,20 +50,23 @@ QList<AbstractSalesChannel *> AmazonSalesChannelFactory::createSalesChannels(QSe
     QList<AbstractSalesChannel *> channels;
     if (client.isEmpty() || clientSecret.isEmpty())
         return channels;
-    for (const QString &region : {QStringLiteral("eu"), QStringLiteral("na"), QStringLiteral("jp")}) {
+    for (const QString &region : {QStringLiteral("eu"), QStringLiteral("ae"), QStringLiteral("sa"),
+                                  QStringLiteral("na"), QStringLiteral("jp")}) {
         const QString prefix = "AmazonApi/" + region + '/';
         const auto token = secret(prefix + "lwaRefreshToken");
         if (token.isEmpty())
             continue;
         const auto seller = settings->value(prefix + "sellerId").toString();
-        const QList<AmazonMarketplace::Region> marketRegions = region == "eu"
-            ? QList<AmazonMarketplace::Region>{AmazonMarketplace::Region::Europe, AmazonMarketplace::Region::MiddleEast}
-            : region == "na"
-                ? QList<AmazonMarketplace::Region>{AmazonMarketplace::Region::NorthAmerica}
-                : QList<AmazonMarketplace::Region>{AmazonMarketplace::Region::Japan};
-        for (const auto marketRegion : marketRegions)
-            for (const auto *market : AmazonMarketplace::forRegion(marketRegion))
+        if (region == QLatin1String("ae") || region == QLatin1String("sa")) {
+            if (const auto *market = AmazonMarketplace::forCountryCode(region.toUpper()))
                 channels.append(new AmazonSalesChannel(*market, client, clientSecret, token, seller));
+            continue;
+        }
+        const auto marketRegion = region == QLatin1String("eu") ? AmazonMarketplace::Region::Europe
+                                : region == QLatin1String("na") ? AmazonMarketplace::Region::NorthAmerica
+                                                                : AmazonMarketplace::Region::Japan;
+        for (const auto *market : AmazonMarketplace::forRegion(marketRegion))
+            channels.append(new AmazonSalesChannel(*market, client, clientSecret, token, seller));
     }
     return channels;
 }

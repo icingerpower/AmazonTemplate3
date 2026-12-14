@@ -19,6 +19,28 @@
        <string>Amazon</string>
       </attribute>
       <layout class="QVBoxLayout" name="verticalLayoutAmazon">
+       <property name="leftMargin">
+        <number>0</number>
+       </property>
+       <property name="topMargin">
+        <number>0</number>
+       </property>
+       <property name="rightMargin">
+        <number>0</number>
+       </property>
+       <property name="bottomMargin">
+        <number>0</number>
+       </property>
+       <item>
+        <widget class="QScrollArea" name="scrollAreaAmazon">
+         <property name="frameShape">
+          <enum>QFrame::Shape::NoFrame</enum>
+         </property>
+         <property name="widgetResizable">
+          <bool>true</bool>
+         </property>
+         <widget class="QWidget" name="scrollAreaAmazonContents">
+          <layout class="QVBoxLayout" name="verticalLayoutAmazonScroll">
        <item>
         <widget class="QGroupBox" name="groupBoxLwa">
          <property name="title">
@@ -249,6 +271,118 @@
             </layout>
            </widget>
           </item>
+          <item>
+           <widget class="QGroupBox" name="groupBoxAe">
+            <property name="title">
+             <string>United Arab Emirates (AE)</string>
+            </property>
+            <layout class="QFormLayout" name="formLayoutAe">
+             <item row="0" column="0" colspan="2">
+              <widget class="QLabel" name="labelAeUrl">
+               <property name="text">
+                <string>&lt;a href=&quot;https://sellercentral.amazon.ae/sw/AccountInfo/MerchantToken/step/MerchantToken&quot;&gt;https://sellercentral.amazon.ae/sw/AccountInfo/MerchantToken/step/MerchantToken&lt;/a&gt;</string>
+               </property>
+               <property name="textFormat">
+                <enum>Qt::TextFormat::RichText</enum>
+               </property>
+               <property name="openExternalLinks">
+                <bool>true</bool>
+               </property>
+               <property name="textInteractionFlags">
+                <set>Qt::TextInteractionFlag::TextBrowserInteraction</set>
+               </property>
+              </widget>
+             </item>
+             <item row="1" column="0">
+              <widget class="QLabel" name="labelAeLwaRefreshToken">
+               <property name="text">
+                <string>Refresh Token</string>
+               </property>
+              </widget>
+             </item>
+             <item row="1" column="1">
+              <widget class="QLineEdit" name="lineEditAeLwaRefreshToken">
+               <property name="echoMode">
+                <enum>QLineEdit::EchoMode::Password</enum>
+               </property>
+               <property name="placeholderText">
+                <string>Atzr|...</string>
+               </property>
+              </widget>
+             </item>
+             <item row="2" column="0">
+              <widget class="QLabel" name="labelAeSellerId">
+               <property name="text">
+                <string>Seller ID</string>
+               </property>
+              </widget>
+             </item>
+             <item row="2" column="1">
+              <widget class="QLineEdit" name="lineEditAeSellerId">
+               <property name="placeholderText">
+                <string>A2VIGQ35RCS4UG</string>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
+          <item>
+           <widget class="QGroupBox" name="groupBoxSa">
+            <property name="title">
+             <string>Saudi Arabia (SA)</string>
+            </property>
+            <layout class="QFormLayout" name="formLayoutSa">
+             <item row="0" column="0" colspan="2">
+              <widget class="QLabel" name="labelSaUrl">
+               <property name="text">
+                <string>&lt;a href=&quot;https://sellercentral.amazon.sa/sw/AccountInfo/MerchantToken/step/MerchantToken&quot;&gt;https://sellercentral.amazon.sa/sw/AccountInfo/MerchantToken/step/MerchantToken&lt;/a&gt;</string>
+               </property>
+               <property name="textFormat">
+                <enum>Qt::TextFormat::RichText</enum>
+               </property>
+               <property name="openExternalLinks">
+                <bool>true</bool>
+               </property>
+               <property name="textInteractionFlags">
+                <set>Qt::TextInteractionFlag::TextBrowserInteraction</set>
+               </property>
+              </widget>
+             </item>
+             <item row="1" column="0">
+              <widget class="QLabel" name="labelSaLwaRefreshToken">
+               <property name="text">
+                <string>Refresh Token</string>
+               </property>
+              </widget>
+             </item>
+             <item row="1" column="1">
+              <widget class="QLineEdit" name="lineEditSaLwaRefreshToken">
+               <property name="echoMode">
+                <enum>QLineEdit::EchoMode::Password</enum>
+               </property>
+               <property name="placeholderText">
+                <string>Atzr|...</string>
+               </property>
+              </widget>
+             </item>
+             <item row="2" column="0">
+              <widget class="QLabel" name="labelSaSellerId">
+               <property name="text">
+                <string>Seller ID</string>
+               </property>
+              </widget>
+             </item>
+             <item row="2" column="1">
+              <widget class="QLineEdit" name="lineEditSaSellerId">
+               <property name="placeholderText">
+                <string>A17E79C6D8DWNP</string>
+               </property>
+              </widget>
+             </item>
+            </layout>
+           </widget>
+          </item>
          </layout>
         </widget>
        </item>
@@ -264,6 +398,10 @@
           </size>
          </property>
         </spacer>
+       </item>
+          </layout>
+         </widget>
+        </widget>
        </item>
       </layout>
      </widget>

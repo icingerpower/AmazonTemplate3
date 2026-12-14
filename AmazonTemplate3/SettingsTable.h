@@ -20,10 +20,14 @@ public:
     static const QString KEY_EU_LWA_REFRESH_TOKEN;
     static const QString KEY_NA_LWA_REFRESH_TOKEN;
     static const QString KEY_JP_LWA_REFRESH_TOKEN;
+    static const QString KEY_AE_LWA_REFRESH_TOKEN;
+    static const QString KEY_SA_LWA_REFRESH_TOKEN;
 
     static const QString KEY_EU_SELLER_ID;
     static const QString KEY_NA_SELLER_ID;
     static const QString KEY_JP_SELLER_ID;
+    static const QString KEY_AE_SELLER_ID;
+    static const QString KEY_SA_SELLER_ID;
 
     static const QString KEY_IMGBB_API_KEY;
     static const QString KEY_IMAGE_HOST_PROVIDER;

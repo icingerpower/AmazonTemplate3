@@ -118,9 +118,26 @@ QString AmazonCatalogApi::lwaRegionForMarketplace(const QString& marketplaceId)
     static const QStringList jpIds = {
         "A1VC38T7YXB528", "A39IBJ37TRP1C6", "A19VAU5U5O7RUS"
     };
+    if (marketplaceId == QLatin1String("A2VIGQ35RCS4UG")) return QStringLiteral("AE");
+    if (marketplaceId == QLatin1String("A17E79C6D8DWNP")) return QStringLiteral("SA");
     if (naIds.contains(marketplaceId)) return QStringLiteral("NA");
     if (jpIds.contains(marketplaceId)) return QStringLiteral("JP");
     return QStringLiteral("EU"); // all European marketplaces + default
+}
+
+void AmazonCatalogApi::setMiddleEastCredentials(const QString &lwaRefreshTokenAe,
+                                                const QString &sellerIdAe,
+                                                const QString &lwaRefreshTokenSa,
+                                                const QString &sellerIdSa)
+{
+    m_lwaRefreshTokenAe = lwaRefreshTokenAe;
+    m_sellerIdAe        = sellerIdAe;
+    m_lwaRefreshTokenSa = lwaRefreshTokenSa;
+    m_sellerIdSa        = sellerIdSa;
+    m_accessTokenAe.clear();
+    m_accessTokenExpiryAe = QDateTime();
+    m_accessTokenSa.clear();
+    m_accessTokenExpirySa = QDateTime();
 }
 
 // ---------------------------------------------------------------------------
@@ -200,9 +217,20 @@ QCoro::Task<void> AmazonCatalogApi::_getAccessToken(QString lwaRegion, QString* 
     // (raw pointers are trivially destructible — safe across co_await with GCC 13)
     const bool isNa = (lwaRegion == "NA");
     const bool isJp = (lwaRegion == "JP");
-    QString*   const pToken   = isNa ? &m_accessTokenNa   : (isJp ? &m_accessTokenJp   : &m_accessTokenEu);
-    QDateTime* const pExpiry  = isNa ? &m_accessTokenExpiryNa : (isJp ? &m_accessTokenExpiryJp : &m_accessTokenExpiryEu);
-    const QString* const pRefresh = isNa ? &m_lwaRefreshTokenNa : (isJp ? &m_lwaRefreshTokenJp : &m_lwaRefreshTokenEu);
+    const bool isAe = (lwaRegion == "AE");
+    const bool isSa = (lwaRegion == "SA");
+    QString*   const pToken   = isNa ? &m_accessTokenNa
+                              : isJp ? &m_accessTokenJp
+                              : isAe ? &m_accessTokenAe
+                              : isSa ? &m_accessTokenSa : &m_accessTokenEu;
+    QDateTime* const pExpiry  = isNa ? &m_accessTokenExpiryNa
+                              : isJp ? &m_accessTokenExpiryJp
+                              : isAe ? &m_accessTokenExpiryAe
+                              : isSa ? &m_accessTokenExpirySa : &m_accessTokenExpiryEu;
+    const QString* const pRefresh = isNa ? &m_lwaRefreshTokenNa
+                                  : isJp ? &m_lwaRefreshTokenJp
+                                  : isAe ? &m_lwaRefreshTokenAe
+                                  : isSa ? &m_lwaRefreshTokenSa : &m_lwaRefreshTokenEu;
 
     if (!pToken->isEmpty() && pExpiry->isValid()
         && QDateTime::currentDateTimeUtc() < *pExpiry) {
@@ -336,10 +364,7 @@ QCoro::Task<void> AmazonCatalogApi::_doGet(const QString& marketplaceId,
     query.addQueryItem("marketplaceIds", marketplaceId);
     query.addQueryItem("includedData", includedData.join(","));
     {
-        const QString lwaReg = lwaRegionForMarketplace(marketplaceId);
-        const bool isNa = (lwaReg == "NA");
-        const bool isJp = (lwaReg == "JP");
-        const QString& sel = isNa ? m_sellerIdNa : (isJp ? m_sellerIdJp : m_sellerIdEu);
+        const QString sel = sellerIdForMarketplace(marketplaceId);
         if (!sel.isEmpty())
             query.addQueryItem("sellerId", sel);
     }
@@ -452,10 +477,7 @@ AmazonCatalogApi::_doSearchFallback(QString marketplaceId,
     query.addQueryItem("marketplaceIds", marketplaceId);
     query.addQueryItem("includedData",   includedData.join(","));
     {
-        const QString lwaReg = lwaRegionForMarketplace(marketplaceId);
-        const bool isNa = (lwaReg == "NA");
-        const bool isJp = (lwaReg == "JP");
-        const QString& sel = isNa ? m_sellerIdNa : (isJp ? m_sellerIdJp : m_sellerIdEu);
+        const QString sel = sellerIdForMarketplace(marketplaceId);
         if (!sel.isEmpty())
             query.addQueryItem("sellerId", sel);
     }
@@ -1105,6 +1127,8 @@ QString AmazonCatalogApi::sellerIdForMarketplace(const QString& marketplaceId) c
     const QString region = lwaRegionForMarketplace(marketplaceId);
     if (region == "NA") return m_sellerIdNa;
     if (region == "JP") return m_sellerIdJp;
+    if (region == "AE") return m_sellerIdAe;
+    if (region == "SA") return m_sellerIdSa;
     return m_sellerIdEu;
 }
 
@@ -1112,7 +1136,9 @@ bool AmazonCatalogApi::isConfiguredForMarketplace(const QString& marketplaceId) 
 {
     const QString region = lwaRegionForMarketplace(marketplaceId);
     const QString &refreshToken = region == "NA" ? m_lwaRefreshTokenNa
-                                : region == "JP" ? m_lwaRefreshTokenJp : m_lwaRefreshTokenEu;
+                                : region == "JP" ? m_lwaRefreshTokenJp
+                                : region == "AE" ? m_lwaRefreshTokenAe
+                                : region == "SA" ? m_lwaRefreshTokenSa : m_lwaRefreshTokenEu;
     return !m_lwaClientId.isEmpty() && !m_lwaClientSecret.isEmpty()
         && !refreshToken.isEmpty() && !sellerIdForMarketplace(marketplaceId).isEmpty();
 }
@@ -1956,9 +1982,7 @@ QCoro::Task<void> AmazonCatalogApi::_fetchPtSchema(QString marketplaceId,
     if (!locale.isEmpty()) {
         q.addQueryItem(QStringLiteral("locale"), locale);
     }
-    const QString &sel = (lwaReg == QLatin1String("NA")) ? m_sellerIdNa
-                       : (lwaReg == QLatin1String("JP")) ? m_sellerIdJp
-                                                         : m_sellerIdEu;
+    const QString sel = sellerIdForMarketplace(marketplaceId);
     if (!sel.isEmpty()) {
         q.addQueryItem(QStringLiteral("sellerId"), sel);
     }

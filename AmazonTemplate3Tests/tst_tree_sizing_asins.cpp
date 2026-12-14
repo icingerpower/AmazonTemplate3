@@ -819,6 +819,7 @@ void Test_Tree_Sizing_Asins::test_middle_east_marketplaces_probed_independently(
     QDir workDir(local.path());
 
     AmazonCatalogApi api("clientId", "clientSecret", "euRefresh", "naRefresh", "jpRefresh");
+    api.setMiddleEastCredentials("aeRefresh", "aeSeller", "saRefresh", "saSeller");
     QSet<QString> probedMps;
     api.setMockForTests([&probedMps](const QString &path, const QMap<QString, QString> &qp) -> QByteArray {
         const QString mp = qp.value(QStringLiteral("marketplaceIds"));

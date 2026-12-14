@@ -1,4 +1,5 @@
 #include "gui/panes/PaneStore.h"
+#include "SettingsTable.h"
 #include "TableStoreAsin.h"
 #include "TreeBrandCategories.h"
 #include "TreeDeletedProducts.h"
@@ -405,7 +406,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(pane.isEnabled(), 10000);
         QCOMPARE(network->salesReports.size(), 27); // 13 EU + 13 NA + failed JP
         QVERIFY(!pane.m_sales.total({tennis.asin}).complete);
-        const int expectedPartial = 13 * (12 + 2 + 10 + 2); // EU10 + AE + SA + NA(US1,MX1,CA10), plus second size2
+        const int expectedPartial = 13 * (10 + 2 + 10 + 2); // EU10 + NA(US1,MX1,CA10), plus second size2 (AE/SA not configured here)
         QCOMPARE(pane.m_storeModel->rows().first().salesYear, expectedPartial);
         QVERIFY(!pane.m_storeModel->rows().first().salesComplete);
         QVERIFY(pane.m_storeModel->data(pane.m_storeModel->index(0, TableStoreAsin::ColSalesYear)).toString().endsWith('*'));
@@ -415,7 +416,7 @@ private slots:
         QCOMPARE(network->salesReports.size(), 40); // Only the 13 missing JP slices retried
         QCOMPARE(pane.m_storeModel->rows().first().salesYear, expectedPartial + 13);
         QVERIFY(pane.m_storeModel->rows().first().salesComplete);
-        QCOMPARE(pane.m_sales.total({tennis.asin, tennis.asin}).units, 13 * 25);
+        QCOMPARE(pane.m_sales.total({tennis.asin, tennis.asin}).units, 13 * 23);
         pane._onSortBySales();
         QCOMPARE(network->salesReports.size(), 40); // fresh cache, no requests
         roundTrip(pane);
@@ -424,7 +425,7 @@ private slots:
         StoreSales reloaded;
         reloaded.load(QDir(m_dir->path()), pane._salesScope());
         QVERIFY(reloaded.total({tennis.asin}).complete);
-        QCOMPARE(reloaded.total({tennis.asin}).units, 13 * 25);
+        QCOMPARE(reloaded.total({tennis.asin}).units, 13 * 23);
         reloaded.load(QDir(m_dir->path()), "different-account");
         QCOMPARE(reloaded.total({tennis.asin}).units, -1);
         for (const auto &request : network->salesReports) {
@@ -1964,7 +1965,7 @@ private slots:
         QCOMPARE(ae->marketplaceId(), QStringLiteral("A2VIGQ35RCS4UG"));
         QCOMPARE(ae->salesChannelName(), QStringLiteral("Amazon.ae"));
         QCOMPARE(ae->region(), AmazonMarketplace::Region::MiddleEast);
-        QCOMPARE(ae->lwaRegionKey(), QStringLiteral("eu"));
+        QCOMPARE(ae->lwaRegionKey(), QStringLiteral("ae"));
         QCOMPARE(ae->endpoint(), QStringLiteral("sellingpartnerapi-eu.amazon.com"));
         QCOMPARE(ae->languageCode(), QStringLiteral("EN"));
         QVERIFY(!ae->sharesMainlandEuFbaPool());
@@ -1972,7 +1973,7 @@ private slots:
         QCOMPARE(sa->marketplaceId(), QStringLiteral("A17E79C6D8DWNP"));
         QCOMPARE(sa->salesChannelName(), QStringLiteral("Amazon.sa"));
         QCOMPARE(sa->region(), AmazonMarketplace::Region::MiddleEast);
-        QCOMPARE(sa->lwaRegionKey(), QStringLiteral("eu"));
+        QCOMPARE(sa->lwaRegionKey(), QStringLiteral("sa"));
         QCOMPARE(sa->endpoint(), QStringLiteral("sellingpartnerapi-eu.amazon.com"));
         QCOMPARE(sa->languageCode(), QStringLiteral("AR"));
         QVERIFY(!sa->sharesMainlandEuFbaPool());
@@ -1985,6 +1986,43 @@ private slots:
             QVERIFY(eu->countryCode() != QLatin1String("AE"));
             QVERIFY(eu->countryCode() != QLatin1String("SA"));
         }
+
+        // SettingsTable stores AE and SA refresh tokens in the OS keyring, seller IDs in plain settings.
+        QVERIFY(SettingsTable::isSensitiveKey(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN));
+        QVERIFY(SettingsTable::isSensitiveKey(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN));
+        QVERIFY(!SettingsTable::isSensitiveKey(SettingsTable::KEY_AE_SELLER_ID));
+        QVERIFY(!SettingsTable::isSensitiveKey(SettingsTable::KEY_SA_SELLER_ID));
+
+        // AE and SA have independent SP-API LWA accounts separate from EU.
+        QCOMPARE(AmazonCatalogApi::lwaRegionForMarketplace(ae->marketplaceId()), QStringLiteral("AE"));
+        QCOMPARE(AmazonCatalogApi::lwaRegionForMarketplace(sa->marketplaceId()), QStringLiteral("SA"));
+        QCOMPARE(AmazonCatalogApi::lwaRegionForMarketplace(fr->marketplaceId()), QStringLiteral("EU"));
+
+        AmazonCatalogApi api("client", "secret", "eu-tok", {}, {}, "eu-sel", {});
+        QVERIFY(api.isConfiguredForMarketplace(fr->marketplaceId()));
+        QVERIFY(!api.isConfiguredForMarketplace(ae->marketplaceId()));
+        QVERIFY(!api.isConfiguredForMarketplace(sa->marketplaceId()));
+        QVERIFY(api.sellerIdForMarketplace(ae->marketplaceId()).isEmpty());
+        QVERIFY(api.sellerIdForMarketplace(sa->marketplaceId()).isEmpty());
+
+        api.setMiddleEastCredentials("ae-tok", "ae-sel", "sa-tok", "sa-sel");
+        QVERIFY(api.isConfiguredForMarketplace(ae->marketplaceId()));
+        QVERIFY(api.isConfiguredForMarketplace(sa->marketplaceId()));
+        QCOMPARE(api.sellerIdForMarketplace(ae->marketplaceId()), QStringLiteral("ae-sel"));
+        QCOMPARE(api.sellerIdForMarketplace(sa->marketplaceId()), QStringLiteral("sa-sel"));
+
+        // PaneStore::_salesRegions() isolates EU, AE, and SA into distinct LWA groups when configured.
+        PaneStore pane;
+        delete pane.m_catalogApi;
+        pane.m_catalogApi = new AmazonCatalogApi("client", "secret", "eu-tok", {}, {}, "eu-sel", {}, {}, {}, &pane);
+        pane.m_catalogApi->setMiddleEastCredentials("ae-tok", "ae-sel", "sa-tok", "sa-sel");
+        const QList<QStringList> regions = pane._salesRegions();
+        QCOMPARE(regions.size(), 3);
+        QVERIFY(regions[0].contains(fr->marketplaceId()));
+        QVERIFY(!regions[0].contains(ae->marketplaceId()));
+        QVERIFY(!regions[0].contains(sa->marketplaceId()));
+        QCOMPARE(regions[1], QStringList{ae->marketplaceId()});
+        QCOMPARE(regions[2], QStringList{sa->marketplaceId()});
     }
 };
 

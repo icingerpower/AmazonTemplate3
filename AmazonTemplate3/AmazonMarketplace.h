@@ -29,12 +29,13 @@ public:
     QString endpoint()      const { return m_endpoint; }
     // AWS signing region (e.g. "eu-west-1")
     QString awsRegion()     const { return m_awsRegion; }
-    // LWA account credential group ("eu", "na", "jp"): Middle East (AE, SA)
-    // operates directly under the unified European Merchant Token / LWA token.
+    // LWA account credential group ("eu", "ae", "sa", "na", "jp"):
+    // UAE (AE) and Saudi Arabia (SA) use the EU SP-API host but have separate
+    // Seller Central Merchant Tokens and LWA refresh tokens.
     QString lwaRegionKey()  const {
         switch (m_region) {
-        case Region::Europe:
-        case Region::MiddleEast:   return QStringLiteral("eu");
+        case Region::Europe:       return QStringLiteral("eu");
+        case Region::MiddleEast:   return m_countryCode.toLower();
         case Region::NorthAmerica: return QStringLiteral("na");
         case Region::Japan:        return QStringLiteral("jp");
         }

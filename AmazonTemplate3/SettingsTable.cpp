@@ -16,9 +16,13 @@ const QString SettingsTable::KEY_LWA_CLIENT_SECRET    = "AmazonApi/lwaClientSecr
 const QString SettingsTable::KEY_EU_LWA_REFRESH_TOKEN = "AmazonApi/eu/lwaRefreshToken";
 const QString SettingsTable::KEY_NA_LWA_REFRESH_TOKEN = "AmazonApi/na/lwaRefreshToken";
 const QString SettingsTable::KEY_JP_LWA_REFRESH_TOKEN = "AmazonApi/jp/lwaRefreshToken";
+const QString SettingsTable::KEY_AE_LWA_REFRESH_TOKEN = "AmazonApi/ae/lwaRefreshToken";
+const QString SettingsTable::KEY_SA_LWA_REFRESH_TOKEN = "AmazonApi/sa/lwaRefreshToken";
 const QString SettingsTable::KEY_EU_SELLER_ID         = "AmazonApi/eu/sellerId";
 const QString SettingsTable::KEY_NA_SELLER_ID         = "AmazonApi/na/sellerId";
 const QString SettingsTable::KEY_JP_SELLER_ID         = "AmazonApi/jp/sellerId";
+const QString SettingsTable::KEY_AE_SELLER_ID         = "AmazonApi/ae/sellerId";
+const QString SettingsTable::KEY_SA_SELLER_ID         = "AmazonApi/sa/sellerId";
 const QString SettingsTable::KEY_IMGBB_API_KEY            = "Imgbb/apiKey";
 const QString SettingsTable::KEY_IMAGE_HOST_PROVIDER      = "ImageHost/provider";
 const QString SettingsTable::KEY_IMAGE_HOST_FTP_HOST      = "ImageHost/ftpHost";
@@ -40,9 +44,13 @@ const QList<SettingsTable::Entry> SettingsTable::ENTRIES = {
     {"EU LWA Refresh Token",     KEY_EU_LWA_REFRESH_TOKEN,     true},
     {"NA LWA Refresh Token",     KEY_NA_LWA_REFRESH_TOKEN,     true},
     {"JP LWA Refresh Token",     KEY_JP_LWA_REFRESH_TOKEN,     true},
-    {"Europe – Seller ID",    KEY_EU_SELLER_ID,          false},
-    {"N. America – Seller ID",KEY_NA_SELLER_ID,          false},
-    {"Japan – Seller ID",     KEY_JP_SELLER_ID,          false},
+    {"AE LWA Refresh Token",     KEY_AE_LWA_REFRESH_TOKEN,     true},
+    {"SA LWA Refresh Token",     KEY_SA_LWA_REFRESH_TOKEN,     true},
+    {"Europe – Seller ID",       KEY_EU_SELLER_ID,             false},
+    {"N. America – Seller ID",   KEY_NA_SELLER_ID,             false},
+    {"Japan – Seller ID",        KEY_JP_SELLER_ID,             false},
+    {"UAE – Seller ID",          KEY_AE_SELLER_ID,             false},
+    {"Saudi Arabia – Seller ID", KEY_SA_SELLER_ID,             false},
     {"ImgBB API Key",              KEY_IMGBB_API_KEY,             true},
     {"Image Host Provider",        KEY_IMAGE_HOST_PROVIDER,       false},
     {"Image Host FTP Host",        KEY_IMAGE_HOST_FTP_HOST,       false},

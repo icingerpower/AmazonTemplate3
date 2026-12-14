@@ -470,7 +470,7 @@ private slots:
         QVERIFY(pane.findChild<QLabel *>("labelSalesStatus")->text().contains("Settings"));
         QVERIFY(pane.findChild<QPushButton *>("buttonCountOrder")->isEnabled());
     }
-    void amazonFactoryIncludesMiddleEastUnderEuToken()
+    void amazonFactoryIncludesMiddleEastUnderSeparateTokens()
     {
         QTemporaryDir dir;
         QSettings settings(dir.filePath("settings.ini"), QSettings::IniFormat);
@@ -479,16 +479,35 @@ private slots:
         settings.setValue("AmazonApi/eu/lwaRefreshToken", "offline-eu-refresh");
         settings.setValue("AmazonApi/eu/sellerId", "offline-eu-seller");
 
-        AmazonSalesChannelFactory factory;
-        const QList<AbstractSalesChannel *> channels = factory.createSalesChannels(&settings);
-        QStringList names;
-        for (AbstractSalesChannel *ch : channels)
-            names << ch->displayName();
-        qDeleteAll(channels);
+        // Empty credentialApp isolates unit test from the desktop OS keyring.
+        AmazonSalesChannelFactory factory(QString{});
+        // EU token alone must NOT create AE/SA channels (separate Merchant Tokens).
+        {
+            const QList<AbstractSalesChannel *> channels = factory.createSalesChannels(&settings);
+            QStringList names;
+            for (AbstractSalesChannel *ch : channels)
+                names << ch->displayName();
+            qDeleteAll(channels);
+            QVERIFY(names.contains(QStringLiteral("Amazon.fr")));
+            QVERIFY(!names.contains(QStringLiteral("Amazon.ae")));
+            QVERIFY(!names.contains(QStringLiteral("Amazon.sa")));
+        }
 
-        QVERIFY(names.contains(QStringLiteral("Amazon.ae")));
-        QVERIFY(names.contains(QStringLiteral("Amazon.sa")));
-        QVERIFY(names.contains(QStringLiteral("Amazon.fr")));
+        // Adding per-account AE and SA tokens creates Amazon.ae and Amazon.sa.
+        settings.setValue("AmazonApi/ae/lwaRefreshToken", "offline-ae-refresh");
+        settings.setValue("AmazonApi/ae/sellerId", "offline-ae-seller");
+        settings.setValue("AmazonApi/sa/lwaRefreshToken", "offline-sa-refresh");
+        settings.setValue("AmazonApi/sa/sellerId", "offline-sa-seller");
+        {
+            const QList<AbstractSalesChannel *> channels = factory.createSalesChannels(&settings);
+            QStringList names;
+            for (AbstractSalesChannel *ch : channels)
+                names << ch->displayName();
+            qDeleteAll(channels);
+            QVERIFY(names.contains(QStringLiteral("Amazon.ae")));
+            QVERIFY(names.contains(QStringLiteral("Amazon.sa")));
+            QVERIFY(names.contains(QStringLiteral("Amazon.fr")));
+        }
     }
 };
 

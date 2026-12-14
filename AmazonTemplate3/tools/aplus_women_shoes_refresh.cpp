@@ -161,13 +161,18 @@ int main(int argc, char *argv[])
     const QString euRefresh    = st->value(SettingsTable::KEY_EU_LWA_REFRESH_TOKEN);
     const QString naRefresh    = st->value(SettingsTable::KEY_NA_LWA_REFRESH_TOKEN);
     const QString jpRefresh    = st->value(SettingsTable::KEY_JP_LWA_REFRESH_TOKEN);
+    const QString aeRefresh    = st->value(SettingsTable::KEY_AE_LWA_REFRESH_TOKEN);
+    const QString saRefresh    = st->value(SettingsTable::KEY_SA_LWA_REFRESH_TOKEN);
     const QString euSeller     = st->value(SettingsTable::KEY_EU_SELLER_ID);
     const QString naSeller     = st->value(SettingsTable::KEY_NA_SELLER_ID);
     const QString jpSeller     = st->value(SettingsTable::KEY_JP_SELLER_ID);
+    const QString aeSeller     = st->value(SettingsTable::KEY_AE_SELLER_ID);
+    const QString saSeller     = st->value(SettingsTable::KEY_SA_SELLER_ID);
     const QString imgbbKey     = st->value(SettingsTable::KEY_IMGBB_API_KEY);
 
     if (clientId.isEmpty() || clientSecret.isEmpty()
-        || (euRefresh.isEmpty() && naRefresh.isEmpty() && jpRefresh.isEmpty())) {
+        || (euRefresh.isEmpty() && naRefresh.isEmpty() && jpRefresh.isEmpty()
+            && aeRefresh.isEmpty() && saRefresh.isEmpty())) {
         QTextStream(stderr) << "Error: Amazon SP-API LWA credentials could not be loaded from keychain/settings.\n";
         return 1;
     }
@@ -175,9 +180,11 @@ int main(int argc, char *argv[])
     auto catalogApi = std::make_unique<AmazonCatalogApi>(
         clientId, clientSecret, euRefresh, naRefresh, jpRefresh,
         euSeller, naSeller, jpSeller, imgbbKey);
+    catalogApi->setMiddleEastCredentials(aeRefresh, aeSeller, saRefresh, saSeller);
     catalogApi->setImageHostConfig(st->imageHostConfig());
     auto aplusApi = std::make_unique<AmazonAplusApi>(
         clientId, clientSecret, euRefresh, naRefresh, jpRefresh);
+    aplusApi->setMiddleEastCredentials(aeRefresh, saRefresh);
 
     auto catalogGw = makeTreeSizingCatalogGateway(catalogApi.get());
     auto uploadGw  = makeAmazonAplusUploadGateway(aplusApi.get());
