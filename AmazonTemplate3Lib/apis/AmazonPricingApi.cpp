@@ -33,6 +33,8 @@ QString AmazonPricingApi::endpointForMarketplace(const QString &marketplaceId)
         "ATVPDKIKX0ER", "ATVPDKIKX0DER",
         "A2EUQ1WTGCTBG2", "A1AM78C64UM0Y8", "A2Q3Y263D00KWC",
     };
+    if (marketplaceId == QLatin1String("A1VC38T7YXB528"))
+        return QStringLiteral("sellingpartnerapi-fe.amazon.com");
     return naIds.contains(marketplaceId)
         ? QStringLiteral("sellingpartnerapi-na.amazon.com")
         : QStringLiteral("sellingpartnerapi-eu.amazon.com");
@@ -44,12 +46,44 @@ QString AmazonPricingApi::lwaRegionForMarketplace(const QString &marketplaceId)
         "ATVPDKIKX0ER", "ATVPDKIKX0DER",
         "A2EUQ1WTGCTBG2", "A1AM78C64UM0Y8", "A2Q3Y263D00KWC",
     };
+    if (marketplaceId == QLatin1String("A1VC38T7YXB528")) return QStringLiteral("JP");
+    if (marketplaceId == QLatin1String("A2VIGQ35RCS4UG")) return QStringLiteral("AE");
+    if (marketplaceId == QLatin1String("A17E79C6D8DWNP")) return QStringLiteral("SA");
     return naIds.contains(marketplaceId) ? QStringLiteral("NA") : QStringLiteral("EU");
 }
 
 QString AmazonPricingApi::sellerIdForMarketplace(const QString &marketplaceId) const
 {
-    return (lwaRegionForMarketplace(marketplaceId) == "NA") ? m_sellerIdNa : m_sellerIdEu;
+    const QString reg = lwaRegionForMarketplace(marketplaceId);
+    if (reg == QLatin1String("NA")) return m_sellerIdNa;
+    if (reg == QLatin1String("JP")) return m_sellerIdJp;
+    if (reg == QLatin1String("AE")) return m_sellerIdAe;
+    if (reg == QLatin1String("SA")) return m_sellerIdSa;
+    return m_sellerIdEu;
+}
+
+void AmazonPricingApi::setMiddleEastCredentials(const QString &lwaRefreshTokenAe,
+                                                const QString &sellerIdAe,
+                                                const QString &lwaRefreshTokenSa,
+                                                const QString &sellerIdSa)
+{
+    m_lwaRefreshTokenAe = lwaRefreshTokenAe;
+    m_sellerIdAe        = sellerIdAe;
+    m_lwaRefreshTokenSa = lwaRefreshTokenSa;
+    m_sellerIdSa        = sellerIdSa;
+    m_accessTokenAe.clear();
+    m_accessTokenExpiryAe = QDateTime();
+    m_accessTokenSa.clear();
+    m_accessTokenExpirySa = QDateTime();
+}
+
+void AmazonPricingApi::setJapanCredentials(const QString &lwaRefreshTokenJp,
+                                           const QString &sellerIdJp)
+{
+    m_lwaRefreshTokenJp = lwaRefreshTokenJp;
+    m_sellerIdJp        = sellerIdJp;
+    m_accessTokenJp.clear();
+    m_accessTokenExpiryJp = QDateTime();
 }
 
 // ---------------------------------------------------------------------------
@@ -79,8 +113,10 @@ void AmazonPricingApi::setMinIntervalMsForTests(int ms)
     m_minIntervalMs = qMax(0, ms);
     m_spacingMsEu = m_minIntervalMs;
     m_spacingMsNa = m_minIntervalMs;
+    m_spacingMsJp = m_minIntervalMs;
     m_nextReqMsEu = 0;
     m_nextReqMsNa = 0;
+    m_nextReqMsJp = 0;
 }
 
 QNetworkAccessManager *AmazonPricingApi::_nam()
@@ -98,10 +134,22 @@ QNetworkAccessManager *AmazonPricingApi::_nam()
 
 QCoro::Task<void> AmazonPricingApi::_getAccessToken(QString lwaRegion, QString *out)
 {
-    const bool isNa = (lwaRegion == "NA");
-    QString   *const pToken   = isNa ? &m_accessTokenNa   : &m_accessTokenEu;
-    QDateTime *const pExpiry  = isNa ? &m_accessTokenExpiryNa : &m_accessTokenExpiryEu;
-    const QString *const pRefresh = isNa ? &m_lwaRefreshTokenNa : &m_lwaRefreshTokenEu;
+    const bool isNa = (lwaRegion == QLatin1String("NA"));
+    const bool isJp = (lwaRegion == QLatin1String("JP"));
+    const bool isAe = (lwaRegion == QLatin1String("AE"));
+    const bool isSa = (lwaRegion == QLatin1String("SA"));
+    QString   *const pToken   = isNa ? &m_accessTokenNa
+                              : isJp ? &m_accessTokenJp
+                              : isAe ? &m_accessTokenAe
+                              : isSa ? &m_accessTokenSa : &m_accessTokenEu;
+    QDateTime *const pExpiry  = isNa ? &m_accessTokenExpiryNa
+                              : isJp ? &m_accessTokenExpiryJp
+                              : isAe ? &m_accessTokenExpiryAe
+                              : isSa ? &m_accessTokenExpirySa : &m_accessTokenExpiryEu;
+    const QString *const pRefresh = isNa ? &m_lwaRefreshTokenNa
+                                  : isJp ? &m_lwaRefreshTokenJp
+                                  : isAe ? &m_lwaRefreshTokenAe
+                                  : isSa ? &m_lwaRefreshTokenSa : &m_lwaRefreshTokenEu;
 
     if (!pToken->isEmpty() && pExpiry->isValid()
         && QDateTime::currentDateTimeUtc() < *pExpiry) {
@@ -164,8 +212,9 @@ static QByteArray rawHeaderCI(QNetworkReply *reply, const QByteArray &name)
 QCoro::Task<void> AmazonPricingApi::_rateLimit(QString lwaRegion, std::shared_ptr<bool> cancelled)
 {
     const bool isNa = (lwaRegion == QLatin1String("NA"));
-    qint64 *const pNext = isNa ? &m_nextReqMsNa : &m_nextReqMsEu;
-    const int *const pSpacing = isNa ? &m_spacingMsNa : &m_spacingMsEu;
+    const bool isJp = (lwaRegion == QLatin1String("JP"));
+    qint64 *const pNext = isNa ? &m_nextReqMsNa : isJp ? &m_nextReqMsJp : &m_nextReqMsEu;
+    const int *const pSpacing = isNa ? &m_spacingMsNa : isJp ? &m_spacingMsJp : &m_spacingMsEu;
 
     while (*pNext > m_rateClock.elapsed() && !(cancelled && *cancelled)) {
         const int waitMs = static_cast<int>(qMin<qint64>(1000, *pNext - m_rateClock.elapsed()));
@@ -187,13 +236,16 @@ void AmazonPricingApi::_adaptRateLimit(const QString &lwaRegion, QNetworkReply *
     const int targetMs = qMax(m_minIntervalMs, static_cast<int>(qBound(220.0, 1150.0 / rate, 60000.0)));
     if (lwaRegion == QLatin1String("NA"))
         m_spacingMsNa = targetMs;
+    else if (lwaRegion == QLatin1String("JP"))
+        m_spacingMsJp = targetMs;
     else
         m_spacingMsEu = targetMs;
 }
 
 void AmazonPricingApi::_pushCooldown(const QString &lwaRegion, qint64 delayMs)
 {
-    qint64 &next = (lwaRegion == QLatin1String("NA")) ? m_nextReqMsNa : m_nextReqMsEu;
+    qint64 &next = (lwaRegion == QLatin1String("NA")) ? m_nextReqMsNa
+                 : (lwaRegion == QLatin1String("JP")) ? m_nextReqMsJp : m_nextReqMsEu;
     next = qMax(next, m_rateClock.elapsed() + delayMs);
 }
 
@@ -421,8 +473,15 @@ QCoro::Task<void> AmazonPricingApi::fetchListingPrice(QString marketplaceId, QSt
         co_return; // not listed
     }
     if (status != 200) {
-        m_lastError = QStringLiteral("HTTP %1 for SKU %2 on %3").arg(status).arg(sku, marketplaceId);
-        qWarning() << "AmazonPricingApi:" << m_lastError << QString::fromUtf8(body.left(300));
+        const QJsonObject errObj = QJsonDocument::fromJson(body).object();
+        const QJsonArray errs = errObj.value(QStringLiteral("errors")).toArray();
+        const QString detail = !errs.isEmpty()
+                                   ? errs.first().toObject().value(QStringLiteral("message")).toString()
+                                   : QString::fromUtf8(body.left(200));
+        m_lastError = detail.isEmpty()
+                          ? QStringLiteral("HTTP %1 for SKU %2 on %3").arg(status).arg(sku, marketplaceId)
+                          : QStringLiteral("HTTP %1 for SKU %2 on %3: %4").arg(status).arg(sku, marketplaceId, detail);
+        qWarning() << "AmazonPricingApi:" << m_lastError;
         co_return;
     }
 
@@ -638,7 +697,16 @@ QCoro::Task<void> AmazonPricingApi::fetchListingsBatch(
 
             if (status != 200) {
                 batchOk = false;
-                m_lastError = QStringLiteral("Listings batch HTTP %1; falling back to single-SKU reads").arg(status);
+                const QJsonObject errObj = QJsonDocument::fromJson(body).object();
+                const QJsonArray errs = errObj.value(QStringLiteral("errors")).toArray();
+                const QString detail = !errs.isEmpty()
+                                           ? errs.first().toObject().value(QStringLiteral("message")).toString()
+                                           : QString::fromUtf8(body.left(200));
+                m_lastError = detail.isEmpty()
+                                  ? QStringLiteral("Listings batch HTTP %1; falling back to single-SKU reads").arg(status)
+                                  : QStringLiteral("Listings batch HTTP %1 (%2); falling back to single-SKU reads")
+                                        .arg(status)
+                                        .arg(detail);
                 if (log)
                     log(m_lastError);
                 break;
@@ -681,6 +749,9 @@ QCoro::Task<void> AmazonPricingApi::fetchListingsBatch(
     }
 
     // Fallback for comma-containing SKUs and any chunk that failed batch lookup.
+    // Abort early if the marketplace rejects single-SKU calls with HTTP 400/401/403 (e.g.
+    // mismatched sellerId or unauthorized region) instead of hammering all remaining SKUs.
+    int consecutiveFatalClientErrors = 0;
     for (const QString &sku : singleOnly) {
         for (const QString &mpId : marketplaceIds) {
             if (cancelled && *cancelled)
@@ -694,8 +765,19 @@ QCoro::Task<void> AmazonPricingApi::fetchListingsBatch(
             if (!m_lastError.isEmpty()) {
                 if (log)
                     log(m_lastError);
+                if (m_lastError.startsWith(QLatin1String("HTTP 400"))
+                    || m_lastError.startsWith(QLatin1String("HTTP 401"))
+                    || m_lastError.startsWith(QLatin1String("HTTP 403"))) {
+                    if (++consecutiveFatalClientErrors >= 2) {
+                        if (log)
+                            log(QStringLiteral("Aborting remaining single-SKU lookups after repeated %1")
+                                    .arg(m_lastError.left(8)));
+                        co_return;
+                    }
+                }
                 continue;
             }
+            consecutiveFatalClientErrors = 0;
             (*out)[sku][mpId] = BatchListingResult{exists, price, std::move(body)};
         }
     }

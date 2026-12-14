@@ -2,6 +2,8 @@
 #define TREEAMZFBMOFFERMODEL_H
 
 #include "CjSkuMappingStore.h"
+#include "apis/AmazonPricingApi.h"
+#include "apis/CjDropshippingApi.h"
 #include "pricing/PricingData.h"
 #include "pricing/TableAmazonPricing.h"
 #include <QAbstractItemModel>
@@ -135,6 +137,71 @@ public:
         int targetQuantity = 0;
     };
 
+    /// Deduplicated, aggregated result of CJ private inventory lookup.
+    struct CjStockAggregation {
+        QList<CjDropshippingApi::PrivateStock> variants; // Deduplicated by uid, aggregated per variant, available > 0
+        QHash<QString, int> stockByKeyLower;             // vid / cjSku / mapped Amazon SKU -> exact qty (never double-counted)
+    };
+
+    /// One row in the Amazon FBM sync confirmation table (one per CJ stocked SKU, plus
+    /// any existing <sku>-FBM offer whose CJ stock is now 0).
+    struct FbmSyncRow {
+        enum class Status {
+            CreateOnly,          // Only new FBM offers (PUT LISTING_OFFER_ONLY) needed
+            UpdateQtyOnly,       // Only inventory quantity updates (PATCH fulfillment_availability) needed
+            CreateAndUpdateQty,  // Both new FBM offers (PUT) on some markets and qty updates (PATCH) on others
+            SkippedNoEligible,   // Matched Amazon SKU, CJ stock > 0, but 0 eligible target markets
+            UnmappedNotInCatalog // CJ stock > 0, but no matching Amazon SKU in cached catalog
+        };
+
+        QString imagePath;       // Local cached image path (Amazon catalog thumbnail if available)
+        QString imageUrl;        // Optional remote image URL (CJ productImg fallback)
+        QString cjSku;           // CJ variant SKU
+        QString cjVid;
+        QString cjPid;
+        QString cjProductName;
+        QString cjVariantKey;
+
+        QString baseSku;         // Matched Amazon base FBA SKU (empty if unmapped)
+        QString fbmSku;          // baseSku + "-FBM" (empty if unmapped)
+        QString asin;
+        QString title;
+        QString productType;
+        QString color;
+        QString sizeFr;
+
+        int cjQuantity = 0;
+        bool inCurrentFilter = false;
+        Status status = Status::UnmappedNotInCatalog;
+
+        QList<FbmOfferAction> actions;
+        QStringList warnings;
+
+        int putCount() const
+        {
+            int n = 0;
+            for (const auto &a : actions)
+                if (a.kind == FbmOfferAction::CreateOfferPut)
+                    ++n;
+            return n;
+        }
+        int patchCount() const
+        {
+            int n = 0;
+            for (const auto &a : actions)
+                if (a.kind == FbmOfferAction::UpdateQtyPatch)
+                    ++n;
+            return n;
+        }
+        bool hasActions() const { return !actions.isEmpty(); }
+    };
+
+    /// Deduplicates CJ private-inventory rows by uid, sums quantities per unique CJ variant,
+    /// and indexes stock by VID / CJ SKU / mapped Amazon SKU without double-counting when
+    /// an Amazon SKU equals the CJ variant SKU.
+    static CjStockAggregation aggregateCjPrivateStock(const QList<CjDropshippingApi::PrivateStock> &rawRows,
+                                                      const CjSkuMappingStore *mappingStore = nullptr);
+
     explicit TreeAmzFbmOfferModel(QObject *parent = nullptr);
 
     // Pure SKU & pricing helpers
@@ -205,6 +272,37 @@ public:
     /// Builds the planned Amazon FBM PUT / PATCH actions for checked variations only.
     QList<FbmOfferAction> plannedFbmActions(const QList<Pricing::Market> &targetMarkets,
                                             QStringList *warningsOut = nullptr) const;
+
+    /// Builds the full-catalog FBM sync plan across EVERY CJ stocked SKU (regardless of the
+    /// buying tree's active filter or checkboxes) plus any existing <sku>-FBM offers whose CJ
+    /// stock is now 0. When `cjStockVariants` is empty (e.g. cached fallback), derives stocked
+    /// rows from `m_cjStockBySkuLower`.
+    QList<FbmSyncRow> buildFbmSyncPlan(const QList<Pricing::Market> &targetMarkets,
+                                       const QList<CjDropshippingApi::PrivateStock> &cjStockVariants = {},
+                                       QStringList *warningsOut = nullptr) const;
+
+    /// Per-region batch of SKUs (base + "-FBM") whose SP-API listing price or existence
+    /// should be fetched on-demand before planning FBM offers.
+    struct ListingRefreshBatch {
+        QString accountKey; // "EU", "NA", "JP", "AE", "SA"
+        QList<Pricing::Market> markets;
+        QStringList skus;
+    };
+
+    /// Computes which stocked CJ SKUs need a live SP-API listing lookup per region/account
+    /// (missing/stale base FBA price or missing/stale "<sku>-FBM" existence check).
+    QList<ListingRefreshBatch> collectListingRefreshPlan(
+        const QList<Pricing::Market> &targetMarkets,
+        const QList<CjDropshippingApi::PrivateStock> &cjStockVariants,
+        qint64 nowEpochSecs,
+        qint64 ttlSeconds = 86400) const;
+
+    /// Merges freshly fetched SP-API listing observations into m_allRows and rebuilds the tree
+    /// without resetting check states.
+    void upsertCatalogListings(
+        const QList<Pricing::Market> &markets,
+        const QHash<QString, QHash<QString, AmazonPricingApi::BatchListingResult>> &fetchedBySku,
+        qint64 fetchedUtc);
 
     // QAbstractItemModel interface
     QModelIndex index(int row, int column, const QModelIndex &parent = QModelIndex()) const override;

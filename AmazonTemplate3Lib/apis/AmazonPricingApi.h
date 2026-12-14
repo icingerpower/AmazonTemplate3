@@ -59,6 +59,14 @@ public:
                               const QString &sellerIdNa,
                               QObject *parent = nullptr);
 
+    void setMiddleEastCredentials(const QString &lwaRefreshTokenAe,
+                                  const QString &sellerIdAe,
+                                  const QString &lwaRefreshTokenSa,
+                                  const QString &sellerIdSa);
+
+    void setJapanCredentials(const QString &lwaRefreshTokenJp,
+                             const QString &sellerIdJp);
+
     // Fetch the B2C listing price for a SKU on a given marketplace.
     // *priceOut       : listing price in the marketplace's currency (-1.0 if no price data).
     // *existsOut      : true when the SKU has an active listing (HTTP 200).
@@ -129,19 +137,30 @@ private:
     QString m_lwaClientSecret;
     QString m_lwaRefreshTokenEu;
     QString m_lwaRefreshTokenNa;
+    QString m_lwaRefreshTokenAe;
+    QString m_lwaRefreshTokenSa;
+    QString m_lwaRefreshTokenJp;
     QString m_sellerIdEu;
     QString m_sellerIdNa;
+    QString m_sellerIdAe;
+    QString m_sellerIdSa;
+    QString m_sellerIdJp;
 
     QString   m_accessTokenEu;   QDateTime m_accessTokenExpiryEu;
     QString   m_accessTokenNa;   QDateTime m_accessTokenExpiryNa;
+    QString   m_accessTokenAe;   QDateTime m_accessTokenExpiryAe;
+    QString   m_accessTokenSa;   QDateTime m_accessTokenExpirySa;
+    QString   m_accessTokenJp;   QDateTime m_accessTokenExpiryJp;
 
     QNetworkAccessManager *m_nam = nullptr;
     QElapsedTimer          m_rateClock;
     qint64                 m_nextReqMsEu = 0;
     qint64                 m_nextReqMsNa = 0;
+    qint64                 m_nextReqMsJp = 0;
     int                    m_minIntervalMs = 250;
     int                    m_spacingMsEu = 250;
     int                    m_spacingMsNa = 250;
+    int                    m_spacingMsJp = 250;
     QString                m_lastError;
     AmazonDataCache       *m_dataCache = nullptr; // borrowed; caller owns lifetime
 };

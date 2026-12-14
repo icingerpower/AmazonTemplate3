@@ -37,12 +37,16 @@ public:
     };
 
     struct PrivateStock {
+        QString uid;            // CJ unique row key (typically privateOrderId + stanProductId)
+        QString privateOrderId; // Originating SY... order code (when present)
         QString vid;
         QString pid;
-        QString sku;         // CJ variant SKU
+        QString sku;            // CJ variant SKU
         QString storageId;
         int     available = 0;
+        int     lockQuantity = 0;
         QString productName;
+        QString variantKey;     // Joined value1/value2/value3 or variantKey
         QString imageUrl;
     };
 

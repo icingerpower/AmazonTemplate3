@@ -299,6 +299,8 @@ add_executable(AmzFbmOfferTests tst_amzfbmoffer.cpp
     ../AmazonTemplate3/gui/panes/ProductTypeSelector.h
     ../AmazonTemplate3/gui/panes/PaneAmzFbmOffer.h
     ../AmazonTemplate3/gui/panes/PaneAmzFbmOffer.cpp
+    ../AmazonTemplate3/gui/panes/DialogConfirmFbmSync.h
+    ../AmazonTemplate3/gui/panes/DialogConfirmFbmSync.cpp
     ../AmazonTemplate3/gui/panes/TableCurrencyRates.h
     ../AmazonTemplate3/gui/panes/TableCurrencyRates.cpp
     ../AmazonTemplate3/gui/panes/ProgressDialog.h

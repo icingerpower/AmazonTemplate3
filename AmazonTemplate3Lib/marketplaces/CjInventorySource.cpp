@@ -69,18 +69,30 @@ QCoro::Task<void> CjInventorySource::fetchAllInventory(QStringList filterSkus,
     }
 
     QHash<QString, StockRecord> bySkuLower;
+    QSet<QString> seenUids;
     for (const auto &ps : cjStock) {
+        if (!ps.uid.isEmpty()) {
+            if (seenUids.contains(ps.uid))
+                continue;
+            seenUids.insert(ps.uid);
+        }
+        if (ps.available <= 0)
+            continue;
         QStringList targetSkus = mappings.amazonSkusForCj(ps.vid, ps.sku);
         if (targetSkus.isEmpty() && !ps.sku.isEmpty())
             targetSkus << ps.sku;
 
+        QSet<QString> creditedKeys;
         for (const QString &sku : targetSkus) {
-            const QString key = sku.toLower();
+            const QString key = sku.trimmed().toLower();
+            if (key.isEmpty() || creditedKeys.contains(key))
+                continue;
+            creditedKeys.insert(key);
             if (!wantedLower.isEmpty() && !wantedLower.contains(key))
                 continue;
             StockRecord &rec = bySkuLower[key];
             if (rec.sku.isEmpty()) {
-                rec.sku         = sku;
+                rec.sku         = sku.trimmed();
                 rec.available   = 0;
                 rec.inbound     = 0;
                 rec.productName = ps.productName;

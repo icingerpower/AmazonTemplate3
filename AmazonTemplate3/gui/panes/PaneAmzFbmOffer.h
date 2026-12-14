@@ -69,6 +69,9 @@ private:
                                                 std::function<void(const QString &)> log,
                                                 std::function<void(const QString &, int, int, const QString &)> progress);
     QCoro::Task<void> createCjPreInventoryOrder();
+    QCoro::Task<void> fetchMissingListingsForStockedCjSkus(
+        QList<Pricing::Market> targetMarkets,
+        QList<CjDropshippingApi::PrivateStock> cjStockVariants);
     QCoro::Task<void> retrieveCjStockAndSyncFbm();
 
     QDir m_working;
@@ -103,6 +106,7 @@ private:
     QHash<QString, TreeAmzFbmOfferModel::RegionalSales> m_regionalSalesBySkuLower;
     QHash<QString, TreeAmzFbmOfferModel::RegionalInventory> m_regionalInvBySkuLower;
     QHash<QString, int> m_cjStockBySkuLower;
+    QList<CjDropshippingApi::PrivateStock> m_cachedCjStockVariants;
     QString m_salesSourceSummary;
     QString m_invSourceSummary;
 

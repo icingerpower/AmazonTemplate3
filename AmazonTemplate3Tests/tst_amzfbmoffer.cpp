@@ -5,15 +5,20 @@
 #include <QComboBox>
 #include <QEventLoop>
 #include <QFile>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLabel>
 #include <QLineEdit>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QPixmap>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QSettings>
+#include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QTreeView>
@@ -22,7 +27,9 @@
 #include "apis/AmazonCatalogApi.h"
 #include "apis/CjDropshippingApi.h"
 #include "gui/panes/CatalogFilterWidget.h"
+#include "gui/panes/DialogConfirmFbmSync.h"
 #include "gui/panes/PaneAmzFbmOffer.h"
+#include "gui/panes/PricingProgressDialog.h"
 #include "marketplaces/AbstractApiSettingsSection.h"
 #include "marketplaces/AbstractInventorySourceFactory.h"
 #include "marketplaces/AmazonFbaInventorySource.h"
@@ -167,6 +174,9 @@ private slots:
     void fbmPriceDeltaLocalCurrencyConversion();
     void paneAmzFbmOfferPresetsAndSelection();
     void hideUnselectedAndRecentFirstSorting();
+    void cjStockAggregationNoDoubleCounting();
+    void fullCatalogFbmSyncPlanAndConfirmDialog();
+    void onDemandListingRefreshIncludesEuAndJpAndFbmCheck();
 };
 
 void AmzFbmOfferTests::inventoryFactoryExplicitFbaLookup()
@@ -1078,6 +1088,513 @@ void AmzFbmOfferTests::hideUnselectedAndRecentFirstSorting()
     // Switch back to Smart sorting -> CJNS1000001 returns to top.
     model.setSortMode(TreeAmzFbmOfferModel::SortMode::Smart);
     QCOMPARE(model.groups()[0].cjParentSpu, QStringLiteral("CJNS1000001"));
+}
+
+void AmzFbmOfferTests::cjStockAggregationNoDoubleCounting()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    CjSkuMappingStore store{QDir(dir.path())};
+    // Case 1: Amazon SKU is identical to CJ variant SKU (previously double-counted 1 -> 2!).
+    CjSkuMapping sameSkuMap;
+    sameSkuMap.amazonSku    = QStringLiteral("CJNS254580323WD");
+    sameSkuMap.cjSpu        = QStringLiteral("CJNS2545803");
+    sameSkuMap.cjVid        = QStringLiteral("2509291127131617100");
+    sameSkuMap.cjVariantSku = QStringLiteral("CJNS254580323WD");
+    store.setMapping(sameSkuMap);
+
+    // Case 2: Amazon SKU differs from CJ variant SKU.
+    CjSkuMapping diffSkuMap;
+    diffSkuMap.amazonSku    = QStringLiteral("CJNS2734151-BLACK-LONG-37");
+    diffSkuMap.cjSpu        = QStringLiteral("CJNS2734151");
+    diffSkuMap.cjVid        = QStringLiteral("2601190056361613500");
+    diffSkuMap.cjVariantSku = QStringLiteral("CJNS273415116PK");
+    store.setMapping(diffSkuMap);
+
+    QList<CjDropshippingApi::PrivateStock> raw;
+    // Exact 1 unit for CJNS254580323WD + accidental duplicate uid (must be deduplicated!).
+    {
+        CjDropshippingApi::PrivateStock ps;
+        ps.uid = QStringLiteral("SY1-2509291127131617100");
+        ps.vid = QStringLiteral("2509291127131617100");
+        ps.sku = QStringLiteral("CJNS254580323WD");
+        ps.available = 1;
+        raw << ps << ps; // duplicate uid
+    }
+    // 1 unit for CJNS273415116PK -> CJNS2734151-BLACK-LONG-37.
+    {
+        CjDropshippingApi::PrivateStock ps;
+        ps.uid = QStringLiteral("SY1-2601190056361613500");
+        ps.vid = QStringLiteral("2601190056361613500");
+        ps.sku = QStringLiteral("CJNS273415116PK");
+        ps.available = 1;
+        raw << ps;
+    }
+    // Two distinct orders for the same CJ variant must sum cleanly (1 + 2 = 3).
+    {
+        CjDropshippingApi::PrivateStock a;
+        a.uid = QStringLiteral("SY1-vid-multi");
+        a.vid = QStringLiteral("vid-multi");
+        a.sku = QStringLiteral("CJNS999000101AA");
+        a.available = 1;
+        CjDropshippingApi::PrivateStock b = a;
+        b.uid = QStringLiteral("SY2-vid-multi");
+        b.available = 2;
+        raw << a << b;
+    }
+    // Zero-available row must be ignored.
+    {
+        CjDropshippingApi::PrivateStock zero;
+        zero.uid = QStringLiteral("SY1-vid-zero");
+        zero.vid = QStringLiteral("vid-zero");
+        zero.sku = QStringLiteral("CJNS000000001ZZ");
+        zero.available = 0;
+        raw << zero;
+    }
+
+    const auto agg = TreeAmzFbmOfferModel::aggregateCjPrivateStock(raw, &store);
+    QCOMPARE(agg.variants.size(), 3);
+    QCOMPARE(agg.stockByKeyLower.value(QStringLiteral("2509291127131617100")), 1);
+    QCOMPARE(agg.stockByKeyLower.value(QStringLiteral("cjns254580323wd")), 1); // Never doubled to 2!
+    QCOMPARE(agg.stockByKeyLower.value(QStringLiteral("2601190056361613500")), 1);
+    QCOMPARE(agg.stockByKeyLower.value(QStringLiteral("cjns273415116pk")), 1);
+    QCOMPARE(agg.stockByKeyLower.value(QStringLiteral("cjns2734151-black-long-37")), 1);
+    QCOMPARE(agg.stockByKeyLower.value(QStringLiteral("vid-multi")), 3);
+    QCOMPARE(agg.stockByKeyLower.value(QStringLiteral("cjns999000101aa")), 3);
+    QVERIFY(!agg.stockByKeyLower.contains(QStringLiteral("cjns000000001zz")));
+}
+
+void AmzFbmOfferTests::fullCatalogFbmSyncPlanAndConfirmDialog()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    // Create a real local PNG thumbnail to verify ColImage renders a QPixmap in column 0.
+    const QString thumbPath = dir.path() + QStringLiteral("/shoe_thumb.png");
+    QImage img(64, 64, QImage::Format_RGB32);
+    img.fill(Qt::darkRed);
+    QVERIFY(img.save(thumbPath));
+
+    CjSkuMappingStore store{QDir(dir.path())};
+    {
+        CjSkuMapping m;
+        m.amazonSku    = QStringLiteral("CJNS254580335IR");
+        m.cjSpu        = QStringLiteral("CJNS2545803");
+        m.cjVid        = QStringLiteral("vid-335");
+        m.cjVariantSku = QStringLiteral("CJNS254580335IR");
+        store.setMapping(m);
+    }
+    {
+        CjSkuMapping m;
+        m.amazonSku    = QStringLiteral("CJNS256347430DW");
+        m.cjSpu        = QStringLiteral("CJNS2563474");
+        m.cjVid        = QStringLiteral("vid-430");
+        m.cjVariantSku = QStringLiteral("CJNS256347430DW");
+        store.setMapping(m);
+    }
+    {
+        CjSkuMapping m;
+        m.amazonSku    = QStringLiteral("CJNS2734151-BLACK-LONG-37");
+        m.cjSpu        = QStringLiteral("CJNS2734151");
+        m.cjVid        = QStringLiteral("vid-16pk");
+        m.cjVariantSku = QStringLiteral("CJNS273415116PK");
+        store.setMapping(m);
+    }
+
+    const QList<Pricing::Market> markets{
+        {QStringLiteral("A13V1IB3VIYZZH"), QStringLiteral("FR"), QStringLiteral("EUR"), QStringLiteral("Europe"), 1.0, true},
+        {QStringLiteral("ATVPDKIKX0DER"),  QStringLiteral("US"), QStringLiteral("USD"), QStringLiteral("Americas"), 1.154, true},
+    };
+
+    // 1) In-filter size 45 (US price only -> CreateOnly on US, skipped on FR)
+    auto r45 = makeShoeRow(QStringLiteral("CJNS254580335IR"), QStringLiteral("B0FY6LWVG2"),
+                           QStringLiteral("Rose Champagne"), QStringLiteral("45"), QStringLiteral("SHOES"),
+                           -1.0, 29.99);
+    r45.imagePath = thumbPath;
+
+    // 2) OUT-OF-FILTER size 48 (exists as -FBM on FR, new on US -> CreateAndUpdateQty!)
+    auto r48 = makeShoeRow(QStringLiteral("CJNS256347430DW"), QStringLiteral("B0G4KBN56G"),
+                           QStringLiteral("Hot Red"), QStringLiteral("48"), QStringLiteral("SHOES"),
+                           49.99, 41.53);
+    auto r48Fbm = makeShoeRow(QStringLiteral("CJNS256347430DW-FBM"), QStringLiteral("B0G4KBN56G"),
+                              QStringLiteral("Hot Red"), QStringLiteral("48"), QStringLiteral("SHOES"),
+                              59.99, -1.0);
+
+    // 3) OUT-OF-FILTER size 37 boot (exists as -FBM on both FR & US -> UpdateQtyOnly!)
+    auto r37 = makeShoeRow(QStringLiteral("CJNS2734151-BLACK-LONG-37"), QStringLiteral("B0HGHBBXSL"),
+                           QStringLiteral("Black"), QStringLiteral("37"), QStringLiteral("BOOT"),
+                           59.99, 60.99);
+    auto r37Fbm = makeShoeRow(QStringLiteral("CJNS2734151-BLACK-LONG-37-FBM"), QStringLiteral("B0HGHBBXSL"),
+                              QStringLiteral("Black"), QStringLiteral("37"), QStringLiteral("BOOT"),
+                              72.99, 75.99);
+
+    // 4) OUT-OF-FILTER existing -FBM with 0 CJ stock (must be scheduled for PATCH qty=0!)
+    auto rZero = makeShoeRow(QStringLiteral("CJNS9999999-BLK-49"), QStringLiteral("B0ZERO1"),
+                             QStringLiteral("Black"), QStringLiteral("49"), QStringLiteral("SHOES"),
+                             39.99, -1.0);
+    auto rZeroFbm = makeShoeRow(QStringLiteral("CJNS9999999-BLK-49-FBM"), QStringLiteral("B0ZERO1"),
+                                QStringLiteral("Black"), QStringLiteral("49"), QStringLiteral("SHOES"),
+                                49.99, -1.0);
+
+    // 5) Matched SKU with CJ stock=1 but NO FBA price on any enabled market -> SkippedNoEligible
+    auto rNoPrice = makeShoeRow(QStringLiteral("CJNS777777701AA"), QStringLiteral("B0NOPRICE"),
+                                QStringLiteral("White"), QStringLiteral("45"), QStringLiteral("SHOES"),
+                                -1.0, -1.0);
+
+    TreeAmzFbmOfferModel model;
+    model.setMappingStore(&store);
+    model.setMarkets(markets);
+    model.setPriceDeltaEurByProductType({{QStringLiteral("SHOES"), 10.0}, {QStringLiteral("BOOT"), 13.0}});
+    model.setCatalogData({r45, r48, r48Fbm, r37, r37Fbm, rZero, rZeroFbm, rNoPrice});
+
+    // Apply narrow buying filter (44..46) AND uncheck everything in the tree view.
+    PricingFilterProxy::Filter narrow;
+    narrow.sizeFrom = QStringLiteral("44");
+    narrow.sizeTo   = QStringLiteral("46");
+    model.setFilter(narrow);
+    model.uncheckAll();
+    QCOMPARE(model.checkedVariationCount(), 0);
+
+    QList<CjDropshippingApi::PrivateStock> cjStock;
+    auto addCj = [&](const QString &uid, const QString &vid, const QString &sku, int avail) {
+        CjDropshippingApi::PrivateStock ps;
+        ps.uid = uid;
+        ps.vid = vid;
+        ps.sku = sku;
+        ps.available = avail;
+        cjStock << ps;
+    };
+    addCj(QStringLiteral("SY1-335"),  QStringLiteral("vid-335"),  QStringLiteral("CJNS254580335IR"), 1);
+    addCj(QStringLiteral("SY1-430"),  QStringLiteral("vid-430"),  QStringLiteral("CJNS256347430DW"), 1);
+    addCj(QStringLiteral("SY1-16pk"), QStringLiteral("vid-16pk"), QStringLiteral("CJNS273415116PK"), 1);
+    addCj(QStringLiteral("SY1-np"),   QStringLiteral("vid-np"),   QStringLiteral("CJNS777777701AA"), 1);
+    addCj(QStringLiteral("SY1-unm"),  QStringLiteral("vid-unm"),  QStringLiteral("CJNS888888801XX"), 1); // Unmapped!
+
+    const auto agg = TreeAmzFbmOfferModel::aggregateCjPrivateStock(cjStock, &store);
+    model.setCjStockBySkuLower(agg.stockByKeyLower);
+
+    QStringList warnings;
+    const auto plan = model.buildFbmSyncPlan(markets, agg.variants, &warnings);
+    // All 5 CJ stocked SKUs + 1 existing out-of-stock -FBM SKU = 6 rows!
+    QCOMPARE(plan.size(), 6);
+
+    auto findRow = [&](const QString &cjOrBase) -> const TreeAmzFbmOfferModel::FbmSyncRow * {
+        for (const auto &r : plan) {
+            if (r.cjSku == cjOrBase || r.baseSku == cjOrBase)
+                return &r;
+        }
+        return nullptr;
+    };
+
+    const auto *row335 = findRow(QStringLiteral("CJNS254580335IR"));
+    QVERIFY(row335 != nullptr);
+    QCOMPARE(row335->cjQuantity, 1);
+    QCOMPARE(row335->status, TreeAmzFbmOfferModel::FbmSyncRow::Status::CreateOnly);
+    QCOMPARE(row335->putCount(), 1);
+    QCOMPARE(row335->patchCount(), 0);
+    QCOMPARE(row335->actions.first().targetQuantity, 1);
+
+    const auto *row430 = findRow(QStringLiteral("CJNS256347430DW"));
+    QVERIFY(row430 != nullptr);
+    QCOMPARE(row430->cjQuantity, 1);
+    QCOMPARE(row430->status, TreeAmzFbmOfferModel::FbmSyncRow::Status::CreateAndUpdateQty);
+    QCOMPARE(row430->putCount(), 1);
+    QCOMPARE(row430->patchCount(), 1);
+
+    const auto *row37 = findRow(QStringLiteral("CJNS273415116PK"));
+    QVERIFY(row37 != nullptr);
+    QCOMPARE(row37->baseSku, QStringLiteral("CJNS2734151-BLACK-LONG-37"));
+    QCOMPARE(row37->cjQuantity, 1);
+    QCOMPARE(row37->status, TreeAmzFbmOfferModel::FbmSyncRow::Status::UpdateQtyOnly);
+    QCOMPARE(row37->putCount(), 0);
+    QCOMPARE(row37->patchCount(), 2);
+
+    const auto *rowZero = findRow(QStringLiteral("CJNS9999999-BLK-49"));
+    QVERIFY(rowZero != nullptr);
+    QCOMPARE(rowZero->cjQuantity, 0);
+    QCOMPARE(rowZero->status, TreeAmzFbmOfferModel::FbmSyncRow::Status::UpdateQtyOnly);
+    QCOMPARE(rowZero->patchCount(), 1);
+    QCOMPARE(rowZero->actions.first().targetQuantity, 0);
+
+    const auto *rowNp = findRow(QStringLiteral("CJNS777777701AA"));
+    QVERIFY(rowNp != nullptr);
+    QCOMPARE(rowNp->status, TreeAmzFbmOfferModel::FbmSyncRow::Status::SkippedNoEligible);
+    QVERIFY(!rowNp->hasActions());
+
+    const auto *rowUnmapped = findRow(QStringLiteral("CJNS888888801XX"));
+    QVERIFY(rowUnmapped != nullptr);
+    QCOMPARE(rowUnmapped->status, TreeAmzFbmOfferModel::FbmSyncRow::Status::UnmappedNotInCatalog);
+    QVERIFY(!rowUnmapped->hasActions());
+
+    // Verify DialogConfirmFbmSync table layout, product image in column 0, and checkbox behavior.
+    DialogConfirmFbmSync dlg(plan, QDir(dir.path()));
+    QTableWidget *tbl = dlg.tableWidget();
+    QVERIFY(tbl != nullptr);
+    QCOMPARE(tbl->rowCount(), 6);
+    QCOMPARE(tbl->columnCount(), int(DialogConfirmFbmSync::ColumnCount));
+    QCOMPARE(tbl->horizontalHeaderItem(DialogConfirmFbmSync::ColImage)->text(), QStringLiteral("Image"));
+
+    // Find row for CJNS254580335IR and verify its product image pixmap is loaded in column 0.
+    int idx335 = -1, idxUnm = -1;
+    for (int r = 0; r < tbl->rowCount(); ++r) {
+        const QString cjText = tbl->item(r, DialogConfirmFbmSync::ColCjSku)->text();
+        if (cjText == QStringLiteral("CJNS254580335IR")) idx335 = r;
+        if (cjText == QStringLiteral("CJNS888888801XX")) idxUnm = r;
+    }
+    QVERIFY(idx335 >= 0);
+    QVERIFY(idxUnm >= 0);
+    const QPixmap cellPx = tbl->item(idx335, DialogConfirmFbmSync::ColImage)->data(Qt::DecorationRole).value<QPixmap>();
+    QVERIFY2(!cellPx.isNull(), "Column 0 must display the product thumbnail pixmap");
+    QCOMPARE(tbl->item(idx335, DialogConfirmFbmSync::ColQuantity)->text(), QStringLiteral("1"));
+    QVERIFY(tbl->item(idx335, DialogConfirmFbmSync::ColFbmAction)->text().contains(QStringLiteral("Create")));
+    QVERIFY(tbl->item(idx335, DialogConfirmFbmSync::ColCjSku)->flags() & Qt::ItemIsUserCheckable);
+    QVERIFY(!(tbl->item(idxUnm, DialogConfirmFbmSync::ColCjSku)->flags() & Qt::ItemIsUserCheckable));
+
+    // Initial selectedActions = 1 PUT (335) + 2 (430) + 2 PATCH (37) + 1 PATCH (zero) = 6 actions.
+    QCOMPARE(dlg.selectedActions().size(), 6);
+    QVERIFY(dlg.submitButton()->isEnabled());
+
+    // Unchecking CJNS254580335IR drops selectedActions from 6 to 5.
+    tbl->item(idx335, DialogConfirmFbmSync::ColCjSku)->setCheckState(Qt::Unchecked);
+    QCOMPARE(dlg.selectedActions().size(), 5);
+
+    // Unselect all -> 0 actions and Submit button disabled.
+    dlg.findChild<QPushButton *>(QStringLiteral("buttonFbmSyncUnselectAll"))->click();
+    QCOMPARE(dlg.selectedActions().size(), 0);
+    QVERIFY(!dlg.submitButton()->isEnabled());
+
+    // Select all -> back to 6 actions and Submit button enabled.
+    dlg.findChild<QPushButton *>(QStringLiteral("buttonFbmSyncSelectAll"))->click();
+    QCOMPARE(dlg.selectedActions().size(), 6);
+    QVERIFY(dlg.submitButton()->isEnabled());
+
+    // Details panel starts hidden and toggles visible with PUT/PATCH + Warnings text.
+    QVERIFY(!dlg.detailsTextEdit()->isVisible());
+    dlg.detailsToggleButton()->click();
+    QVERIFY(!dlg.detailsTextEdit()->isHidden());
+    QVERIFY(dlg.detailsTextEdit()->toPlainText().contains(QStringLiteral("PUT  CJNS254580335IR-FBM")));
+    QVERIFY(dlg.detailsTextEdit()->toPlainText().contains(QStringLiteral("PATCH CJNS2734151-BLACK-LONG-37-FBM")));
+    QVERIFY(dlg.detailsTextEdit()->toPlainText().contains(QStringLiteral("--- Warnings")));
+}
+
+void AmzFbmOfferTests::onDemandListingRefreshIncludesEuAndJpAndFbmCheck()
+{
+    const QList<Pricing::Market> markets{
+        {QStringLiteral("A13V1IB3VIYZZH"), QStringLiteral("FR"), QStringLiteral("EUR"), QStringLiteral("Europe"),   1.0,    true},
+        {QStringLiteral("A1PA6795UKMFR9"), QStringLiteral("DE"), QStringLiteral("EUR"), QStringLiteral("Europe"),   1.0,    true},
+        {QStringLiteral("ATVPDKIKX0DER"),  QStringLiteral("US"), QStringLiteral("USD"), QStringLiteral("Americas"), 1.1539, true},
+        {QStringLiteral("A1VC38T7YXB528"), QStringLiteral("JP"), QStringLiteral("JPY"), QStringLiteral("Asia"),     178.86, true},
+    };
+
+    const qint64 now = 1'800'000'000;
+
+    // Seed SKU with ONLY a cached US price (no EU or JP listing records yet — exact issue reported).
+    auto row = makeShoeRow(QStringLiteral("CJNS254580335IR"), QStringLiteral("B0FY6LWVG2"),
+                           QStringLiteral("Rose Champagne"), QStringLiteral("45"), QStringLiteral("SHOES"),
+                           -1.0, 29.99);
+    row.listings[QStringLiteral("ATVPDKIKX0DER")].fetched = now - 60;
+
+    TreeAmzFbmOfferModel model;
+    model.setMarkets(markets);
+    model.setPriceDeltaEurByProductType({{QStringLiteral("SHOES"), 10.0}});
+    model.setCatalogData({row});
+
+    CjDropshippingApi::PrivateStock ps;
+    ps.uid = QStringLiteral("SY1-vid-335");
+    ps.vid = QStringLiteral("vid-335");
+    ps.sku = QStringLiteral("CJNS254580335IR");
+    ps.available = 1;
+    const QList<CjDropshippingApi::PrivateStock> cjVariants{ps};
+
+    // Before on-demand refresh: only US is actionable; FR, DE, JP are all skipped (3 warnings).
+    {
+        QStringList preWarnings;
+        const auto prePlan = model.buildFbmSyncPlan(markets, cjVariants, &preWarnings);
+        QCOMPARE(prePlan.size(), 1);
+        QCOMPARE(prePlan[0].putCount(), 1);
+        QCOMPARE(prePlan[0].patchCount(), 0);
+        QCOMPARE(preWarnings.size(), 3);
+    }
+
+    // Plan on-demand refresh batches: EU & JP need base + -FBM; NA only needs -FBM (US price already valid!).
+    const auto batches = model.collectListingRefreshPlan(markets, cjVariants, now);
+    QCOMPARE(batches.size(), 3);
+    QHash<QString, TreeAmzFbmOfferModel::ListingRefreshBatch> batchByAcct;
+    for (const auto &b : batches)
+        batchByAcct.insert(b.accountKey, b);
+    QVERIFY(batchByAcct.contains(QStringLiteral("EU")));
+    QVERIFY(batchByAcct.contains(QStringLiteral("NA")));
+    QVERIFY(batchByAcct.contains(QStringLiteral("JP")));
+    QVERIFY(batchByAcct.value(QStringLiteral("EU")).skus.contains(QStringLiteral("CJNS254580335IR")));
+    QVERIFY(batchByAcct.value(QStringLiteral("EU")).skus.contains(QStringLiteral("CJNS254580335IR-FBM")));
+    QVERIFY(batchByAcct.value(QStringLiteral("JP")).skus.contains(QStringLiteral("CJNS254580335IR")));
+    QVERIFY(batchByAcct.value(QStringLiteral("JP")).skus.contains(QStringLiteral("CJNS254580335IR-FBM")));
+    QVERIFY(!batchByAcct.value(QStringLiteral("NA")).skus.contains(QStringLiteral("CJNS254580335IR")));
+    QVERIFY(batchByAcct.value(QStringLiteral("NA")).skus.contains(QStringLiteral("CJNS254580335IR-FBM")));
+
+    // Exercise AmazonPricingApi::fetchListingsBatch offline across EU, NA, and JP (FE endpoint!).
+    QStringList hostsCalled;
+    FakeNam nam([&](QNetworkAccessManager::Operation, const QNetworkRequest &req, const QByteArray &) -> QNetworkReply * {
+        if (req.url().path().contains(QStringLiteral("o2/token"))) {
+            return new FakeReply(req, 200, R"({"access_token":"tok-ok","expires_in":3600})");
+        }
+        const QString host = req.url().host();
+        hostsCalled << host;
+
+        if (host == QLatin1String("sellingpartnerapi-eu.amazon.com")) {
+            const QJsonObject resp{
+                {QStringLiteral("items"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("sku"), QStringLiteral("CJNS254580335IR")},
+                        {QStringLiteral("summaries"), QJsonArray{
+                            QJsonObject{{QStringLiteral("marketplaceId"), QStringLiteral("A13V1IB3VIYZZH")},
+                                        {QStringLiteral("asin"), QStringLiteral("B0FY6LWVG2")},
+                                        {QStringLiteral("productType"), QStringLiteral("SHOES")}},
+                            QJsonObject{{QStringLiteral("marketplaceId"), QStringLiteral("A1PA6795UKMFR9")},
+                                        {QStringLiteral("asin"), QStringLiteral("B0FY6LWVG2")},
+                                        {QStringLiteral("productType"), QStringLiteral("SHOES")}},
+                        }},
+                        {QStringLiteral("offers"), QJsonArray{
+                            QJsonObject{{QStringLiteral("marketplaceId"), QStringLiteral("A13V1IB3VIYZZH")},
+                                        {QStringLiteral("offerType"), QStringLiteral("B2C")},
+                                        {QStringLiteral("price"), QJsonObject{{QStringLiteral("amount"), QStringLiteral("39.99")}}}},
+                            QJsonObject{{QStringLiteral("marketplaceId"), QStringLiteral("A1PA6795UKMFR9")},
+                                        {QStringLiteral("offerType"), QStringLiteral("B2C")},
+                                        {QStringLiteral("price"), QJsonObject{{QStringLiteral("amount"), QStringLiteral("39.99")}}}},
+                        }},
+                    },
+                    // Existing -FBM offer discovered on FR -> must become PATCH instead of PUT!
+                    QJsonObject{
+                        {QStringLiteral("sku"), QStringLiteral("CJNS254580335IR-FBM")},
+                        {QStringLiteral("summaries"), QJsonArray{
+                            QJsonObject{{QStringLiteral("marketplaceId"), QStringLiteral("A13V1IB3VIYZZH")},
+                                        {QStringLiteral("asin"), QStringLiteral("B0FY6LWVG2")},
+                                        {QStringLiteral("productType"), QStringLiteral("SHOES")}},
+                        }},
+                    },
+                }},
+            };
+            return new FakeReply(req, 200, QJsonDocument(resp).toJson(QJsonDocument::Compact));
+        }
+
+        if (host == QLatin1String("sellingpartnerapi-fe.amazon.com")) {
+            const QJsonObject resp{
+                {QStringLiteral("items"), QJsonArray{
+                    QJsonObject{
+                        {QStringLiteral("sku"), QStringLiteral("CJNS254580335IR")},
+                        {QStringLiteral("summaries"), QJsonArray{
+                            QJsonObject{{QStringLiteral("marketplaceId"), QStringLiteral("A1VC38T7YXB528")},
+                                        {QStringLiteral("asin"), QStringLiteral("B0FY6LWVG2")},
+                                        {QStringLiteral("productType"), QStringLiteral("SHOES")}},
+                        }},
+                        {QStringLiteral("offers"), QJsonArray{
+                            QJsonObject{{QStringLiteral("marketplaceId"), QStringLiteral("A1VC38T7YXB528")},
+                                        {QStringLiteral("offerType"), QStringLiteral("B2C")},
+                                        {QStringLiteral("price"), QJsonObject{{QStringLiteral("amount"), QStringLiteral("5980")}}}},
+                        }},
+                    },
+                }},
+            };
+            return new FakeReply(req, 200, QJsonDocument(resp).toJson(QJsonDocument::Compact));
+        }
+
+        // NA: no -FBM offer exists yet -> empty items array.
+        return new FakeReply(req, 200, R"({"items":[]})");
+    });
+
+    AmazonPricingApi pricingApi(QStringLiteral("cid"), QStringLiteral("csec"),
+                                QStringLiteral("eu-rt"), QStringLiteral("na-rt"),
+                                QStringLiteral("SELLER_EU"), QStringLiteral("SELLER_NA"));
+    pricingApi.setJapanCredentials(QStringLiteral("jp-rt"), QStringLiteral("SELLER_JP"));
+    pricingApi.setNetworkAccessManager(&nam);
+    pricingApi.setMinIntervalMsForTests(0);
+
+    QHash<QString, QHash<QString, AmazonPricingApi::BatchListingResult>> merged;
+    for (const auto &b : batches) {
+        QStringList mpIds;
+        for (const auto &m : b.markets)
+            mpIds << m.id;
+        QHash<QString, QHash<QString, AmazonPricingApi::BatchListingResult>> regOut;
+        runCoroBlocking([&] { return pricingApi.fetchListingsBatch(mpIds, b.skus, &regOut); });
+        QCOMPARE(pricingApi.lastError(), QString());
+        for (auto it = regOut.cbegin(); it != regOut.cend(); ++it) {
+            auto &dest = merged[it.key()];
+            for (auto mit = it.value().cbegin(); mit != it.value().cend(); ++mit)
+                dest.insert(mit.key(), mit.value());
+        }
+    }
+
+    QVERIFY(hostsCalled.contains(QStringLiteral("sellingpartnerapi-eu.amazon.com")));
+    QVERIFY(hostsCalled.contains(QStringLiteral("sellingpartnerapi-na.amazon.com")));
+    QVERIFY(hostsCalled.contains(QStringLiteral("sellingpartnerapi-fe.amazon.com")));
+
+    model.upsertCatalogListings(markets, merged, now);
+
+    // After on-demand refresh: 0 warnings! FR is PATCH (exists), DE/US/JP are PUT with exact local prices!
+    QStringList postWarnings;
+    const auto postPlan = model.buildFbmSyncPlan(markets, cjVariants, &postWarnings);
+    QCOMPARE(postWarnings.size(), 0);
+    QCOMPARE(postPlan.size(), 1);
+    QCOMPARE(postPlan[0].status, TreeAmzFbmOfferModel::FbmSyncRow::Status::CreateAndUpdateQty);
+    QCOMPARE(postPlan[0].putCount(), 3);
+    QCOMPARE(postPlan[0].patchCount(), 1);
+
+    QHash<QString, TreeAmzFbmOfferModel::FbmOfferAction> actByCountry;
+    for (const auto &a : postPlan[0].actions)
+        actByCountry.insert(a.country, a);
+    QCOMPARE(actByCountry.value(QStringLiteral("FR")).kind, TreeAmzFbmOfferModel::FbmOfferAction::UpdateQtyPatch);
+    QCOMPARE(actByCountry.value(QStringLiteral("FR")).targetQuantity, 1);
+    QCOMPARE(actByCountry.value(QStringLiteral("DE")).kind, TreeAmzFbmOfferModel::FbmOfferAction::CreateOfferPut);
+    QCOMPARE(actByCountry.value(QStringLiteral("DE")).fbmLocalPrice, 49.99);
+    QCOMPARE(actByCountry.value(QStringLiteral("US")).kind, TreeAmzFbmOfferModel::FbmOfferAction::CreateOfferPut);
+    QCOMPARE(actByCountry.value(QStringLiteral("US")).fbmLocalPrice, 41.53);
+    QCOMPARE(actByCountry.value(QStringLiteral("JP")).kind, TreeAmzFbmOfferModel::FbmOfferAction::CreateOfferPut);
+    QCOMPARE(actByCountry.value(QStringLiteral("JP")).fbmLocalPrice, 7768.60);
+
+    // Subsequent refresh call within TTL requires 0 SP-API batches!
+    const auto secondBatches = model.collectListingRefreshPlan(markets, cjVariants, now + 60);
+    QCOMPARE(secondBatches.size(), 0);
+
+    // Regression: finishing PricingProgressDialog before closing must NOT flip *cancelled to true
+    // (closing while m_running==true cancels and skips DialogConfirmFbmSync).
+    {
+        auto cancelled = std::make_shared<bool>(false);
+        auto *dlg = new PricingProgressDialog(nullptr, cancelled);
+        dlg->show();
+        dlg->finish(QStringLiteral("Done"), true);
+        dlg->close();
+        QVERIFY2(!*cancelled, "Programmatic finish()+close() must not set *cancelled");
+    }
+
+    // Regression: repeated HTTP 400 on a region (e.g. JP) aborts fallback early instead of hammering all SKUs.
+    {
+        int jpCalls = 0;
+        FakeNam failNam([&](QNetworkAccessManager::Operation, const QNetworkRequest &req, const QByteArray &) -> QNetworkReply * {
+            if (req.url().path().contains(QStringLiteral("o2/token")))
+                return new FakeReply(req, 200, R"({"access_token":"tok-ok","expires_in":3600})");
+            ++jpCalls;
+            return new FakeReply(req, 400, R"({"errors":[{"code":"InvalidInput","message":"Invalid sellerId"}]})");
+        });
+        AmazonPricingApi jpFailApi(QStringLiteral("cid"), QStringLiteral("csec"),
+                                   QString(), QString(), QString(), QString());
+        jpFailApi.setJapanCredentials(QStringLiteral("jp-rt"), QStringLiteral("BAD_JP"));
+        jpFailApi.setNetworkAccessManager(&failNam);
+        jpFailApi.setMinIntervalMsForTests(0);
+
+        QStringList tenSkus;
+        for (int i = 0; i < 10; ++i)
+            tenSkus << QStringLiteral("SKU-%1").arg(i);
+        QHash<QString, QHash<QString, AmazonPricingApi::BatchListingResult>> out;
+        QStringList logs;
+        runCoroBlocking([&] {
+            return jpFailApi.fetchListingsBatch({QStringLiteral("A1VC38T7YXB528")}, tenSkus, &out, {},
+                                                [&](const QString &m) { logs << m; });
+        });
+        // 1 batch call + at most 2 single-SKU fallback calls = 3 total (not 11!).
+        QVERIFY2(jpCalls <= 3, qPrintable(QStringLiteral("Expected <= 3 calls, got %1").arg(jpCalls)));
+        QVERIFY(logs.join(QLatin1Char('\n')).contains(QStringLiteral("Invalid sellerId")));
+    }
 }
 
 QTEST_MAIN(AmzFbmOfferTests)

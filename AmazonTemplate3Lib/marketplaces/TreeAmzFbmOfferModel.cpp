@@ -828,6 +828,664 @@ TreeAmzFbmOfferModel::plannedFbmActions(const QList<Pricing::Market> &targetMark
     return actions;
 }
 
+TreeAmzFbmOfferModel::CjStockAggregation
+TreeAmzFbmOfferModel::aggregateCjPrivateStock(const QList<CjDropshippingApi::PrivateStock> &rawRows,
+                                              const CjSkuMappingStore *mappingStore)
+{
+    CjStockAggregation out;
+    QSet<QString> seenUids;
+    QHash<QString, int> variantIdxByCanon;
+
+    for (const auto &ps : rawRows) {
+        const QString uid = ps.uid.trimmed();
+        if (!uid.isEmpty()) {
+            if (seenUids.contains(uid))
+                continue;
+            seenUids.insert(uid);
+        }
+        if (ps.available <= 0)
+            continue;
+        const QString vid = ps.vid.trimmed();
+        const QString sku = ps.sku.trimmed();
+        if (vid.isEmpty() && sku.isEmpty())
+            continue;
+
+        const QString canon = !vid.isEmpty()
+                                  ? (QStringLiteral("vid:") + vid.toLower())
+                                  : (QStringLiteral("sku:") + sku.toLower());
+        int idx = variantIdxByCanon.value(canon, -1);
+        if (idx < 0) {
+            idx = out.variants.size();
+            variantIdxByCanon.insert(canon, idx);
+            CjDropshippingApi::PrivateStock agg = ps;
+            agg.uid            = uid;
+            agg.privateOrderId = ps.privateOrderId.trimmed();
+            agg.vid            = vid;
+            agg.pid            = ps.pid.trimmed();
+            agg.sku            = sku;
+            agg.storageId      = ps.storageId.trimmed();
+            agg.productName    = ps.productName.trimmed();
+            agg.variantKey     = ps.variantKey.trimmed();
+            agg.imageUrl       = ps.imageUrl.trimmed();
+            out.variants.append(std::move(agg));
+        } else {
+            auto &agg = out.variants[idx];
+            agg.available    += ps.available;
+            agg.lockQuantity += qMax(0, ps.lockQuantity);
+            if (agg.sku.isEmpty() && !sku.isEmpty())                 agg.sku = sku;
+            if (agg.pid.isEmpty() && !ps.pid.trimmed().isEmpty())    agg.pid = ps.pid.trimmed();
+            if (agg.storageId.isEmpty() && !ps.storageId.isEmpty())  agg.storageId = ps.storageId.trimmed();
+            if (agg.productName.isEmpty() && !ps.productName.isEmpty()) agg.productName = ps.productName.trimmed();
+            if (agg.variantKey.isEmpty() && !ps.variantKey.isEmpty())   agg.variantKey = ps.variantKey.trimmed();
+            if (agg.imageUrl.isEmpty() && !ps.imageUrl.isEmpty())    agg.imageUrl = ps.imageUrl.trimmed();
+        }
+    }
+
+    // Index stock by unique lowercased keys per aggregated variant so an Amazon SKU identical
+    // to the CJ variant SKU (e.g. CJNS254580323WD) is credited ONCE, never double-counted.
+    for (const auto &v : out.variants) {
+        QSet<QString> uniqueKeys;
+        if (!v.vid.isEmpty())
+            uniqueKeys.insert(v.vid.toLower());
+        if (!v.sku.isEmpty())
+            uniqueKeys.insert(v.sku.toLower());
+        if (mappingStore) {
+            const QStringList amzSkus = mappingStore->amazonSkusForCj(v.vid, v.sku);
+            for (const QString &amzSku : amzSkus) {
+                const QString k = amzSku.trimmed().toLower();
+                if (!k.isEmpty())
+                    uniqueKeys.insert(k);
+            }
+        }
+        for (const QString &k : uniqueKeys)
+            out.stockByKeyLower[k] = out.stockByKeyLower.value(k, 0) + v.available;
+    }
+
+    return out;
+}
+
+QList<TreeAmzFbmOfferModel::FbmSyncRow>
+TreeAmzFbmOfferModel::buildFbmSyncPlan(const QList<Pricing::Market> &targetMarkets,
+                                       const QList<CjDropshippingApi::PrivateStock> &cjStockVariants,
+                                       QStringList *warningsOut) const
+{
+    // 1. Index ALL catalog rows (ignoring current buying-tree filter and check states).
+    QHash<QString, const Pricing::Row *> baseRowByLower;
+    QHash<QString, const Pricing::Row *> fbmRowByBaseLower;
+    QHash<QString, QSet<QString>> existingFbmMarketsByBaseLower = m_extraExistingFbmMarkets;
+
+    for (const auto &row : m_allRows) {
+        const QString sku = row.sku.trimmed();
+        if (sku.isEmpty() || AmazonCatalogApi::isRefurbishedSku(sku))
+            continue;
+        if (isFbmSku(sku)) {
+            const QString baseLower = baseSkuFromFbm(sku).toLower();
+            if (!fbmRowByBaseLower.contains(baseLower))
+                fbmRowByBaseLower.insert(baseLower, &row);
+            for (auto it = row.listings.cbegin(); it != row.listings.cend(); ++it) {
+                if (it.value().exists)
+                    existingFbmMarketsByBaseLower[baseLower].insert(it.key());
+            }
+        } else {
+            const QString baseLower = sku.toLower();
+            if (!baseRowByLower.contains(baseLower))
+                baseRowByLower.insert(baseLower, &row);
+        }
+    }
+
+    QSet<QString> visibleSkusLower;
+    for (const auto &g : m_groups) {
+        for (const auto &ch : g.children)
+            visibleSkusLower.insert(ch.sku.trimmed().toLower());
+    }
+
+    auto planActionsForCatalogRow = [&](const Pricing::Row *baseRow,
+                                        const Pricing::Row *fbmRow,
+                                        const QString &baseSkuFallback,
+                                        int cjQty,
+                                        FbmSyncRow &syncRow) {
+        const Pricing::Row *metaRow = baseRow ? baseRow : fbmRow;
+        const QString baseSku = baseRow ? baseRow->sku.trimmed() : baseSkuFallback;
+        const QString baseLower = baseSku.toLower();
+        const QString fbmSku = fbmSkuForBase(baseSku);
+
+        syncRow.baseSku         = baseSku;
+        syncRow.fbmSku          = fbmSku;
+        syncRow.inCurrentFilter = visibleSkusLower.contains(baseLower);
+        if (metaRow) {
+            syncRow.asin        = !metaRow->asin.trimmed().isEmpty() ? metaRow->asin.trimmed()
+                                                                     : (fbmRow ? fbmRow->asin.trimmed() : QString());
+            syncRow.title       = !metaRow->title().isEmpty() ? metaRow->title()
+                                                              : (fbmRow ? fbmRow->title() : QString());
+            syncRow.productType = !metaRow->productType.trimmed().isEmpty() ? metaRow->productType.trimmed()
+                                                                            : (fbmRow ? fbmRow->productType.trimmed() : QString());
+            syncRow.color       = metaRow->color.trimmed();
+            syncRow.sizeFr      = metaRow->sizeFr.trimmed();
+            syncRow.imagePath   = !metaRow->imagePath.isEmpty() ? metaRow->imagePath
+                                                                : (fbmRow ? fbmRow->imagePath : QString());
+        }
+
+        const QSet<QString> existingFbmMarkets = existingFbmMarketsByBaseLower.value(baseLower);
+
+        for (const Pricing::Market &m : targetMarkets) {
+            if (!m.enabled)
+                continue;
+
+            const bool fbmExists = existingFbmMarkets.contains(m.id);
+            const Pricing::Listing baseListing = baseRow ? baseRow->listings.value(m.id) : Pricing::Listing{};
+            const Pricing::Listing fbmListing  = fbmRow ? fbmRow->listings.value(m.id) : Pricing::Listing{};
+            QString pt = baseListing.productType.trimmed();
+            if (pt.isEmpty() && !syncRow.productType.isEmpty())
+                pt = syncRow.productType;
+            if (pt.isEmpty())
+                pt = fbmListing.productType.trimmed();
+
+            if (fbmExists) {
+                if (pt.isEmpty()) {
+                    const QString w = tr("%1 (%2): skipped FBM quantity PATCH — unknown productType.")
+                                          .arg(fbmSku, m.country);
+                    syncRow.warnings.append(w);
+                    if (warningsOut) warningsOut->append(w);
+                    continue;
+                }
+                FbmOfferAction a;
+                a.kind           = FbmOfferAction::UpdateQtyPatch;
+                a.baseSku        = baseSku;
+                a.fbmSku         = fbmSku;
+                a.asin           = syncRow.asin;
+                a.productType    = pt;
+                a.marketplaceId  = m.id;
+                a.country        = m.country;
+                a.currency       = m.currency;
+                a.fbaLocalPrice  = baseListing.price;
+                a.targetQuantity = qMax(0, cjQty);
+                syncRow.actions.append(a);
+                continue;
+            }
+
+            if (cjQty <= 0)
+                continue;
+            if (syncRow.asin.isEmpty()) {
+                const QString w = tr("%1 (%2): skipped new FBM offer — missing ASIN.").arg(fbmSku, m.country);
+                syncRow.warnings.append(w);
+                if (warningsOut) warningsOut->append(w);
+                continue;
+            }
+            if (!baseListing.exists || !Pricing::validPrice(baseListing.price)) {
+                const QString w = tr("%1 (%2): skipped new FBM offer — base FBA SKU has no price on %2.")
+                                      .arg(fbmSku, m.country);
+                syncRow.warnings.append(w);
+                if (warningsOut) warningsOut->append(w);
+                continue;
+            }
+            if (pt.isEmpty()) {
+                const QString w = tr("%1 (%2): skipped new FBM offer — missing productType.").arg(fbmSku, m.country);
+                syncRow.warnings.append(w);
+                if (warningsOut) warningsOut->append(w);
+                continue;
+            }
+
+            const double fbmPrice = computeFbmPrice(baseListing.price, pt, m.currency, m.rate,
+                                                    m_priceDeltaEurByType);
+            if (fbmPrice <= 0.0) {
+                const QString w = tr("%1 (%2): skipped new FBM offer — missing ECB EUR→%3 exchange rate.")
+                                      .arg(fbmSku, m.country, m.currency);
+                syncRow.warnings.append(w);
+                if (warningsOut) warningsOut->append(w);
+                continue;
+            }
+
+            FbmOfferAction a;
+            a.kind           = FbmOfferAction::CreateOfferPut;
+            a.baseSku        = baseSku;
+            a.fbmSku         = fbmSku;
+            a.asin           = syncRow.asin;
+            a.productType    = pt;
+            a.marketplaceId  = m.id;
+            a.country        = m.country;
+            a.currency       = m.currency;
+            a.fbaLocalPrice  = baseListing.price;
+            a.fbmLocalPrice  = fbmPrice;
+            a.targetQuantity = cjQty;
+            syncRow.actions.append(a);
+        }
+
+        const int puts = syncRow.putCount();
+        const int patches = syncRow.patchCount();
+        if (puts > 0 && patches > 0)
+            syncRow.status = FbmSyncRow::Status::CreateAndUpdateQty;
+        else if (puts > 0)
+            syncRow.status = FbmSyncRow::Status::CreateOnly;
+        else if (patches > 0)
+            syncRow.status = FbmSyncRow::Status::UpdateQtyOnly;
+        else
+            syncRow.status = FbmSyncRow::Status::SkippedNoEligible;
+    };
+
+    QList<FbmSyncRow> plan;
+    QSet<QString> coveredBaseSkusLower;
+
+    // 2. Pass A: Every CJ private-inventory variant with available > 0.
+    if (!cjStockVariants.isEmpty()) {
+        // Re-aggregate defensively in case caller passed raw unaggregated rows.
+        const auto agg = aggregateCjPrivateStock(cjStockVariants, m_mappingStore);
+
+        for (const auto &ps : agg.variants) {
+            if (ps.available <= 0)
+                continue;
+
+            QStringList matchedBaseSkus;
+            QSet<QString> seenBaseLower;
+            auto addMatch = [&](const QString &sku) {
+                const QString trimmed = sku.trimmed();
+                const QString low = trimmed.toLower();
+                if (!low.isEmpty() && !seenBaseLower.contains(low)) {
+                    seenBaseLower.insert(low);
+                    matchedBaseSkus.append(trimmed);
+                }
+            };
+
+            if (m_mappingStore) {
+                for (const QString &amzSku : m_mappingStore->amazonSkusForCj(ps.vid, ps.sku))
+                    addMatch(amzSku);
+            }
+            if (!ps.sku.isEmpty() && baseRowByLower.contains(ps.sku.toLower()))
+                addMatch(baseRowByLower.value(ps.sku.toLower())->sku);
+
+            if (matchedBaseSkus.isEmpty()) {
+                FbmSyncRow row;
+                row.cjSku         = !ps.sku.isEmpty() ? ps.sku : ps.vid;
+                row.cjVid         = ps.vid;
+                row.cjPid         = ps.pid;
+                row.cjProductName = ps.productName;
+                row.cjVariantKey  = ps.variantKey;
+                row.imageUrl      = ps.imageUrl;
+                row.cjQuantity    = ps.available;
+                row.status        = FbmSyncRow::Status::UnmappedNotInCatalog;
+                const QString w   = tr("%1: CJ SKU in stock (qty=%2) is not mapped to any Amazon SKU in catalog.")
+                                        .arg(row.cjSku)
+                                        .arg(ps.available);
+                row.warnings.append(w);
+                if (warningsOut) warningsOut->append(w);
+                plan.append(std::move(row));
+                continue;
+            }
+
+            for (const QString &amzSku : matchedBaseSkus) {
+                const QString baseLower = amzSku.toLower();
+                if (coveredBaseSkusLower.contains(baseLower))
+                    continue;
+                const Pricing::Row *baseRow = baseRowByLower.value(baseLower, nullptr);
+                const Pricing::Row *fbmRow  = fbmRowByBaseLower.value(baseLower, nullptr);
+
+                FbmSyncRow row;
+                row.cjSku         = !ps.sku.isEmpty() ? ps.sku : ps.vid;
+                row.cjVid         = ps.vid;
+                row.cjPid         = ps.pid;
+                row.cjProductName = ps.productName;
+                row.cjVariantKey  = ps.variantKey;
+                row.imageUrl      = ps.imageUrl;
+                // Use combined stock if multiple CJ variants mapped to the same Amazon SKU.
+                const int effectiveQty = qMax(ps.available, agg.stockByKeyLower.value(baseLower, ps.available));
+                row.cjQuantity    = effectiveQty;
+
+                if (!baseRow && !fbmRow) {
+                    row.baseSku = amzSku;
+                    row.fbmSku  = fbmSkuForBase(amzSku);
+                    row.status  = FbmSyncRow::Status::UnmappedNotInCatalog;
+                    const QString w = tr("%1 (mapped to %2): not found in cached Amazon catalog — click Retrieve data.")
+                                          .arg(row.cjSku, amzSku);
+                    row.warnings.append(w);
+                    if (warningsOut) warningsOut->append(w);
+                } else {
+                    planActionsForCatalogRow(baseRow, fbmRow, amzSku, effectiveQty, row);
+                }
+                coveredBaseSkusLower.insert(baseLower);
+                plan.append(std::move(row));
+            }
+        }
+    } else {
+        // Cached fallback when live CJ variant list wasn't fetched.
+        QStringList baseKeys = baseRowByLower.keys();
+        baseKeys.sort();
+        for (const QString &baseLower : baseKeys) {
+            const Pricing::Row *baseRow = baseRowByLower.value(baseLower);
+            CjSkuMapping mapping;
+            if (m_mappingStore)
+                mapping = m_mappingStore->mappingFor(baseRow->sku);
+
+            int cjQty = m_cjStockBySkuLower.value(baseLower, -1);
+            if (cjQty < 0 && !mapping.cjVariantSku.isEmpty())
+                cjQty = m_cjStockBySkuLower.value(mapping.cjVariantSku.toLower(), -1);
+            if (cjQty < 0 && !mapping.cjVid.isEmpty())
+                cjQty = m_cjStockBySkuLower.value(mapping.cjVid.toLower(), -1);
+            if (cjQty <= 0)
+                continue;
+
+            FbmSyncRow row;
+            row.cjSku         = !mapping.cjVariantSku.isEmpty() ? mapping.cjVariantSku : baseRow->sku;
+            row.cjVid         = mapping.cjVid;
+            row.cjPid         = mapping.cjPid;
+            row.cjVariantKey  = mapping.variantLabel;
+            row.cjQuantity    = cjQty;
+            planActionsForCatalogRow(baseRow, fbmRowByBaseLower.value(baseLower, nullptr),
+                                     baseRow->sku, cjQty, row);
+            coveredBaseSkusLower.insert(baseLower);
+            plan.append(std::move(row));
+        }
+    }
+
+    // 3. Pass B: Existing <sku>-FBM offers whose CJ stock is now 0 (PATCH qty -> 0).
+    QStringList fbmBaseKeys = existingFbmMarketsByBaseLower.keys();
+    fbmBaseKeys.sort();
+    for (const QString &baseLower : fbmBaseKeys) {
+        if (coveredBaseSkusLower.contains(baseLower))
+            continue;
+        const QSet<QString> existingMps = existingFbmMarketsByBaseLower.value(baseLower);
+        bool anyEnabledTarget = false;
+        for (const Pricing::Market &m : targetMarkets) {
+            if (m.enabled && existingMps.contains(m.id)) {
+                anyEnabledTarget = true;
+                break;
+            }
+        }
+        if (!anyEnabledTarget)
+            continue;
+
+        const Pricing::Row *baseRow = baseRowByLower.value(baseLower, nullptr);
+        const Pricing::Row *fbmRow  = fbmRowByBaseLower.value(baseLower, nullptr);
+        const QString baseSku = baseRow ? baseRow->sku.trimmed()
+                                        : (fbmRow ? baseSkuFromFbm(fbmRow->sku) : baseLower.toUpper());
+        CjSkuMapping mapping;
+        if (m_mappingStore)
+            mapping = m_mappingStore->mappingFor(baseSku);
+
+        FbmSyncRow row;
+        row.cjSku        = mapping.cjVariantSku;
+        row.cjVid        = mapping.cjVid;
+        row.cjPid        = mapping.cjPid;
+        row.cjVariantKey = mapping.variantLabel;
+        row.cjQuantity   = 0;
+        planActionsForCatalogRow(baseRow, fbmRow, baseSku, 0, row);
+        if (!row.actions.isEmpty() || !row.warnings.isEmpty()) {
+            coveredBaseSkusLower.insert(baseLower);
+            plan.append(std::move(row));
+        }
+    }
+
+    // 4. Deterministic display order:
+    //    (0) Actionable in-stock CJ SKUs (Create / Create+Update / Update qty > 0)
+    //    (1) Existing FBM offers being zeroed (qty == 0)
+    //    (2) Skipped (no eligible market)
+    //    (3) Unmapped / not in catalog
+    auto rankOf = [](const FbmSyncRow &r) {
+        if (r.hasActions() && r.cjQuantity > 0) return 0;
+        if (r.hasActions() && r.cjQuantity <= 0) return 1;
+        if (r.status == FbmSyncRow::Status::SkippedNoEligible) return 2;
+        return 3;
+    };
+    std::stable_sort(plan.begin(), plan.end(), [&](const FbmSyncRow &a, const FbmSyncRow &b) {
+        const int ra = rankOf(a), rb = rankOf(b);
+        if (ra != rb)
+            return ra < rb;
+        const QString ka = !a.cjSku.isEmpty() ? a.cjSku : a.baseSku;
+        const QString kb = !b.cjSku.isEmpty() ? b.cjSku : b.baseSku;
+        return ka.compare(kb, Qt::CaseInsensitive) < 0;
+    });
+
+    return plan;
+}
+
+QList<TreeAmzFbmOfferModel::ListingRefreshBatch>
+TreeAmzFbmOfferModel::collectListingRefreshPlan(
+    const QList<Pricing::Market> &targetMarkets,
+    const QList<CjDropshippingApi::PrivateStock> &cjStockVariants,
+    qint64 nowEpochSecs,
+    qint64 ttlSeconds) const
+{
+    auto accountKeyForMarket = [](const Pricing::Market &m) -> QString {
+        if (m.id == QLatin1String("A1VC38T7YXB528"))
+            return QStringLiteral("JP");
+        if (m.id == QLatin1String("A2VIGQ35RCS4UG"))
+            return QStringLiteral("AE");
+        if (m.id == QLatin1String("A17E79C6D8DWNP"))
+            return QStringLiteral("SA");
+        if (m.continent == QLatin1String("Americas"))
+            return QStringLiteral("NA");
+        return QStringLiteral("EU");
+    };
+
+    QHash<QString, QList<Pricing::Market>> marketsByAccount;
+    QStringList accountOrder;
+    for (const Pricing::Market &m : targetMarkets) {
+        if (!m.enabled)
+            continue;
+        const QString acct = accountKeyForMarket(m);
+        if (!marketsByAccount.contains(acct))
+            accountOrder.append(acct);
+        marketsByAccount[acct].append(m);
+    }
+    if (accountOrder.isEmpty())
+        return {};
+
+    // Index existing catalog rows (both base and -FBM).
+    QHash<QString, const Pricing::Row *> baseRowByLower;
+    QHash<QString, const Pricing::Row *> fbmRowByLower;
+    for (const auto &row : m_allRows) {
+        const QString sku = row.sku.trimmed();
+        if (sku.isEmpty() || AmazonCatalogApi::isRefurbishedSku(sku))
+            continue;
+        if (isFbmSku(sku)) {
+            if (!fbmRowByLower.contains(sku.toLower()))
+                fbmRowByLower.insert(sku.toLower(), &row);
+        } else {
+            if (!baseRowByLower.contains(sku.toLower()))
+                baseRowByLower.insert(sku.toLower(), &row);
+        }
+    }
+
+    // Collect all unique Amazon base SKUs corresponding to stocked CJ variants (qty > 0).
+    QStringList targetBaseSkus;
+    QSet<QString> seenBaseLower;
+    auto addBaseSku = [&](const QString &sku) {
+        const QString trimmed = sku.trimmed();
+        const QString low = trimmed.toLower();
+        if (!low.isEmpty() && !isFbmSku(trimmed) && !seenBaseLower.contains(low)) {
+            seenBaseLower.insert(low);
+            targetBaseSkus.append(trimmed);
+        }
+    };
+
+    if (!cjStockVariants.isEmpty()) {
+        const auto agg = aggregateCjPrivateStock(cjStockVariants, m_mappingStore);
+        for (const auto &ps : agg.variants) {
+            if (ps.available <= 0)
+                continue;
+            bool anyMatch = false;
+            if (m_mappingStore) {
+                for (const QString &amzSku : m_mappingStore->amazonSkusForCj(ps.vid, ps.sku)) {
+                    addBaseSku(amzSku);
+                    anyMatch = true;
+                }
+            }
+            if (!ps.sku.isEmpty() && baseRowByLower.contains(ps.sku.toLower())) {
+                addBaseSku(baseRowByLower.value(ps.sku.toLower())->sku);
+                anyMatch = true;
+            }
+            if (!anyMatch && !ps.sku.isEmpty())
+                addBaseSku(ps.sku);
+        }
+    } else {
+        QStringList baseKeys = baseRowByLower.keys();
+        baseKeys.sort();
+        for (const QString &baseLower : baseKeys) {
+            const Pricing::Row *row = baseRowByLower.value(baseLower);
+            CjSkuMapping mapping;
+            if (m_mappingStore)
+                mapping = m_mappingStore->mappingFor(row->sku);
+            int cjQty = m_cjStockBySkuLower.value(baseLower, -1);
+            if (cjQty < 0 && !mapping.cjVariantSku.isEmpty())
+                cjQty = m_cjStockBySkuLower.value(mapping.cjVariantSku.toLower(), -1);
+            if (cjQty < 0 && !mapping.cjVid.isEmpty())
+                cjQty = m_cjStockBySkuLower.value(mapping.cjVid.toLower(), -1);
+            if (cjQty > 0)
+                addBaseSku(row->sku);
+        }
+    }
+
+    if (targetBaseSkus.isEmpty())
+        return {};
+
+    auto isFresh = [&](const Pricing::Listing &l) {
+        return l.fetched > 0 && (nowEpochSecs - l.fetched) <= ttlSeconds;
+    };
+
+    QList<ListingRefreshBatch> batches;
+    for (const QString &acct : accountOrder) {
+        const auto &regMarkets = marketsByAccount.value(acct);
+        QStringList skusToFetch;
+        QSet<QString> seenSkuLower;
+        auto addFetchSku = [&](const QString &sku) {
+            const QString low = sku.toLower();
+            if (!low.isEmpty() && !seenSkuLower.contains(low)) {
+                seenSkuLower.insert(low);
+                skusToFetch.append(sku);
+            }
+        };
+
+        for (const QString &baseSku : targetBaseSkus) {
+            const QString baseLower = baseSku.toLower();
+            const Pricing::Row *baseRow = baseRowByLower.value(baseLower, nullptr);
+
+            bool needBase = (!baseRow);
+            if (!needBase) {
+                for (const Pricing::Market &m : regMarkets) {
+                    const auto l = baseRow->listings.value(m.id);
+                    const bool hasValidPrice = l.exists && Pricing::validPrice(l.price);
+                    if (!hasValidPrice && !isFresh(l)) {
+                        needBase = true;
+                        break;
+                    }
+                }
+            }
+            if (needBase)
+                addFetchSku(baseSku);
+
+            const QString fbmSku = fbmSkuForBase(baseSku);
+            const Pricing::Row *fbmRow = fbmRowByLower.value(fbmSku.toLower(), nullptr);
+            const QSet<QString> extraFbmMps = m_extraExistingFbmMarkets.value(baseLower);
+            bool needFbm = (!fbmRow);
+            if (!needFbm) {
+                for (const Pricing::Market &m : regMarkets) {
+                    if (extraFbmMps.contains(m.id))
+                        continue;
+                    const auto l = fbmRow->listings.value(m.id);
+                    if (!isFresh(l)) {
+                        needFbm = true;
+                        break;
+                    }
+                }
+            }
+            if (needFbm)
+                addFetchSku(fbmSku);
+        }
+
+        if (!skusToFetch.isEmpty()) {
+            ListingRefreshBatch b;
+            b.accountKey = acct;
+            b.markets    = regMarkets;
+            b.skus       = std::move(skusToFetch);
+            batches.append(std::move(b));
+        }
+    }
+    return batches;
+}
+
+void TreeAmzFbmOfferModel::upsertCatalogListings(
+    const QList<Pricing::Market> &markets,
+    const QHash<QString, QHash<QString, AmazonPricingApi::BatchListingResult>> &fetchedBySku,
+    qint64 fetchedUtc)
+{
+    if (fetchedBySku.isEmpty())
+        return;
+
+    QHash<QString, Pricing::Market> marketById;
+    for (const Pricing::Market &m : markets)
+        marketById.insert(m.id, m);
+
+    QHash<QString, int> rowIdxByLower;
+    rowIdxByLower.reserve(m_allRows.size());
+    for (int i = 0; i < m_allRows.size(); ++i) {
+        const QString low = m_allRows[i].sku.trimmed().toLower();
+        if (!low.isEmpty() && !rowIdxByLower.contains(low))
+            rowIdxByLower.insert(low, i);
+    }
+
+    bool anyChanged = false;
+    for (auto skuIt = fetchedBySku.cbegin(); skuIt != fetchedBySku.cend(); ++skuIt) {
+        const QString sku = skuIt.key().trimmed();
+        if (sku.isEmpty())
+            continue;
+        const QString skuLower = sku.toLower();
+        const auto &mpMap = skuIt.value();
+        if (mpMap.isEmpty())
+            continue;
+
+        bool anyExists = false;
+        for (auto mpIt = mpMap.cbegin(); mpIt != mpMap.cend(); ++mpIt) {
+            if (mpIt.value().exists) {
+                anyExists = true;
+                break;
+            }
+        }
+
+        int idx = rowIdxByLower.value(skuLower, -1);
+        if (idx < 0) {
+            if (!anyExists)
+                continue; // Do not add phantom rows for non-existent SKUs.
+            Pricing::Row newRow;
+            newRow.sku = sku;
+            idx = m_allRows.size();
+            m_allRows.append(std::move(newRow));
+            rowIdxByLower.insert(skuLower, idx);
+        }
+
+        Pricing::Row &row = m_allRows[idx];
+        for (auto mpIt = mpMap.cbegin(); mpIt != mpMap.cend(); ++mpIt) {
+            const auto mIt = marketById.constFind(mpIt.key());
+            if (mIt == marketById.constEnd())
+                continue;
+            const auto &res = mpIt.value();
+            const QString prevAsin        = row.asin;
+            const QString prevBrand       = row.brand;
+            const QString prevColor       = row.color;
+            const QString prevProductType = row.productType;
+            const QString prevGender      = row.gender;
+            const QString prevAge         = row.age;
+            const QString prevSizeFr      = row.sizeFr;
+            const QDate   prevCreated     = row.created;
+
+            Pricing::Listing listing = Pricing::parseListing(res.body, mIt->id, res.price, res.exists);
+            listing.fetched = fetchedUtc;
+            Pricing::applyListing(row, *mIt, listing);
+
+            // Preserve existing non-empty catalog metadata if a partial marketplace lacked it.
+            if (row.asin.isEmpty() && !prevAsin.isEmpty())               row.asin = prevAsin;
+            if (row.brand.isEmpty() && !prevBrand.isEmpty())             row.brand = prevBrand;
+            if (row.color.isEmpty() && !prevColor.isEmpty())             row.color = prevColor;
+            if (row.productType.isEmpty() && !prevProductType.isEmpty()) row.productType = prevProductType;
+            if (row.gender.isEmpty() && !prevGender.isEmpty())           row.gender = prevGender;
+            if (row.age.isEmpty() && !prevAge.isEmpty())                 row.age = prevAge;
+            if (row.sizeFr.isEmpty() && !prevSizeFr.isEmpty())           row.sizeFr = prevSizeFr;
+            if (!row.created.isValid() && prevCreated.isValid())         row.created = prevCreated;
+            anyChanged = true;
+        }
+    }
+
+    if (anyChanged)
+        rebuild(false);
+}
+
 QString TreeAmzFbmOfferModel::formatFbmPreview(const VariationItem &item, QString *tooltipOut) const
 {
     QStringList lines;

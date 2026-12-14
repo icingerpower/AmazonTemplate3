@@ -461,20 +461,35 @@ QCoro::Task<void> CjDropshippingApi::fetchPrivateInventory(QString storageId,
                 seenUids.insert(uid);
 
             PrivateStock ps;
-            ps.vid         = firstNonEmptyStr(o, {QStringLiteral("stanProductId"), QStringLiteral("vid"),
-                                                  QStringLiteral("variantId"), QStringLiteral("id")});
-            ps.pid         = firstNonEmptyStr(o, {QStringLiteral("productId"), QStringLiteral("pid")});
-            ps.sku         = firstNonEmptyStr(o, {QStringLiteral("sku"), QStringLiteral("variantSku")});
-            ps.storageId   = firstNonEmptyStr(o, {QStringLiteral("storageId"), QStringLiteral("warehouseId")});
+            ps.uid            = uid;
+            ps.privateOrderId = firstNonEmptyStr(o, {QStringLiteral("privateOrderId")});
+            ps.vid            = firstNonEmptyStr(o, {QStringLiteral("stanProductId"), QStringLiteral("vid"),
+                                                     QStringLiteral("variantId"), QStringLiteral("id")});
+            ps.pid            = firstNonEmptyStr(o, {QStringLiteral("productId"), QStringLiteral("pid")});
+            ps.sku            = firstNonEmptyStr(o, {QStringLiteral("sku"), QStringLiteral("variantSku")});
+            ps.storageId      = firstNonEmptyStr(o, {QStringLiteral("storageId"), QStringLiteral("warehouseId")});
             if (ps.storageId.isEmpty())
                 ps.storageId = cleanedStorage;
-            ps.available   = firstInt(o, {QStringLiteral("availableQuantity"), QStringLiteral("storageNum"),
-                                          QStringLiteral("availableNum"), QStringLiteral("privateInventory"),
-                                          QStringLiteral("inventory"), QStringLiteral("quantity")}, 0);
-            ps.productName = firstNonEmptyStr(o, {QStringLiteral("productName"), QStringLiteral("name"),
-                                                  QStringLiteral("productNameEn")});
-            ps.imageUrl    = firstNonEmptyStr(o, {QStringLiteral("productImg"), QStringLiteral("image"),
-                                                  QStringLiteral("bigImg")});
+            ps.available      = firstInt(o, {QStringLiteral("availableQuantity"), QStringLiteral("storageNum"),
+                                             QStringLiteral("availableNum"), QStringLiteral("privateInventory"),
+                                             QStringLiteral("inventory"), QStringLiteral("quantity")}, 0);
+            ps.lockQuantity   = firstInt(o, {QStringLiteral("lockQuantity")}, 0);
+            ps.productName    = firstNonEmptyStr(o, {QStringLiteral("productName"), QStringLiteral("name"),
+                                                     QStringLiteral("productNameEn")});
+            QStringList vals;
+            for (const QString &vk : {QStringLiteral("value1"), QStringLiteral("value2"), QStringLiteral("value3")}) {
+                const QString s = firstNonEmptyStr(o, {vk});
+                if (!s.isEmpty())
+                    vals << s;
+            }
+            if (vals.isEmpty()) {
+                const QString vk = firstNonEmptyStr(o, {QStringLiteral("variantKey")});
+                if (!vk.isEmpty())
+                    vals << vk;
+            }
+            ps.variantKey     = vals.join(QStringLiteral(" / "));
+            ps.imageUrl       = firstNonEmptyStr(o, {QStringLiteral("productImg"), QStringLiteral("image"),
+                                                     QStringLiteral("bigImg")});
             if (!ps.vid.isEmpty() || !ps.sku.isEmpty())
                 out->append(ps);
         }
@@ -499,33 +514,41 @@ QCoro::Task<void> CjDropshippingApi::fetchPrivateInventory(QString storageId,
         co_return;
     }
 
-    // No skuOrSpu keyword given: discover private-inventory order numbers via 7.10 order/list
-    // (orderType=2) and query outbound/product/query for each orderCode.
-    QJsonObject listReq;
-    listReq.insert(QStringLiteral("pageNum"), 1);
-    listReq.insert(QStringLiteral("pageSize"), 200);
-    listReq.insert(QStringLiteral("orderType"), 2);
-
-    QJsonObject listResp;
-    co_await _sendJson(QStringLiteral("POST"),
-                       QStringLiteral("/api2.0/v1/shopping/privateInventory/order/list"),
-                       listReq, true, &listResp);
-    if (!m_lastError.isEmpty())
-        co_return;
-
-    const QJsonArray orders = listResp.value(QStringLiteral("data")).toObject()
-                                  .value(QStringLiteral("content")).toArray();
+    // No skuOrSpu keyword given: discover all private-inventory order numbers via 7.10 order/list
+    // (orderType=2, paginated) and query outbound/product/query for each orderCode.
     QStringList orderCodes;
-    for (const QJsonValue &ov : orders) {
-        const QJsonObject oo = ov.toObject();
-        const QString orderCode = firstNonEmptyStr(oo, {QStringLiteral("orderCode"), QStringLiteral("orderId")});
-        const QString ordStorage = oo.value(QStringLiteral("storageId")).toString().trimmed();
-        if (orderCode.isEmpty())
-            continue;
-        if (!ordStorage.isEmpty() && ordStorage != cleanedStorage)
-            continue;
-        if (!orderCodes.contains(orderCode))
-            orderCodes.append(orderCode);
+    constexpr int kPageSize = 200;
+    constexpr int kMaxPages = 20;
+    for (int pageNum = 1; pageNum <= kMaxPages; ++pageNum) {
+        QJsonObject listReq;
+        listReq.insert(QStringLiteral("pageNum"), pageNum);
+        listReq.insert(QStringLiteral("pageSize"), kPageSize);
+        listReq.insert(QStringLiteral("orderType"), 2);
+
+        QJsonObject listResp;
+        co_await _sendJson(QStringLiteral("POST"),
+                           QStringLiteral("/api2.0/v1/shopping/privateInventory/order/list"),
+                           listReq, true, &listResp);
+        if (!m_lastError.isEmpty())
+            co_return;
+
+        const QJsonObject dataObj = listResp.value(QStringLiteral("data")).toObject();
+        const QJsonArray orders = dataObj.value(QStringLiteral("content")).toArray();
+        for (const QJsonValue &ov : orders) {
+            const QJsonObject oo = ov.toObject();
+            const QString orderCode = firstNonEmptyStr(oo, {QStringLiteral("orderCode"), QStringLiteral("orderId")});
+            const QString ordStorage = firstNonEmptyStr(oo, {QStringLiteral("storageId")});
+            if (orderCode.isEmpty())
+                continue;
+            if (!ordStorage.isEmpty() && ordStorage != cleanedStorage)
+                continue;
+            if (!orderCodes.contains(orderCode))
+                orderCodes.append(orderCode);
+        }
+
+        const int totalPages = firstInt(dataObj, {QStringLiteral("totalPages")}, 0);
+        if (orders.size() < kPageSize || (totalPages > 0 && pageNum >= totalPages))
+            break;
     }
 
     for (const QString &orderCode : orderCodes) {
