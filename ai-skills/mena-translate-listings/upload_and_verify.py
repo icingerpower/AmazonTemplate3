@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 import urllib.parse
@@ -141,6 +142,47 @@ def auto_fix_from_issues(
         msg = str(iss.get("message", ""))
         attr_names = iss.get("attributeNames") or []
 
+        # Rule 0: ERROR 8541 — Amazon catalog already owns this ASIN/EAN with a locked attribute value
+        # e.g. 'item_name' (Merchant [ar_AE: "..."] / Amazon [ar_AE: "برادايز ..."])
+        # or   'shapewear_size' (Merchant [as4: "numeric_6"] / Amazon [as4: "numeric_38"])
+        # or   'model_number' (Merchant ["..."] / Amazon ["..."])
+        if code == "8541" or "contradicts what is already in the amazon catalog" in msg.lower():
+            m8541 = re.findall(
+                r"'([a-z0-9_]+)'\s*\(Merchant\s*\[[^\]]*\]\s*/\s*Amazon\s*\[(?:([A-Za-z0-9_]+)\s*:\s*)?\"((?:\\.|[^\"])*)\"\]\)",
+                msg,
+            )
+            allowed_8541 = {
+                "item_name", "color", "model_name", "model_number", "style",
+                "manufacturer", "department", "fabric_type", "material",
+                "sole_material", "outer", "target_gender", "brand",
+                "shapewear_size", "apparel_size", "footwear_size",
+            }
+            for conflict_attr, amz_tag, amz_val in m8541:
+                amz_val = amz_val.replace('\\"', '"')
+                if conflict_attr not in allowed_8541 or conflict_attr not in attrs:
+                    continue
+                if conflict_attr == "brand":
+                    # Only align brand if it's a transliteration/casing of our own brands (Musuly / Pradize)
+                    low_b = amz_val.lower()
+                    if not any(tok in low_b for tok in ("musuly", "pradize", "موسولي", "برادايز")):
+                        continue
+                cur_list = attrs.get(conflict_attr)
+                if isinstance(cur_list, list) and cur_list and isinstance(cur_list[0], dict):
+                    if conflict_attr in ("shapewear_size", "apparel_size", "footwear_size"):
+                        cur_list[0]["size"] = amz_val
+                        if "size_class" in cur_list[0]:
+                            cur_list[0]["size_class"] = "numeric" if amz_val.startswith("numeric_") else "alpha"
+                        if amz_tag and "size_system" in cur_list[0]:
+                            cur_list[0]["size_system"] = amz_tag
+                        changed = True
+                        notes.append(f"Aligned catalog-locked '{conflict_attr}' (8541) to {amz_tag}:{amz_val}")
+                    elif "value" in cur_list[0]:
+                        cur_list[0]["value"] = amz_val
+                        if amz_tag and "language_tag" in cur_list[0]:
+                            cur_list[0]["language_tag"] = amz_tag
+                        changed = True
+                        notes.append(f"Aligned catalog-locked '{conflict_attr}' (8541) to Amazon value")
+
         # Rule 1: body_type/height_type disallowed on apparel_size (90248)
         if ("body_type" in msg or "height_type" in msg or "apparel_size" in attr_names) and (
             "not allowed" in msg.lower() or code == "90248"
@@ -188,7 +230,7 @@ def auto_fix_from_issues(
                     f"Attribute: {base_a}\n"
                     f"Current value JSON: {json.dumps(attrs.get(base_a), ensure_ascii=False)}\n"
                     f"Schema (items): {json.dumps(item_schema, ensure_ascii=False)[:6000]}\n\n"
-                    f"Preserve bilingual ar_AE + en_AE entries when language_tag is allowed.\n"
+                    f"Use ONLY the single marketplace language_tag ({item.get('language_tag', 'en_AE')}). NEVER mix en_AE and ar_AE on the same SKU.\n"
                     f"Return ONLY JSON: {{\"action\": \"replace\"|\"delete\", \"value\": [...]}}"
                 )
                 try:
@@ -418,26 +460,43 @@ def main() -> int:
 
         if args.preview:
             print(f"\n=== VALIDATION_PREVIEW (ZERO WRITE) on {mp_code} ({len(ordered)} SKUs) ===")
+            schema = fetch_ptd_schema(client, mp_code, pt, locale="DEFAULT")
+            any_repaired = False
             for item in ordered:
-                res = put_listing_item(
-                    client, mp_code, item["sku"], item["product_type"],
-                    item["attributes"], item["requirements"], validation_preview=True,
-                )
-                issues = res.get("issues") or []
-                errs = [x for x in issues if x.get("severity") == "ERROR"]
-                warns = [x for x in issues if x.get("severity") != "ERROR"]
-                print(
-                    f"  [PREVIEW] {item['sku']:22s} ({'PARENT' if item['is_parent'] else 'CHILD '}): "
-                    f"HTTP {res.get('_http_status')} status={res.get('status')} errors={len(errs)} warnings={len(warns)}"
-                )
-                for e in errs:
-                    print(f"      ERROR [{e.get('code')}] {e.get('attributeNames')}: {e.get('message')}")
+                for rnd in range(1, min(args.max_rounds, 3) + 1):
+                    res = put_listing_item(
+                        client, mp_code, item["sku"], item["product_type"],
+                        item["attributes"], item["requirements"], validation_preview=True,
+                    )
+                    issues = res.get("issues") or []
+                    errs = [x for x in issues if x.get("severity") == "ERROR"]
+                    warns = [x for x in issues if x.get("severity") != "ERROR"]
+                    print(
+                        f"  [PREVIEW r{rnd}] {item['sku']:22s} ({'PARENT' if item['is_parent'] else 'CHILD '}): "
+                        f"HTTP {res.get('_http_status')} status={res.get('status')} errors={len(errs)} warnings={len(warns)}"
+                    )
+                    _append_journal(journal_path, {
+                        "op": "preview", "mp": mp_code, "sku": item["sku"], "round": rnd,
+                        "http": res.get("_http_status"), "status": res.get("status"), "errors": len(errs),
+                    })
+                    if not errs:
+                        break
+                    for e in errs:
+                        print(f"      ERROR [{e.get('code')}] {e.get('attributeNames')}: {e.get('message')}")
+                    if rnd < min(args.max_rounds, 3):
+                        changed, notes = auto_fix_from_issues(item, errs, schema, openai_key)
+                        for n in notes:
+                            print(f"      -> PREVIEW AUTO-FIX: {n}")
+                        if changed:
+                            any_repaired = True
+                            time.sleep(0.5)
+                            continue
                     overall_ok = False
-                _append_journal(journal_path, {
-                    "op": "preview", "mp": mp_code, "sku": item["sku"],
-                    "http": res.get("_http_status"), "status": res.get("status"), "errors": len(errs),
-                })
+                    break
                 time.sleep(0.4)
+            if any_repaired:
+                pfile.write_text(json.dumps(ordered, ensure_ascii=False, indent=2), encoding="utf-8")
+                print(f"  [PREVIEW] Saved auto-repaired payload to {pfile}")
 
         if args.upload:
             print(f"\n=== Direct PUT Upload on {mp_code} ({len(ordered)} SKUs) ===")

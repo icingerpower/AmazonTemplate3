@@ -50,7 +50,7 @@ def _load_progress() -> Dict[str, Any]:
             return json.loads(PROGRESS_FILE.read_text(encoding="utf-8"))
         except Exception:
             pass
-    return {"updated_utc": "", "families": {}}
+    return {"updated_utc": "", "families": {}, "uploaded_skus": {"AE": [], "SA": []}}
 
 
 def _save_progress(prog: Dict[str, Any]) -> None:
@@ -130,6 +130,7 @@ def process_family(
     src = json.loads(src_file.read_text(encoding="utf-8"))
     result["parent_sku"] = (src.get("parent") or {}).get("sku", "")
     result["child_count"] = len(src.get("children") or [])
+    result["family_skus"] = [s for s in ([result["parent_sku"]] + [c.get("sku", "") for c in (src.get("children") or [])]) if s]
     result["product_type"] = (src.get("parent") or (src.get("children") or [{}])[0]).get("product_type", "")
 
     # Step 2: Translate (gpt-5.2, cached)
@@ -190,6 +191,9 @@ def main() -> int:
     manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     existing = _load_existing_skus(Path(args.existing))
     prog = _load_progress()
+    prog.setdefault("uploaded_skus", {"AE": [], "SA": []})
+    for mp_k in ("AE", "SA"):
+        existing[mp_k].update(prog["uploaded_skus"].get(mp_k) or [])
 
     markets = [m.strip().upper() for m in args.markets.split(",") if m.strip()]
     buckets = {b.strip().upper() for b in args.bucket.split(",") if b.strip()}
@@ -255,6 +259,12 @@ def main() -> int:
             "ts_utc": res["ts_utc"],
             "dir": res.get("dir", ""),
         }
+        if res["status"] == "DONE":
+            fskus = res.get("family_skus") or []
+            for mp_k in needed_mps:
+                existing[mp_k].update(fskus)
+                merged = sorted(set(prog["uploaded_skus"].get(mp_k) or []) | set(fskus))
+                prog["uploaded_skus"][mp_k] = merged
         _save_progress(prog)
         _append_journal(res)
 

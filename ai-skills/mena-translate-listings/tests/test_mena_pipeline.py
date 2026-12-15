@@ -18,6 +18,7 @@ import build_mena_payload
 import extract_family
 import spapi_auth
 import translate_mena
+import upload_and_verify
 
 
 class TestMenaPipeline(unittest.TestCase):
@@ -281,6 +282,82 @@ class TestMenaPipeline(unittest.TestCase):
         self.assertEqual(merged["canonical_color"], "Beige and black")
         self.assertEqual(merged["base_eur_price"], 25.99)
         self.assertEqual(len(merged["bullets_by_mp"]["FR"]), 5)
+
+    def test_us_as1_to_as4_and_single_language_invariant(self):
+        # US-only swimwear child (as1: numeric_6) must map to as4: numeric_38 (+32)
+        schema_sw = {
+            "properties": {
+                "shapewear_size": {
+                    "items": {
+                        "properties": {
+                            "size_system": {"enum": ["as4"]},
+                            "size_class": {"enum": ["numeric"]},
+                            "size": {"enum": ["numeric_36", "numeric_38", "numeric_40"]},
+                            "body_type": {"enum": ["regular"]},
+                            "height_type": {"enum": ["regular"]},
+                        }
+                    }
+                }
+            }
+        }
+        child_us = {
+            "sku": "CJYD210612408HS",
+            "target_gender": "female",
+            "sizes_by_mp": {"US": {"size_system": "as1", "size": "numeric_6", "size_class": "numeric"}},
+        }
+        comp, val = build_mena_payload._build_composite_size(
+            child_us, "A2VIGQ35RCS4UG", schema_sw["properties"]
+        )
+        self.assertEqual(comp, "shapewear_size")
+        self.assertEqual(val[0]["size_system"], "as4")
+        self.assertEqual(val[0]["size"], "numeric_38")
+
+        # APPAREL fallback `size` must emit ar_AE on SA (never hardcoded en_AE)
+        schema_app = {"properties": {"size": {"items": {"properties": {"value": {"type": "string"}}}}}}
+        child_app = {"sku": "CJYD196842503CX", "letter_size": "XL", "sizes_by_mp": {}}
+        comp_a, val_a = build_mena_payload._build_composite_size(
+            child_app, "A17E79C6D8DWNP", schema_app["properties"]
+        )
+        self.assertEqual(comp_a, "size")
+        self.assertEqual(val_a[0]["language_tag"], "ar_AE")
+
+        # Recursive sanitizer forces single marketplace language_tag everywhere
+        nested = {"a": [{"language_tag": "en_AE", "value": "x"}], "b": [{"inner": [{"language_tag": "en_AE"}]}]}
+        build_mena_payload._enforce_single_language_tag(nested, "ar_AE")
+        self.assertEqual(nested["a"][0]["language_tag"], "ar_AE")
+        self.assertEqual(nested["b"][0]["inner"][0]["language_tag"], "ar_AE")
+
+    def test_error_8541_auto_alignment(self):
+        # 1. Text attribute (item_name on SA BOOT)
+        item = {
+            "marketplace": "SA",
+            "marketplace_id": "A17E79C6D8DWNP",
+            "is_parent": False,
+            "language_tag": "ar_AE",
+            "attributes": {
+                "item_name": [{"value": "old title", "language_tag": "ar_AE", "marketplace_id": "A17E79C6D8DWNP"}],
+                "shapewear_size": [{"size_system": "as4", "size_class": "numeric", "size": "numeric_6", "marketplace_id": "A17E79C6D8DWNP"}],
+            },
+        }
+        issues = [
+            {
+                "severity": "ERROR",
+                "code": "8541",
+                "attributeNames": ["item_name"],
+                "message": "The following listing attribute value(s) conflict with Amazon catalog value(s): 'item_name' (Merchant [ar_AE: \"old title\"] / Amazon [ar_AE: \"برادايز حذاء برقبة عالية\"])",
+            },
+            {
+                "severity": "ERROR",
+                "code": "8541",
+                "attributeNames": ["shapewear_size"],
+                "message": "The following listing attribute value(s) conflict with Amazon catalog value(s): 'shapewear_size' (Merchant [as4: \"numeric_6\"] / Amazon [as4: \"numeric_38\"])",
+            },
+        ]
+        changed, notes = upload_and_verify.auto_fix_from_issues(item, issues, {"properties": {}}, "")
+        self.assertTrue(changed)
+        self.assertEqual(item["attributes"]["item_name"][0]["value"], "برادايز حذاء برقبة عالية")
+        self.assertEqual(item["attributes"]["shapewear_size"][0]["size"], "numeric_38")
+        self.assertEqual(len(notes), 2)
 
 
 if __name__ == "__main__":

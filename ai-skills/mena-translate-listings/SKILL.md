@@ -83,8 +83,19 @@ python3 /home/cedric/Applications/AmazonTemplate3/ai-skills/mena-translate-listi
   --family-dir /home/cedric/Dropbox/freelancers/projects/amazon/product-pages-templates-ai/mena-01-P-DJELLA-CJLY1285374 \
   --markets AE,SA --upload
 
-# Verify propagation, parent/child linkage, images, and bilingual ar_AE+en_AE storage (>=1h later):
+# Verify propagation, parent/child linkage, FNSKU, FBA (`AMAZON_EU`), and live AED/SAR price (1–3h later):
 python3 /home/cedric/Applications/AmazonTemplate3/ai-skills/mena-translate-listings/upload_and_verify.py \
   --family-dir /home/cedric/Dropbox/freelancers/projects/amazon/product-pages-templates-ai/mena-01-P-DJELLA-CJLY1285374 \
   --markets AE,SA --verify
+
+# Crash-safe resumable batch publishing (prioritizes bestsellers, skips existing/done & cross-model sibling SKUs):
+python3 -u /home/cedric/Applications/AmazonTemplate3/ai-skills/mena-translate-listings/run_batch.py \
+  --limit 20 --markets AE,SA --max-consecutive-failures 4 --pace-seconds 1.5
 ```
+
+### Live-Verified SP-API Gotchas (2026-12-14 / 2026-12-15)
+- **Single consistent language per marketplace:** `AE` = `en_AE` ONLY, `SA` = `ar_AE` ONLY (never mix `en_AE` and `ar_AE` on the same SKU — triggers `ERROR 100720`; `_enforce_single_language_tag()` enforces this recursively).
+- **FBA (`fulfillment_availability`):** Always send `[{"fulfillment_channel_code": "AMAZON_EU"}]` **without** `marketplace_id` (`additionalProperties: false`). Including `marketplace_id` causes Amazon to drop `purchasable_offer` (`AED 0.00 / Missing offer`). With the clean payload, `fnSku`, `AMAZON_EU`, and live AED/SAR prices populate automatically within ~1–3 hours.
+- **US-only children (`as1` -> `as4`):** `build_mena_payload.py` converts US `as1` women's numeric sizes (`2..24`) to AE/SA `as4` (`+32`, e.g. `numeric_6` -> `numeric_38`) and inherits the sibling median EUR price if any child lacks an EU price.
+- **Catalog-locked attributes (`ERROR 8541`):** `upload_and_verify.py --preview` and `--upload` deterministically auto-align catalog-locked `item_name`, `shapewear_size`, `apparel_size`, `footwear_size`, etc. to Amazon's expected value and persist the repaired payload.
+- **Direct `PUT` vs `JSON_LISTINGS_FEED`:** Prefer direct `PUT` (`--upload`) on AE/SA; `JSON_LISTINGS_FEED` can remain `IN_PROGRESS` for hours on AE.

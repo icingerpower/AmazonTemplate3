@@ -256,16 +256,39 @@ def _build_composite_size(
                         size_val = cand
                         size_class = str(srec.get("size_class") or ("numeric" if cand.startswith("numeric_") else "alpha"))
                         break
-        # Fallback: convert DE as3 numeric -> AE/SA as4 numeric (+2 for women's dresses) when FR size missing
-        if not size_val and size_system == "as4" and comp_name == "apparel_size" and gender_raw == "female" and eu_disp:
-            try:
-                de_num = int(float(eu_disp))
-                cand_as4 = f"numeric_{de_num + 2}"
-                if not size_enums or cand_as4 in size_enums:
-                    size_val = cand_as4
-                    size_class = "numeric"
-            except ValueError:
-                pass
+        # Fallback 1: convert DE as3 numeric -> AE/SA as4 numeric (+2 for women's dresses/swimwear)
+        if not size_val and size_system == "as4" and comp_name in ("apparel_size", "shapewear_size") and gender_raw == "female":
+            de_rec = sizes_by_mp.get("DE") or {}
+            us_rec = sizes_by_mp.get("US") or {}
+            if de_rec.get("size_system") == "as3" and str(de_rec.get("size", "")).startswith("numeric_"):
+                try:
+                    de_num = int(str(de_rec["size"]).replace("numeric_", ""))
+                    cand_as4 = f"numeric_{de_num + 2}"
+                    if not size_enums or cand_as4 in size_enums:
+                        size_val = cand_as4
+                        size_class = "numeric"
+                except ValueError:
+                    pass
+            # Fallback 2: convert US as1 women's numeric (2..24) -> AE/SA as4 (+32: US 4=EU 36, US 6=EU 38, US 8=EU 40...)
+            if not size_val and us_rec.get("size_system") == "as1" and str(us_rec.get("size", "")).startswith("numeric_"):
+                try:
+                    us_num = int(str(us_rec["size"]).replace("numeric_", ""))
+                    if 2 <= us_num <= 24:
+                        cand_as4 = f"numeric_{us_num + 32}"
+                        if not size_enums or cand_as4 in size_enums:
+                            size_val = cand_as4
+                            size_class = "numeric"
+                except ValueError:
+                    pass
+            if not size_val and eu_disp:
+                try:
+                    de_num = int(float(eu_disp))
+                    cand_as4 = f"numeric_{de_num + 2}" if de_num >= 30 else f"numeric_{de_num + 32}"
+                    if not size_enums or cand_as4 in size_enums:
+                        size_val = cand_as4
+                        size_class = "numeric"
+                except ValueError:
+                    pass
         if not size_val and eu_disp:
             cand_num = f"numeric_{eu_disp.replace('.', '_point_')}"
             if not size_enums or cand_num in size_enums:
@@ -327,8 +350,20 @@ def _build_composite_size(
     # Fallback: plain `size` attribute (e.g. APPAREL)
     if "size" in schema_props:
         label = f"EU {eu_disp}" if eu_disp else (letter or "One Size")
-        return "size", [{"value": label, "language_tag": "en_AE", "marketplace_id": mp_id}]
+        return "size", [{"value": label, "language_tag": "ar_AE" if mp_id == "A17E79C6D8DWNP" else "en_AE", "marketplace_id": mp_id}]
     return "", []
+
+
+def _enforce_single_language_tag(obj: Any, mp_lang: str) -> None:
+    """Recursively enforce single marketplace language_tag (en_AE on AE, ar_AE on SA) to prevent ERROR 100720."""
+    if isinstance(obj, dict):
+        if "language_tag" in obj:
+            obj["language_tag"] = mp_lang
+        for v in obj.values():
+            _enforce_single_language_tag(v, mp_lang)
+    elif isinstance(obj, list):
+        for it in obj:
+            _enforce_single_language_tag(it, mp_lang)
 
 
 def _schema_anyof_enum(prop_obj: dict) -> List[str]:
@@ -616,6 +651,7 @@ def compile_family_payloads(
             "requirements": "LISTING_PRODUCT_ONLY",
             "attributes": p_attrs,
         })
+        _enforce_single_language_tag(p_attrs, mp_lang)
 
     # 2. Child Payloads (LISTING — FBA ONLY, single marketplace language en_AE for AE / ar_AE for SA, ASIN + GTIN matching)
     for ch in children:
@@ -749,8 +785,15 @@ def compile_family_payloads(
                 {"fulfillment_channel_code": "AMAZON_EU"}
             ]
 
-        # Pricing (AED / SAR via USD-pegged rates)
+        # Pricing (AED / SAR via USD-pegged rates; fallback to sibling median EUR price if missing on a child)
         eur_price = ch.get("base_eur_price")
+        if not eur_price or float(eur_price) <= 0:
+            sib_prices = sorted(
+                float(x["base_eur_price"])
+                for x in (family.get("children") or [])
+                if x.get("base_eur_price") and float(x["base_eur_price"]) > 0
+            )
+            eur_price = sib_prices[len(sib_prices) // 2] if sib_prices else 29.99
         if eur_price and float(eur_price) > 0:
             our_price = convert_eur_price(float(eur_price), mp_code, multiplier=1.0)
             list_price = convert_eur_price(float(eur_price), mp_code, multiplier=1.30)
@@ -768,6 +811,7 @@ def compile_family_payloads(
                     "value_with_tax": list_price,
                 }]
 
+        _enforce_single_language_tag(attrs, mp_lang)
         payloads.append({
             "sku": csku,
             "is_parent": False,
@@ -805,6 +849,22 @@ def main() -> int:
         schema = fetch_ptd_schema(client, mp_code, pt, locale="DEFAULT", force_refresh=args.refresh_schema)
         override_bn = args.browse_node_ae if mp_code == "AE" else args.browse_node_sa
         bn = override_bn or bn_cfg.get(pt, {}).get("default", {}).get(mp_code, "")
+        if not bn:
+            # Gender/title-aware fallback for generic product types (APPAREL, TUNIC, COAT, SHIRT, OUTERWEAR, etc.)
+            g_src = str((family.get("parent") or family["children"][0]).get("target_gender", "")).lower()
+            t_src = (trans.get("parent", {}).get("en_AE", {}).get("title") or "").lower()
+            if any(w in t_src for w in ("burkini", "swimsuit", "swimwear")):
+                bn = bn_cfg.get("SWIMWEAR", {}).get("default", {}).get(mp_code, "")
+            elif g_src == "male" or any(w in t_src for w in ("men", "thobe", "qamis", "kandora", "dishdasha", "jubba")):
+                bn = bn_cfg.get("ROBE", {}).get("default", {}).get(mp_code, "")
+            elif any(w in t_src for w in ("boot",)):
+                bn = bn_cfg.get("BOOT", {}).get("default", {}).get(mp_code, "")
+            elif any(w in t_src for w in ("sandal",)):
+                bn = bn_cfg.get("SANDAL", {}).get("default", {}).get(mp_code, "")
+            elif any(w in t_src for w in ("heel", "pump", "shoe", "stiletto", "mule", "loafer", "flat")):
+                bn = bn_cfg.get("SHOES", {}).get("default", {}).get(mp_code, "")
+            elif any(w in t_src for w in ("abaya", "djellaba", "kaftan", "dress", "jalabiya", "hijab")):
+                bn = bn_cfg.get("DRESS", {}).get("default", {}).get(mp_code, "")
         if not bn:
             sample_kw = trans.get("parent", {}).get("en_AE", {}).get("title", pt)[:50]
             bn, bn_label = discover_browse_node_via_catalog(client, mp_code, sample_kw, pt)
