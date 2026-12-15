@@ -71,14 +71,25 @@
            </widget>
           </item>
           <item row="1" column="1">
-           <widget class="QLineEdit" name="lineEditLwaClientId">
-            <property name="echoMode">
-             <enum>QLineEdit::EchoMode::PasswordEchoOnEdit</enum>
-            </property>
-            <property name="placeholderText">
-             <string>amzn1.application-oa2-client....</string>
-            </property>
-           </widget>
+           <layout class="QHBoxLayout" name="horizontalLayoutLwaClientId" stretch="1,0">
+            <item>
+             <widget class="QLineEdit" name="lineEditLwaClientId">
+              <property name="echoMode">
+               <enum>QLineEdit::EchoMode::PasswordEchoOnEdit</enum>
+              </property>
+              <property name="placeholderText">
+               <string>amzn1.application-oa2-client....</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QPushButton" name="buttonCopyLwaClientId">
+              <property name="text">
+               <string>Copy</string>
+              </property>
+             </widget>
+            </item>
+           </layout>
           </item>
           <item row="2" column="0">
            <widget class="QLabel" name="labelLwaClientSecret">
@@ -88,11 +99,22 @@
            </widget>
           </item>
           <item row="2" column="1">
-           <widget class="QLineEdit" name="lineEditLwaClientSecret">
-            <property name="echoMode">
-             <enum>QLineEdit::EchoMode::Password</enum>
-            </property>
-           </widget>
+           <layout class="QHBoxLayout" name="horizontalLayoutLwaClientSecret" stretch="1,0">
+            <item>
+             <widget class="QLineEdit" name="lineEditLwaClientSecret">
+              <property name="echoMode">
+               <enum>QLineEdit::EchoMode::Password</enum>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QPushButton" name="buttonCopyLwaClientSecret">
+              <property name="text">
+               <string>Copy</string>
+              </property>
+             </widget>
+            </item>
+           </layout>
           </item>
          </layout>
         </widget>
@@ -133,14 +155,25 @@
               </widget>
              </item>
              <item row="1" column="1">
-              <widget class="QLineEdit" name="lineEditEuLwaRefreshToken">
-               <property name="echoMode">
-                <enum>QLineEdit::EchoMode::Password</enum>
-               </property>
-               <property name="placeholderText">
-                <string>Atzr|...</string>
-               </property>
-              </widget>
+              <layout class="QHBoxLayout" name="horizontalLayoutEuLwaRefreshToken" stretch="1,0">
+               <item>
+                <widget class="QLineEdit" name="lineEditEuLwaRefreshToken">
+                 <property name="echoMode">
+                  <enum>QLineEdit::EchoMode::Password</enum>
+                 </property>
+                 <property name="placeholderText">
+                  <string>Atzr|...</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QPushButton" name="buttonCopyEuLwaRefreshToken">
+                 <property name="text">
+                  <string>Copy</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
              </item>
              <item row="2" column="0">
               <widget class="QLabel" name="labelEuSellerId">
@@ -189,14 +222,25 @@
               </widget>
              </item>
              <item row="1" column="1">
-              <widget class="QLineEdit" name="lineEditNaLwaRefreshToken">
-               <property name="echoMode">
-                <enum>QLineEdit::EchoMode::Password</enum>
-               </property>
-               <property name="placeholderText">
-                <string>Atzr|...</string>
-               </property>
-              </widget>
+              <layout class="QHBoxLayout" name="horizontalLayoutNaLwaRefreshToken" stretch="1,0">
+               <item>
+                <widget class="QLineEdit" name="lineEditNaLwaRefreshToken">
+                 <property name="echoMode">
+                  <enum>QLineEdit::EchoMode::Password</enum>
+                 </property>
+                 <property name="placeholderText">
+                  <string>Atzr|...</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QPushButton" name="buttonCopyNaLwaRefreshToken">
+                 <property name="text">
+                  <string>Copy</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
              </item>
              <item row="2" column="0">
               <widget class="QLabel" name="labelNaSellerId">
@@ -245,14 +289,25 @@
               </widget>
              </item>
              <item row="1" column="1">
-              <widget class="QLineEdit" name="lineEditJpLwaRefreshToken">
-               <property name="echoMode">
-                <enum>QLineEdit::EchoMode::Password</enum>
-               </property>
-               <property name="placeholderText">
-                <string>Atzr|...</string>
-               </property>
-              </widget>
+              <layout class="QHBoxLayout" name="horizontalLayoutJpLwaRefreshToken" stretch="1,0">
+               <item>
+                <widget class="QLineEdit" name="lineEditJpLwaRefreshToken">
+                 <property name="echoMode">
+                  <enum>QLineEdit::EchoMode::Password</enum>
+                 </property>
+                 <property name="placeholderText">
+                  <string>Atzr|...</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QPushButton" name="buttonCopyJpLwaRefreshToken">
+                 <property name="text">
+                  <string>Copy</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
              </item>
              <item row="2" column="0">
               <widget class="QLabel" name="labelJpSellerId">
@@ -301,14 +356,25 @@
               </widget>
              </item>
              <item row="1" column="1">
-              <widget class="QLineEdit" name="lineEditAeLwaRefreshToken">
-               <property name="echoMode">
-                <enum>QLineEdit::EchoMode::Password</enum>
-               </property>
-               <property name="placeholderText">
-                <string>Atzr|...</string>
-               </property>
-              </widget>
+              <layout class="QHBoxLayout" name="horizontalLayoutAeLwaRefreshToken" stretch="1,0">
+               <item>
+                <widget class="QLineEdit" name="lineEditAeLwaRefreshToken">
+                 <property name="echoMode">
+                  <enum>QLineEdit::EchoMode::Password</enum>
+                 </property>
+                 <property name="placeholderText">
+                  <string>Atzr|...</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QPushButton" name="buttonCopyAeLwaRefreshToken">
+                 <property name="text">
+                  <string>Copy</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
              </item>
              <item row="2" column="0">
               <widget class="QLabel" name="labelAeSellerId">
@@ -357,14 +423,25 @@
               </widget>
              </item>
              <item row="1" column="1">
-              <widget class="QLineEdit" name="lineEditSaLwaRefreshToken">
-               <property name="echoMode">
-                <enum>QLineEdit::EchoMode::Password</enum>
-               </property>
-               <property name="placeholderText">
-                <string>Atzr|...</string>
-               </property>
-              </widget>
+              <layout class="QHBoxLayout" name="horizontalLayoutSaLwaRefreshToken" stretch="1,0">
+               <item>
+                <widget class="QLineEdit" name="lineEditSaLwaRefreshToken">
+                 <property name="echoMode">
+                  <enum>QLineEdit::EchoMode::Password</enum>
+                 </property>
+                 <property name="placeholderText">
+                  <string>Atzr|...</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QPushButton" name="buttonCopySaLwaRefreshToken">
+                 <property name="text">
+                  <string>Copy</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
              </item>
              <item row="2" column="0">
               <widget class="QLabel" name="labelSaSellerId">
@@ -441,11 +518,22 @@
            </widget>
           </item>
           <item row="1" column="1">
-           <widget class="QLineEdit" name="lineEditTemuAppKey">
-            <property name="echoMode">
-             <enum>QLineEdit::EchoMode::PasswordEchoOnEdit</enum>
-            </property>
-           </widget>
+           <layout class="QHBoxLayout" name="horizontalLayoutTemuAppKey" stretch="1,0">
+            <item>
+             <widget class="QLineEdit" name="lineEditTemuAppKey">
+              <property name="echoMode">
+               <enum>QLineEdit::EchoMode::PasswordEchoOnEdit</enum>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QPushButton" name="buttonCopyTemuAppKey">
+              <property name="text">
+               <string>Copy</string>
+              </property>
+             </widget>
+            </item>
+           </layout>
           </item>
           <item row="2" column="0">
            <widget class="QLabel" name="labelTemuAppSecret">
@@ -455,11 +543,22 @@
            </widget>
           </item>
           <item row="2" column="1">
-           <widget class="QLineEdit" name="lineEditTemuAppSecret">
-            <property name="echoMode">
-             <enum>QLineEdit::EchoMode::Password</enum>
-            </property>
-           </widget>
+           <layout class="QHBoxLayout" name="horizontalLayoutTemuAppSecret" stretch="1,0">
+            <item>
+             <widget class="QLineEdit" name="lineEditTemuAppSecret">
+              <property name="echoMode">
+               <enum>QLineEdit::EchoMode::Password</enum>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QPushButton" name="buttonCopyTemuAppSecret">
+              <property name="text">
+               <string>Copy</string>
+              </property>
+             </widget>
+            </item>
+           </layout>
           </item>
          </layout>
         </widget>
@@ -549,14 +648,25 @@
            </widget>
           </item>
           <item row="0" column="1">
-           <widget class="QLineEdit" name="lineEditOpenAiKey">
-            <property name="echoMode">
-             <enum>QLineEdit::EchoMode::PasswordEchoOnEdit</enum>
-            </property>
-            <property name="placeholderText">
-             <string>sk-proj-...</string>
-            </property>
-           </widget>
+           <layout class="QHBoxLayout" name="horizontalLayoutOpenAiKey" stretch="1,0">
+            <item>
+             <widget class="QLineEdit" name="lineEditOpenAiKey">
+              <property name="echoMode">
+               <enum>QLineEdit::EchoMode::PasswordEchoOnEdit</enum>
+              </property>
+              <property name="placeholderText">
+               <string>sk-proj-...</string>
+              </property>
+             </widget>
+            </item>
+            <item>
+             <widget class="QPushButton" name="buttonCopyOpenAiKey">
+              <property name="text">
+               <string>Copy</string>
+              </property>
+             </widget>
+            </item>
+           </layout>
           </item>
          </layout>
         </widget>
@@ -665,11 +775,22 @@
               </widget>
              </item>
              <item row="3" column="1">
-              <widget class="QLineEdit" name="lineEditImageHostFtpPassword">
-               <property name="echoMode">
-                <enum>QLineEdit::EchoMode::Password</enum>
-               </property>
-              </widget>
+              <layout class="QHBoxLayout" name="horizontalLayoutImageHostFtpPassword" stretch="1,0">
+               <item>
+                <widget class="QLineEdit" name="lineEditImageHostFtpPassword">
+                 <property name="echoMode">
+                  <enum>QLineEdit::EchoMode::Password</enum>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QPushButton" name="buttonCopyImageHostFtpPassword">
+                 <property name="text">
+                  <string>Copy</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
              </item>
              <item row="4" column="0">
               <widget class="QLabel" name="labelImageHostFtpRemoteDir">
@@ -731,11 +852,22 @@
               </widget>
              </item>
              <item row="0" column="1">
-              <widget class="QLineEdit" name="lineEditImgbbApiKey">
-               <property name="echoMode">
-                <enum>QLineEdit::EchoMode::Password</enum>
-               </property>
-              </widget>
+              <layout class="QHBoxLayout" name="horizontalLayoutImgbbApiKey" stretch="1,0">
+               <item>
+                <widget class="QLineEdit" name="lineEditImgbbApiKey">
+                 <property name="echoMode">
+                  <enum>QLineEdit::EchoMode::Password</enum>
+                 </property>
+                </widget>
+               </item>
+               <item>
+                <widget class="QPushButton" name="buttonCopyImgbbApiKey">
+                 <property name="text">
+                  <string>Copy</string>
+                 </property>
+                </widget>
+               </item>
+              </layout>
              </item>
             </layout>
            </widget>

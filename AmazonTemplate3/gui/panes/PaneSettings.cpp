@@ -11,10 +11,12 @@
 #include "../../common/workingdirectory/WorkingDirectoryManager.h"
 
 #include <QByteArray>
+#include <QClipboard>
 #include <QColor>
 #include <QComboBox>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -25,6 +27,7 @@
 #include <QSignalBlocker>
 #include <QSpacerItem>
 #include <QStandardItemModel>
+#include <QTimer>
 #include <QVBoxLayout>
 
 PaneSettings::PaneSettings(QWidget *parent)
@@ -249,6 +252,61 @@ void PaneSettings::_connectSlots()
                 if (idx.isValid())
                     m_temuStoreModel->removeStore(idx.row());
             });
+
+    _wireCopyButton(ui->buttonCopyLwaClientId,          ui->lineEditLwaClientId);
+    _wireCopyButton(ui->buttonCopyLwaClientSecret,      ui->lineEditLwaClientSecret);
+    _wireCopyButton(ui->buttonCopyEuLwaRefreshToken,    ui->lineEditEuLwaRefreshToken);
+    _wireCopyButton(ui->buttonCopyNaLwaRefreshToken,    ui->lineEditNaLwaRefreshToken);
+    _wireCopyButton(ui->buttonCopyJpLwaRefreshToken,    ui->lineEditJpLwaRefreshToken);
+    _wireCopyButton(ui->buttonCopyAeLwaRefreshToken,    ui->lineEditAeLwaRefreshToken);
+    _wireCopyButton(ui->buttonCopySaLwaRefreshToken,    ui->lineEditSaLwaRefreshToken);
+    _wireCopyButton(ui->buttonCopyTemuAppKey,           ui->lineEditTemuAppKey);
+    _wireCopyButton(ui->buttonCopyTemuAppSecret,        ui->lineEditTemuAppSecret);
+    _wireCopyButton(ui->buttonCopyOpenAiKey,            ui->lineEditOpenAiKey);
+    _wireCopyButton(ui->buttonCopyImageHostFtpPassword, ui->lineEditImageHostFtpPassword);
+    _wireCopyButton(ui->buttonCopyImgbbApiKey,          ui->lineEditImgbbApiKey);
+}
+
+void PaneSettings::_wireCopyButton(QPushButton *button, QLineEdit *edit)
+{
+    if (!button || !edit)
+        return;
+
+    button->setText(tr("Copied"));
+    const int copiedWidth = button->sizeHint().width();
+    button->setText(tr("Copy"));
+    button->setMinimumWidth(qMax(button->sizeHint().width(), copiedWidth));
+    button->setToolTip(tr("Copy value to clipboard"));
+    button->setEnabled(!edit->text().isEmpty());
+
+    auto *resetTimer = new QTimer(button);
+    resetTimer->setSingleShot(true);
+    resetTimer->setInterval(1500);
+    connect(resetTimer, &QTimer::timeout, button, [button]() {
+        button->setText(tr("Copy"));
+    });
+
+    connect(edit, &QLineEdit::textChanged, button, [button, resetTimer](const QString &v) {
+        const bool hasText = !v.isEmpty();
+        button->setEnabled(hasText);
+        if (!hasText && resetTimer->isActive()) {
+            resetTimer->stop();
+            button->setText(tr("Copy"));
+        }
+    });
+
+    QPointer<QLineEdit> editPtr(edit);
+    connect(button, &QPushButton::clicked, button, [button, editPtr, resetTimer]() {
+        if (!editPtr)
+            return;
+        const QString value = editPtr->text();
+        if (value.isEmpty())
+            return;
+        if (QClipboard *cb = QGuiApplication::clipboard())
+            cb->setText(value);
+        button->setText(tr("Copied"));
+        resetTimer->start();
+    });
 }
 
 void PaneSettings::_updateImageHostVisibility()
@@ -355,7 +413,18 @@ void PaneSettings::_buildDynamicApiSections()
             connect(edit, &QLineEdit::textChanged, this, [st, key](const QString &v) {
                 st->setValue(key, v);
             });
-            form->addRow(field.label, edit);
+            if (field.sensitive) {
+                auto *fieldRow = new QHBoxLayout;
+                fieldRow->setContentsMargins(0, 0, 0, 0);
+                auto *copyBtn = new QPushButton(tr("Copy"), box);
+                copyBtn->setObjectName(QStringLiteral("buttonCopyApi_") + field.key);
+                _wireCopyButton(copyBtn, edit);
+                fieldRow->addWidget(edit, 1);
+                fieldRow->addWidget(copyBtn);
+                form->addRow(field.label, fieldRow);
+            } else {
+                form->addRow(field.label, edit);
+            }
             editorsByKey.insert(field.key, edit);
         }
 

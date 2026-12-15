@@ -339,5 +339,28 @@ target_link_libraries(TemuCreateProductDialogTests PRIVATE AmazonTemplate3Lib_Te
 add_test(NAME TemuCreateProductDialogTests COMMAND TemuCreateProductDialogTests)
 set_tests_properties(TemuCreateProductDialogTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen" TIMEOUT 30)
 
+add_executable(PaneSettingsTests tst_panesettings.cpp
+    ../AmazonTemplate3/gui/panes/PaneSettings.h
+    ../AmazonTemplate3/gui/panes/PaneSettings.cpp
+    ../AmazonTemplate3/gui/panes/PaneSettings.ui
+    ../AmazonTemplate3/SettingsTable.h
+    ../AmazonTemplate3/SettingsTable.cpp
+    ../AmazonTemplate3/TemuStoreModel.h
+    ../AmazonTemplate3/TemuStoreModel.cpp
+    ../../common/aicli/AbstractCli.h
+    ../../common/aicli/AbstractCli.cpp
+    ../../common/workingdirectory/WorkingDirectoryManager.h
+    ../../common/workingdirectory/WorkingDirectoryManager.cpp)
+target_include_directories(PaneSettingsTests PRIVATE
+    ../AmazonTemplate3
+    ../AmazonTemplate3/gui/panes
+    ../AmazonTemplate3Lib
+    ../../common
+    ../../common/openai
+    ../../common/aicli)
+target_link_libraries(PaneSettingsTests PRIVATE AmazonTemplate3Lib_Tests Qt6::Test Qt6::Widgets Qt6::Network QCoro6::Core)
+add_test(NAME PaneSettingsTests COMMAND PaneSettingsTests)
+set_tests_properties(PaneSettingsTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;DBUS_SESSION_BUS_ADDRESS=disabled:" TIMEOUT 15)
+
 
 

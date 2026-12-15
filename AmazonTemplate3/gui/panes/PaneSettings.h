@@ -37,6 +37,7 @@ private:
     void _connectSlots();
     void _loadSettings();
     void _buildDynamicApiSections();
+    void _wireCopyButton(QPushButton *button, QLineEdit *edit);
     void _updateImageHostVisibility();
     QCoro::Task<void> _testImageHostUpload();
     QCoro::Task<void> _loadCjWarehouses(QPointer<QPushButton> btnPtr,
