@@ -4041,6 +4041,254 @@ static void reconcileUkColors(QList<AmazonCatalogApi::AsinItem>& children,
     }
 }
 
+static QString amazonImageId(const QString &url)
+{
+    const QString trimmed = url.trimmed();
+    const int slash = trimmed.lastIndexOf(QLatin1Char('/'));
+    if (slash < 0 || slash + 1 >= trimmed.size())
+        return trimmed;
+    const QString file = trimmed.mid(slash + 1);
+    const int dot = file.indexOf(QLatin1Char('.'));
+    return dot > 0 ? file.left(dot) : file;
+}
+
+static void resolveCrossColorImageCollisions(QList<AmazonCatalogApi::AsinItem>& children,
+                                             const QList<QStringList>& altImagesByChild)
+{
+    // Detect Amazon Catalog image IDs shared across two or more distinct colors
+    // (happens when an inactive variation falls back to an active sibling's images).
+    QHash<QString, QSet<QString>> colorsByMainId;
+    for (const auto &ch : children) {
+        if (ch.color.trimmed().isEmpty() || ch.allImageUrls.isEmpty())
+            continue;
+        const QString mainId = amazonImageId(ch.allImageUrls.first());
+        if (!mainId.isEmpty())
+            colorsByMainId[mainId].insert(ch.color.trimmed().toLower());
+    }
+
+    QSet<QString> collidingIds;
+    for (auto it = colorsByMainId.constBegin(); it != colorsByMainId.constEnd(); ++it) {
+        if (it.value().size() >= 2)
+            collidingIds.insert(it.key());
+    }
+    if (collidingIds.isEmpty())
+        return;
+
+    for (int ci = 0; ci < children.size() && ci < altImagesByChild.size(); ++ci) {
+        auto &ch = children[ci];
+        if (ch.allImageUrls.isEmpty() || altImagesByChild[ci].isEmpty())
+            continue;
+        const QString curId = amazonImageId(ch.allImageUrls.first());
+        if (!collidingIds.contains(curId))
+            continue;
+        const QString altId = amazonImageId(altImagesByChild[ci].first());
+        if (!altId.isEmpty() && altId != curId) {
+            qDebug() << "AmazonCatalogApi: cross-color image collision on" << ch.asin
+                     << "(" << ch.color << ") — replacing collapsed" << curId
+                     << "with distinct alternate" << altId;
+            ch.allImageUrls = altImagesByChild[ci];
+            ch.mainImageUrl = ch.allImageUrls.first();
+        }
+    }
+}
+
+QHash<QString, QStringList> AmazonCatalogApi::parseListingsSearchImages(const QByteArray &jsonData)
+{
+    QHash<QString, QStringList> result;
+    if (jsonData.isEmpty())
+        return result;
+
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonData);
+    if (!doc.isObject())
+        return result;
+
+    static const QStringList kLocatorKeys = {
+        QStringLiteral("main_product_image_locator"),
+        QStringLiteral("other_product_image_locator_1"),
+        QStringLiteral("other_product_image_locator_2"),
+        QStringLiteral("other_product_image_locator_3"),
+        QStringLiteral("other_product_image_locator_4"),
+        QStringLiteral("other_product_image_locator_5"),
+        QStringLiteral("other_product_image_locator_6"),
+        QStringLiteral("other_product_image_locator_7"),
+        QStringLiteral("other_product_image_locator_8"),
+    };
+
+    const QJsonArray items = doc.object().value(QStringLiteral("items")).toArray();
+    for (const QJsonValue &iv : items) {
+        const QJsonObject itemObj = iv.toObject();
+        const QString sku = itemObj.value(QStringLiteral("sku")).toString().trimmed();
+        if (isRefurbishedSku(sku))
+            continue;
+
+        QString asin;
+        for (const QJsonValue &sv : itemObj.value(QStringLiteral("summaries")).toArray()) {
+            const QString a = sv.toObject().value(QStringLiteral("asin")).toString().trimmed();
+            if (!a.isEmpty()) {
+                asin = a;
+                break;
+            }
+        }
+        if (asin.isEmpty())
+            continue;
+
+        const QJsonObject attrs = itemObj.value(QStringLiteral("attributes")).toObject();
+        QStringList urls;
+        for (const QString &key : kLocatorKeys) {
+            const QJsonArray entries = attrs.value(key).toArray();
+            for (const QJsonValue &ev : entries) {
+                const QString loc = ev.toObject().value(QStringLiteral("media_location")).toString().trimmed();
+                if ((loc.startsWith(QLatin1String("https://")) || loc.startsWith(QLatin1String("http://")))
+                        && !urls.contains(loc)) {
+                    urls.append(loc);
+                    break;
+                }
+            }
+        }
+
+        if (!urls.isEmpty() && urls.size() > result.value(asin).size())
+            result.insert(asin, urls);
+    }
+
+    return result;
+}
+
+QCoro::Task<void>
+AmazonCatalogApi::_fetchListingsImagesByAsin(QString marketplaceId,
+                                             QStringList asins,
+                                             QHash<QString, QStringList>* out)
+{
+    QString sellerId;
+    QString endpoint;
+    QString path;
+    QStringList uniqueAsins;
+    QStringList chunk;
+    QString nextToken;
+    QString token;
+    QByteArray data;
+
+    if (!out)
+        co_return;
+    out->clear();
+    if (asins.isEmpty())
+        co_return;
+
+    sellerId = sellerIdForMarketplace(marketplaceId);
+    if (sellerId.isEmpty())
+        co_return;
+
+    for (const QString &a : asins) {
+        const QString t = a.trimmed();
+        if (!t.isEmpty() && !uniqueAsins.contains(t))
+            uniqueAsins.append(t);
+    }
+    if (uniqueAsins.isEmpty())
+        co_return;
+
+    endpoint = endpointForMarketplace(marketplaceId);
+    path = QStringLiteral("/listings/2021-08-01/items/%1").arg(sellerId);
+
+    constexpr int kBatchSize = 20;
+    for (int offset = 0; offset < uniqueAsins.size(); offset += kBatchSize) {
+        chunk = uniqueAsins.mid(offset, kBatchSize);
+        nextToken.clear();
+        int pageGuard = 0;
+
+        do {
+            if (++pageGuard > 5)
+                break;
+
+            QUrlQuery query;
+            query.addQueryItem(QStringLiteral("marketplaceIds"), marketplaceId);
+            query.addQueryItem(QStringLiteral("identifiers"), chunk.join(QLatin1Char(',')));
+            query.addQueryItem(QStringLiteral("identifiersType"), QStringLiteral("ASIN"));
+            query.addQueryItem(QStringLiteral("includedData"), QStringLiteral("summaries,attributes"));
+            query.addQueryItem(QStringLiteral("pageSize"), QStringLiteral("20"));
+            if (!nextToken.isEmpty())
+                query.addQueryItem(QStringLiteral("pageToken"), nextToken);
+
+            data.clear();
+            bool gotPage = false;
+
+#ifdef AMAZONCATALOGAPI_UNIT_TESTS
+            if (m_mock) {
+                QMap<QString, QString> qp;
+                for (const auto &kv : query.queryItems())
+                    qp.insert(kv.first, kv.second);
+                data = m_mock(path, qp);
+                gotPage = !data.isEmpty();
+            } else
+#endif
+            {
+                QUrl url;
+                url.setScheme(QStringLiteral("https"));
+                url.setHost(endpoint);
+                url.setPath(path);
+                url.setQuery(query);
+
+                token.clear();
+                co_await _getAccessToken(lwaRegionForMarketplace(marketplaceId), &token);
+                if (token.isEmpty())
+                    co_return;
+
+                for (int retry = 0; retry < 3; ++retry) {
+                    constexpr int kMinIntervalMs = 600;
+                    const int elapsed = m_lastRequestTime.isValid()
+                        ? static_cast<int>(m_lastRequestTime.msecsTo(QDateTime::currentDateTimeUtc()))
+                        : kMinIntervalMs;
+                    if (elapsed < kMinIntervalMs) {
+                        QTimer throttleTimer;
+                        throttleTimer.setSingleShot(true);
+                        throttleTimer.start(kMinIntervalMs - elapsed);
+                        co_await qCoro(&throttleTimer).waitForTimeout();
+                    }
+                    m_lastRequestTime = QDateTime::currentDateTimeUtc();
+
+                    QNetworkRequest req(url);
+                    req.setRawHeader("x-amz-access-token", token.toUtf8());
+                    req.setRawHeader("accept", "application/json");
+
+                    QNetworkReply *reply = _nam()->get(req);
+                    co_await qCoro(reply).waitForFinished();
+
+                    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                    data = reply->readAll();
+                    reply->deleteLater();
+
+                    if (status == 200) {
+                        gotPage = true;
+                        break;
+                    }
+                    if (status == 429 && retry < 2) {
+                        const int delayMs = 2000 << retry;
+                        QTimer t;
+                        t.setSingleShot(true);
+                        t.start(delayMs);
+                        co_await qCoro(&t).waitForTimeout();
+                        continue;
+                    }
+                    qWarning() << "AmazonCatalogApi::_fetchListingsImagesByAsin:" << marketplaceId
+                               << "HTTP" << status << data.left(200);
+                    break;
+                }
+            }
+
+            if (!gotPage)
+                break;
+
+            const QHash<QString, QStringList> pageMap = parseListingsSearchImages(data);
+            for (auto it = pageMap.constBegin(); it != pageMap.constEnd(); ++it) {
+                if (it.value().size() > out->value(it.key()).size())
+                    out->insert(it.key(), it.value());
+            }
+
+            const QJsonObject root = QJsonDocument::fromJson(data).object();
+            nextToken = root.value(QStringLiteral("pagination")).toObject()
+                            .value(QStringLiteral("nextToken")).toString().trimmed();
+        } while (!nextToken.isEmpty());
+    }
+}
+
 QCoro::Task<void>
 AmazonCatalogApi::fetchVariationFamily(const QString& asin,
                                        const QString& marketplaceId,
@@ -4063,6 +4311,8 @@ AmazonCatalogApi::fetchVariationFamily(const QString& asin,
     QStringList fbRelChildren;
     QStringList origChildColors;
     QStringList ukResolvedColors;
+    QList<QStringList> ukImagesByChild;
+    QHash<QString, QStringList> listingImagesByAsin;
 
     static const QStringList kRelOnly =
         QStringList() << "relationships";
@@ -4238,9 +4488,11 @@ AmazonCatalogApi::fetchVariationFamily(const QString& asin,
     if (!preserveMarketplaceColour && marketplaceId != kUkMarket) {
         origChildColors.reserve(family.children.size());
         ukResolvedColors.reserve(family.children.size());
+        ukImagesByChild.reserve(family.children.size());
         for (const auto& child : family.children) {
             origChildColors.append(child.color);
             ukResolvedColors.append(QString{});
+            ukImagesByChild.append(QStringList{});
         }
         for (int ci = 0; ci < family.children.size(); ++ci) {
             auto& child = family.children[ci];
@@ -4251,6 +4503,8 @@ AmazonCatalogApi::fetchVariationFamily(const QString& asin,
                 child.color = ukItem.color;
                 ukResolvedColors[ci] = ukItem.color;
             }
+            if (!ukItem.allImageUrls.isEmpty())
+                ukImagesByChild[ci] = ukItem.allImageUrls;
             if (child.allImageUrls.isEmpty() && !ukItem.allImageUrls.isEmpty()) {
                 child.allImageUrls = std::move(ukItem.allImageUrls);
                 if (child.mainImageUrl.isEmpty())
@@ -4260,18 +4514,73 @@ AmazonCatalogApi::fetchVariationFamily(const QString& asin,
         reconcileUkColors(family.children, origChildColors, ukResolvedColors);
     }
 
+    // Step 3d: resolve authoritative per-variation images.
+    // Amazon's Catalog Items API frequently collapses inactive / out-of-stock child
+    // variations to an active sibling's images (e.g. returning Black photos for an
+    // inactive Dark Navy Blue child). The seller's own Listings Items API attributes
+    // (main_product_image_locator / other_product_image_locator_1..8) always retain
+    // the real per-variation image URLs even on marketplaces where the child is not
+    // BUYABLE. Fall back to distinct UK Catalog images if Listings locators are absent
+    // and two distinct colors still share identical catalog images.
+    if (!preserveMarketplaceColour && !family.children.isEmpty()) {
+        if (!sellerIdForMarketplace(marketplaceId).isEmpty()) {
+            co_await _fetchListingsImagesByAsin(marketplaceId, uniqueChildAsins, &listingImagesByAsin);
+            for (auto &child : family.children) {
+                const QStringList locUrls = listingImagesByAsin.value(child.asin);
+                if (locUrls.isEmpty())
+                    continue;
+                const bool curEmpty = child.allImageUrls.isEmpty();
+                const bool mainDiffers = !curEmpty
+                    && (amazonImageId(locUrls.first()) != amazonImageId(child.allImageUrls.first()));
+                const bool atLeastAsRich = (locUrls.size() >= child.allImageUrls.size());
+                if (curEmpty || mainDiffers || atLeastAsRich) {
+                    if (mainDiffers) {
+                        qDebug() << "AmazonCatalogApi: replacing catalog images for" << child.asin
+                                 << "(" << child.color << ") with Listings API locators"
+                                 << amazonImageId(child.allImageUrls.first())
+                                 << "->" << amazonImageId(locUrls.first())
+                                 << "(" << locUrls.size() << "images)";
+                    }
+                    child.allImageUrls = locUrls;
+                    child.mainImageUrl = locUrls.first();
+                }
+            }
+        }
+        if (!ukImagesByChild.isEmpty())
+            resolveCrossColorImageCollisions(family.children, ukImagesByChild);
+    }
+
     // Step 4: if the first child has only one image (MAIN only), fetch the parent ASIN
     // to obtain all product angles (PT01, PT02…). Amazon's catalog API typically
     // associates secondary images with the parent, not individual child ASINs.
+    // Guard for multi-color families: never overwrite a child's single distinct color
+    // photo with parent images belonging to a different color.
     if (!family.children.isEmpty()
             && family.children.first().allImageUrls.size() <= 1
             && !family.parentAsin.isEmpty()) {
+        QSet<QString> distinctColors;
+        for (const auto &ch : family.children) {
+            if (!ch.color.trimmed().isEmpty())
+                distinctColors.insert(ch.color.trimmed().toLower());
+        }
+        const bool multiColorFamily = distinctColors.size() >= 2;
         qDebug() << "AmazonCatalogApi: first child has"
                  << family.children.first().allImageUrls.size()
                  << "image(s) — fetching parent" << family.parentAsin << "for all angles";
         AsinItem parentItem;
         co_await _fetchAsinItem(family.parentAsin, marketplaceId, &parentItem);
-        if (parentItem.allImageUrls.size() > family.children.first().allImageUrls.size()) {
+        bool parentMatchesFirst = family.children.first().allImageUrls.isEmpty() || !multiColorFamily;
+        if (!parentMatchesFirst && !parentItem.allImageUrls.isEmpty()) {
+            const QString firstId = amazonImageId(family.children.first().allImageUrls.first());
+            for (const QString &u : parentItem.allImageUrls) {
+                if (amazonImageId(u) == firstId) {
+                    parentMatchesFirst = true;
+                    break;
+                }
+            }
+        }
+        if (parentMatchesFirst
+                && parentItem.allImageUrls.size() > family.children.first().allImageUrls.size()) {
             qDebug() << "AmazonCatalogApi: using parent's"
                      << parentItem.allImageUrls.size() << "image(s) instead";
             family.children.first().allImageUrls = std::move(parentItem.allImageUrls);

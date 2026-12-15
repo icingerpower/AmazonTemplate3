@@ -542,19 +542,25 @@ QCoro::Task<void> TreeSizingAsins::load(const QString& asinOrXlsxPath,
                 }
                 if (seenColors.contains(canon)) continue;
                 seenColors.insert(canon);
-                // Use the first child's images (most complete).
-                colorImages.append(qMakePair(displayColor, group.first()->allImageUrls));
+                // Pick the child in this color group with the most complete image set
+                // (preserving first-seen order on ties).
+                const AsinItem *bestImgChild = group.first();
+                for (const AsinItem *ch : group) {
+                    if (ch->allImageUrls.size() > bestImgChild->allImageUrls.size())
+                        bestImgChild = ch;
+                }
+                colorImages.append(qMakePair(displayColor, bestImgChild->allImageUrls));
                 if (group.size() > 1) {
                     QStringList aliases;
                     for (const AsinItem *ch : group) aliases << ch->color;
                     logLines << tr("  ADD   \"%1\" (merged: %2) — images: %3")
                                 .arg(displayColor)
                                 .arg(aliases.join(QStringLiteral(", ")))
-                                .arg(group.first()->allImageUrls.size());
+                                .arg(bestImgChild->allImageUrls.size());
                 } else {
                     logLines << tr("  ADD   \"%1\" — images: %2")
                                 .arg(displayColor)
-                                .arg(group.first()->allImageUrls.size());
+                                .arg(bestImgChild->allImageUrls.size());
                 }
                 // Propagate the canonical display colour back onto every child in this
                 // group so the tree model, colorAsinsReady, and BrokenChildTable all see

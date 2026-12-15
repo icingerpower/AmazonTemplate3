@@ -80,6 +80,7 @@ private slots:
     void onVariantTreeSelectionChanged();
     void onBrowseVariantImageClicked();
     void onUploadVariantImageClicked();
+    void onRetrieveImagesAgainClicked();
     void onOpenSizeTableFolderClicked();
     void onAddSkusFromTemplateClicked();
     void onFactorizeSizeTables();
@@ -367,6 +368,8 @@ private:
     QString _brokenAttrMarketplaceId() const;
     void _downloadMainImage(const QString &url, const QString &asin);
     void _downloadVariantImages(const QList<QPair<QString, QStringList>> &colorImages);
+    void _downloadVariantImagesImpl(const QList<QPair<QString, QStringList>> &colorImages,
+                                    bool forceRedownload);
     // Moves excluded colors' reference images to {productDir}/excluded/ and
     // restores re-included ones.
     void _syncExcludedColorFiles();

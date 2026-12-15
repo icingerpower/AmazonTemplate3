@@ -62,3 +62,13 @@ Related: [[project_spapi_auth]]
   - `extractCatalogSize` in `AmazonCatalogApi.cpp` falls back from flat `size` to composite `apparel_size` / `footwear_size` / `shapewear_size` (stripping `numeric_`).
   - `BrokenChildTable::populate` prioritizes `FR > ES/BE > DE/IT/NL/SE/PL > UK/IE > US/CA/JP` so EU sizes are never overwritten by US/UK sizes, and `FillerSize::convertSize` parses numeric tokens from suffixed strings like `"35 EU Schmal"` or `"4 Narrow"`.
   - Marketplaces where all children have `0` images (page not created) are excluded from broken-child warning highlights and `brokenMarketplaceCodes()`.
+
+## 2026-12-15 — Inactive variation image collapse in Catalog Items API (VERIFIED)
+
+- **Symptom:** On marketplaces where one color variation is active (`BUYABLE`, e.g. `CJNS3035718-BLACK-43` on DE/FR/IT/ES/NL/SE/PL) and another color is inactive/out-of-stock (`DISCOVERABLE` only, e.g. `CJNS3035718-BLUE-*`), `GET /catalog/2022-04-01/items/{asin}?includedData=images` returns the **active sibling's images** (Black) for the inactive child ASINs. On marketplaces where neither color is `BUYABLE` (UK/BE/IE/US/CA/MX), Catalog Items API returns the real Blue images.
+- **Authoritative source:** `GET /listings/2021-08-01/items/{sellerId}?marketplaceIds=...&identifiers={asins}&identifiersType=ASIN&includedData=summaries,attributes` (`searchListingsItems`) returns the seller's own `main_product_image_locator` and `other_product_image_locator_1..8` (`media_location`) attributes — these retain the true per-variation full-resolution CDN URLs even on marketplaces where the variation is inactive and Catalog Items API collapses it.
+- **Fix in `AmazonCatalogApi::fetchVariationFamily`:**
+  - Step 3d batch-queries `searchListingsItems` by ASIN (20 per page, skipping refurbished `amzn*` SKUs and keeping the richest locator set per ASIN) and prefers those locators whenever Catalog images are empty, have a different main image ID, or have no more angles.
+  - Falls back to distinct already-fetched UK Catalog images (`resolveCrossColorImageCollisions`) when Listings locators are absent (e.g. legacy listings or unconfigured `sellerId`) and two distinct colors share the same Catalog main image ID.
+  - Step 4 parent-image fallback will not overwrite a child's single distinct image in a multi-color family with parent images from a different color.
+  - `PaneSizing::_downloadVariantImages` self-heals previously poisoned folders by re-downloading cached files that are byte-identical across active colors when newly fetched URLs differ.

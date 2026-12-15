@@ -24,11 +24,28 @@
 // ---------------------------------------------------------------------------
 
 static QByteArray makeChildJson(const QString& asin, const QString& parentAsin,
-                                const QString& color, const QString& size, bool hasSizeChart)
+                                const QString& color, const QString& size, bool hasSizeChart,
+                                const QStringList& imageUrls = {})
 {
     QString sizeChartArr = hasSizeChart
         ? QStringLiteral("[{\"marketplace_id\":\"A13V1IB3VIYZZH\",\"value\":\"12345\"}]")
         : QStringLiteral("[]");
+
+    QString imagesSection;
+    if (!imageUrls.isEmpty()) {
+        QStringList imgEntries;
+        for (int i = 0; i < imageUrls.size(); ++i) {
+            const QString variant = (i == 0)
+                ? QStringLiteral("MAIN")
+                : QStringLiteral("PT%1").arg(i, 2, 10, QLatin1Char('0'));
+            imgEntries << QStringLiteral(
+                "{\"variant\":\"%1\",\"link\":\"%2\",\"width\":1500,\"height\":1500}")
+                .arg(variant, imageUrls.at(i));
+        }
+        imagesSection = QStringLiteral(
+            ",  \"images\": [{\"marketplaceId\": \"A1PA6795UKMFR9\", \"images\": [%1]}]")
+            .arg(imgEntries.join(QLatin1Char(',')));
+    }
 
     return QString(
         "{"
@@ -50,8 +67,9 @@ static QByteArray makeChildJson(const QString& asin, const QString& parentAsin,
         "    \"size\":  [{\"value\": \"%4\", \"marketplace_id\": \"A13V1IB3VIYZZH\"}],"
         "    \"size_chart_node_id\": %5"
         "  }"
+        "%6"
         "}"
-    ).arg(asin, parentAsin, color, size, sizeChartArr).toUtf8();
+    ).arg(asin, parentAsin, color, size, sizeChartArr, imagesSection).toUtf8();
 }
 
 static QByteArray makeParentJson(const QString& parentAsin, const QStringList& childAsins)
@@ -128,6 +146,9 @@ private slots:
     void test_aplus_active_faq_paths_excludes_old_versions();
     void test_aplus_parse_assessment_and_delete_failed_items();
     void test_middle_east_marketplaces_probed_independently();
+    void test_parse_listings_search_images_skips_refurbished_and_prefers_richest();
+    void test_inactive_variation_uses_listings_api_images_over_collapsed_catalog();
+    void test_inactive_variation_falls_back_to_distinct_uk_catalog_images_without_listings();
 
 #ifdef DO_REAL_AMAZON_TESTS
     void test_real_b0dftx45y9_eu();
@@ -849,6 +870,187 @@ void Test_Tree_Sizing_Asins::test_middle_east_marketplaces_probed_independently(
     const QStringList codes = spy.first().first().toStringList();
     QVERIFY(codes.contains(QStringLiteral("ae")));
     QVERIFY(codes.contains(QStringLiteral("sa (missing)")));
+#else
+    QSKIP("AMAZONCATALOGAPI_UNIT_TESTS not defined for this build");
+#endif
+}
+
+void Test_Tree_Sizing_Asins::test_parse_listings_search_images_skips_refurbished_and_prefers_richest()
+{
+    const QByteArray payload = QByteArrayLiteral(R"({
+        "numberOfResults": 3,
+        "items": [
+            {
+                "sku": "amzn.gr.CJNS3035718-BLUE-36-GD",
+                "summaries": [{"asin": "B0HJD1HN99"}],
+                "attributes": {
+                    "main_product_image_locator": [{"media_location": "https://m.media-amazon.com/images/I/WRONG_REFURB.jpg"}]
+                }
+            },
+            {
+                "sku": "CJNS3035718-BLUE-36-FBM",
+                "summaries": [{"asin": "B0HJD1HN99"}],
+                "attributes": {}
+            },
+            {
+                "sku": "CJNS3035718-BLUE-36",
+                "summaries": [{"asin": "B0HJD1HN99"}],
+                "attributes": {
+                    "other_product_image_locator_2": [{"media_location": "https://m.media-amazon.com/images/I/61wWmEnn7EL.jpg"}],
+                    "main_product_image_locator": [{"media_location": "https://m.media-amazon.com/images/I/61FMrzbPc2L.jpg"}],
+                    "other_product_image_locator_1": [{"media_location": "https://m.media-amazon.com/images/I/61y0cZ32g1L.jpg"}]
+                }
+            }
+        ]
+    })");
+
+    const QHash<QString, QStringList> parsed = AmazonCatalogApi::parseListingsSearchImages(payload);
+    QCOMPARE(parsed.size(), 1);
+    QCOMPARE(parsed.value(QStringLiteral("B0HJD1HN99")),
+             (QStringList{
+                 QStringLiteral("https://m.media-amazon.com/images/I/61FMrzbPc2L.jpg"),
+                 QStringLiteral("https://m.media-amazon.com/images/I/61y0cZ32g1L.jpg"),
+                 QStringLiteral("https://m.media-amazon.com/images/I/61wWmEnn7EL.jpg"),
+             }));
+}
+
+void Test_Tree_Sizing_Asins::test_inactive_variation_uses_listings_api_images_over_collapsed_catalog()
+{
+#ifdef AMAZONCATALOGAPI_UNIT_TESTS
+    AmazonCatalogApi api("clientId", "clientSecret", "euRefresh",
+                         "naRefresh", "jpRefresh",
+                         "SELLER_EU_TEST");
+
+    const QStringList blackUrls = {
+        QStringLiteral("https://m.media-amazon.com/images/I/61msoH4hTwL.jpg"),
+        QStringLiteral("https://m.media-amazon.com/images/I/61sHe7vR7tL.jpg"),
+    };
+    const QStringList blueUrls = {
+        QStringLiteral("https://m.media-amazon.com/images/I/61FMrzbPc2L.jpg"),
+        QStringLiteral("https://m.media-amazon.com/images/I/61y0cZ32g1L.jpg"),
+    };
+
+    // Simulate worst case: BOTH DE and UK Catalog API collapse the inactive Blue
+    // child (B0HJD1HN99) to the active Black sibling's images. Only Listings Items API
+    // retains the true per-variation locators.
+    api.setMockForTests([&](const QString& path, const QMap<QString,QString>& qp) -> QByteArray {
+        const bool isUk = (qp.value(QStringLiteral("marketplaceIds")) == QLatin1String("A1F83G8C2ARO7P"));
+        if (path == QLatin1String("/listings/2021-08-01/items/SELLER_EU_TEST")) {
+            return QByteArrayLiteral(R"({
+                "numberOfResults": 2,
+                "items": [
+                    {
+                        "sku": "CJNS3035718-BLUE-36",
+                        "summaries": [{"asin": "B0HJD1HN99"}],
+                        "attributes": {
+                            "main_product_image_locator": [{"media_location": "https://m.media-amazon.com/images/I/61FMrzbPc2L.jpg"}],
+                            "other_product_image_locator_1": [{"media_location": "https://m.media-amazon.com/images/I/61y0cZ32g1L.jpg"}]
+                        }
+                    },
+                    {
+                        "sku": "CJNS3035718-BLACK-36",
+                        "summaries": [{"asin": "B0HJDB4GWM"}],
+                        "attributes": {
+                            "main_product_image_locator": [{"media_location": "https://m.media-amazon.com/images/I/61msoH4hTwL.jpg"}],
+                            "other_product_image_locator_1": [{"media_location": "https://m.media-amazon.com/images/I/61sHe7vR7tL.jpg"}]
+                        }
+                    }
+                ]
+            })");
+        }
+        if (path.endsWith("/B0HKCMSS93"))
+            return makeParentJson("B0HKCMSS93", {"B0HJD1HN99", "B0HJDB4GWM"});
+        if (path.endsWith("/B0HJD1HN99"))
+            return makeChildJson("B0HJD1HN99", "B0HKCMSS93",
+                                 isUk ? "Dark Navy Blue" : "Dunkles Marineblau",
+                                 "36 EU", false, blackUrls);
+        if (path.endsWith("/B0HJDB4GWM"))
+            return makeChildJson("B0HJDB4GWM", "B0HKCMSS93",
+                                 isUk ? "Black" : "Schwarz",
+                                 "36 EU", false, blackUrls);
+        return {};
+    });
+
+    QTemporaryDir local;
+    QVERIFY(local.isValid());
+    TreeSizingAsins model(QDir(local.path()));
+    model.setApiClient(&api);
+
+    QList<QPair<QString, QStringList>> capturedVariants;
+    QString capturedMainUrl;
+    QObject::connect(&model, &TreeSizingAsins::variantImagesFetched,
+                     &model, [&](const QList<QPair<QString, QStringList>>& v) { capturedVariants = v; });
+    QObject::connect(&model, &TreeSizingAsins::attributesFetched,
+                     &model, [&](QStringList, QStringList, QString mainUrl,
+                                 QString, QString, QStringList, QString, QString) {
+        capturedMainUrl = mainUrl;
+    });
+
+    QSignalSpy resetSpy(&model, &QAbstractItemModel::modelReset);
+    model.load("B0HKCMSS93");
+    QVERIFY2(waitForModelReset(resetSpy), "TreeSizingAsins did not emit modelReset");
+
+    QCOMPARE(capturedVariants.size(), 2);
+    QCOMPARE(capturedVariants.at(0).first, QStringLiteral("Dark Navy Blue"));
+    QCOMPARE(capturedVariants.at(0).second, blueUrls);
+    QCOMPARE(capturedVariants.at(1).first, QStringLiteral("Black"));
+    QCOMPARE(capturedVariants.at(1).second, blackUrls);
+    QCOMPARE(capturedMainUrl, blueUrls.first());
+#else
+    QSKIP("AMAZONCATALOGAPI_UNIT_TESTS not defined for this build");
+#endif
+}
+
+void Test_Tree_Sizing_Asins::test_inactive_variation_falls_back_to_distinct_uk_catalog_images_without_listings()
+{
+#ifdef AMAZONCATALOGAPI_UNIT_TESTS
+    // No sellerId configured (or legacy listing with 0 image locators): DE Catalog
+    // collapses inactive Blue to Black, while UK Catalog returns real Blue images.
+    AmazonCatalogApi api("clientId", "clientSecret", "euRefresh",
+                         "naRefresh", "jpRefresh");
+
+    const QStringList blackUrls = {
+        QStringLiteral("https://m.media-amazon.com/images/I/61msoH4hTwL.jpg"),
+        QStringLiteral("https://m.media-amazon.com/images/I/61sHe7vR7tL.jpg"),
+    };
+    const QStringList blueUrls = {
+        QStringLiteral("https://m.media-amazon.com/images/I/61FMrzbPc2L.jpg"),
+        QStringLiteral("https://m.media-amazon.com/images/I/61y0cZ32g1L.jpg"),
+    };
+
+    api.setMockForTests([&](const QString& path, const QMap<QString,QString>& qp) -> QByteArray {
+        const bool isUk = (qp.value(QStringLiteral("marketplaceIds")) == QLatin1String("A1F83G8C2ARO7P"));
+        if (path.endsWith("/B0HKCMSS93"))
+            return makeParentJson("B0HKCMSS93", {"B0HJD1HN99", "B0HJDB4GWM"});
+        if (path.endsWith("/B0HJD1HN99"))
+            return makeChildJson("B0HJD1HN99", "B0HKCMSS93",
+                                 isUk ? "Dark Navy Blue" : "Dunkles Marineblau",
+                                 "36 EU", false, isUk ? blueUrls : blackUrls);
+        if (path.endsWith("/B0HJDB4GWM"))
+            return makeChildJson("B0HJDB4GWM", "B0HKCMSS93",
+                                 isUk ? "Black" : "Schwarz",
+                                 "36 EU", false, blackUrls);
+        return {};
+    });
+
+    QTemporaryDir local;
+    QVERIFY(local.isValid());
+    TreeSizingAsins model(QDir(local.path()));
+    model.setApiClient(&api);
+
+    QList<QPair<QString, QStringList>> capturedVariants;
+    QObject::connect(&model, &TreeSizingAsins::variantImagesFetched,
+                     &model, [&](const QList<QPair<QString, QStringList>>& v) { capturedVariants = v; });
+
+    QSignalSpy resetSpy(&model, &QAbstractItemModel::modelReset);
+    model.load("B0HKCMSS93");
+    QVERIFY2(waitForModelReset(resetSpy), "TreeSizingAsins did not emit modelReset");
+
+    QCOMPARE(capturedVariants.size(), 2);
+    QCOMPARE(capturedVariants.at(0).first, QStringLiteral("Dark Navy Blue"));
+    QCOMPARE(capturedVariants.at(0).second, blueUrls);
+    QCOMPARE(capturedVariants.at(1).first, QStringLiteral("Black"));
+    QCOMPARE(capturedVariants.at(1).second, blackUrls);
 #else
     QSKIP("AMAZONCATALOGAPI_UNIT_TESTS not defined for this build");
 #endif

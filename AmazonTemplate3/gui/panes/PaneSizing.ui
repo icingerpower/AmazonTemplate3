@@ -390,6 +390,16 @@
                 </widget>
                </item>
                <item>
+                <widget class="QPushButton" name="buttonRetrieveImagesAgain">
+                 <property name="text">
+                  <string>Retrieve images again</string>
+                 </property>
+                 <property name="toolTip">
+                  <string>Delete cached product images in this folder and re-download all variant images from Amazon</string>
+                 </property>
+                </widget>
+               </item>
+               <item>
                 <widget class="QLabel" name="labelVariantUploadStatus">
                  <property name="text">
                   <string/>

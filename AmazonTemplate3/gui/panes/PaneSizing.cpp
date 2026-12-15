@@ -185,6 +185,8 @@ PaneSizing::PaneSizing(QWidget *parent)
             this, &PaneSizing::onBrowseVariantImageClicked);
     connect(ui->buttonUploadVariantImage, &QPushButton::clicked,
             this, &PaneSizing::onUploadVariantImageClicked);
+    connect(ui->buttonRetrieveImagesAgain, &QPushButton::clicked,
+            this, &PaneSizing::onRetrieveImagesAgainClicked);
     connect(ui->radioButtonVariantReplaceAt, &QRadioButton::toggled,
             ui->spinBoxVariantImagePos, &QSpinBox::setEnabled);
 
@@ -2623,6 +2625,12 @@ void PaneSizing::_applyColorExclusions()
 
 void PaneSizing::_downloadVariantImages(const QList<QPair<QString, QStringList>> &colorImages)
 {
+    _downloadVariantImagesImpl(colorImages, /*forceRedownload=*/false);
+}
+
+void PaneSizing::_downloadVariantImagesImpl(const QList<QPair<QString, QStringList>> &colorImages,
+                                            bool forceRedownload)
+{
     if (!m_productWorkingDir.exists() || colorImages.isEmpty())
         return;
 
@@ -2640,20 +2648,143 @@ void PaneSizing::_downloadVariantImages(const QList<QPair<QString, QStringList>>
 
     const bool multiColor = colorImages.size() > 1;
     const QString dir = m_productWorkingDir.absolutePath();
+    const QString excludedDirPath = m_productWorkingDir.filePath(QStringLiteral("excluded"));
+
+    // Self-heal stale cross-color duplicate files on disk: if two active colors
+    // have byte-identical cached files for the same image slot (e.g. downloaded
+    // previously when Amazon's Catalog API collapsed an inactive color to an active
+    // sibling) while the newly fetched URLs are now distinct, force a re-download.
+    QSet<QString> staleDuplicatePaths;
+    if (multiColor && !forceRedownload) {
+        struct SlotEntry { QString localPath; QString url; };
+        QHash<int, QHash<QByteArray, QList<SlotEntry>>> bySlotAndHash;
+        for (const auto &[color, urls] : colorImages) {
+            if (!color.isEmpty() && m_aplusExcludedColors.contains(color))
+                continue;
+            const QString prefix = colorToFileSegment(color) + QLatin1Char('-');
+            for (int i = 0; i < urls.size(); ++i) {
+                const QString filename = QStringLiteral("%1image-%2.jpg")
+                    .arg(prefix).arg(i + 1, 2, 10, QLatin1Char('0'));
+                const QString localPath = dir + QLatin1Char('/') + filename;
+                QFile f(localPath);
+                if (!f.exists() || !f.open(QIODevice::ReadOnly))
+                    continue;
+                const QByteArray bytes = f.readAll();
+                if (bytes.isEmpty())
+                    continue;
+                const QByteArray digest = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
+                bySlotAndHash[i][digest].append({localPath, urls.at(i)});
+            }
+        }
+        for (auto sit = bySlotAndHash.constBegin(); sit != bySlotAndHash.constEnd(); ++sit) {
+            for (auto hit = sit.value().constBegin(); hit != sit.value().constEnd(); ++hit) {
+                const auto &entries = hit.value();
+                if (entries.size() < 2)
+                    continue;
+                QSet<QString> distinctUrls;
+                for (const auto &e : entries)
+                    distinctUrls.insert(e.url);
+                if (distinctUrls.size() >= 2) {
+                    for (const auto &e : entries)
+                        staleDuplicatePaths.insert(e.localPath);
+                }
+            }
+        }
+    }
+
+    struct DownloadProgress {
+        int total = 0;
+        int done = 0;
+        int failed = 0;
+    };
+    QSharedPointer<DownloadProgress> progress;
+    if (forceRedownload) {
+        progress = QSharedPointer<DownloadProgress>::create();
+        for (const auto &[color, urls] : colorImages)
+            progress->total += urls.size();
+        if (progress->total > 0) {
+            ui->buttonRetrieveImagesAgain->setEnabled(false);
+            ui->labelVariantUploadStatus->setText(
+                tr("Retrieving images (0/%1)…").arg(progress->total));
+        } else {
+            ui->labelVariantUploadStatus->setText(tr("No images to retrieve."));
+        }
+    }
+
+    auto startDownload = [this, progress](const QString &url, const QString &savedPath) {
+        QNetworkRequest req{QUrl(url)};
+        QNetworkReply *reply = m_imageNam->get(req);
+        connect(reply, &QNetworkReply::finished, this,
+                [this, reply, savedPath, progress]() {
+            reply->deleteLater();
+            bool ok = false;
+            if (reply->error() == QNetworkReply::NoError) {
+                const QByteArray bytes = reply->readAll();
+                if (!bytes.isEmpty()) {
+                    QFile f(savedPath);
+                    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                        f.write(bytes);
+                        f.close();
+                        ok = true;
+                    }
+                }
+            }
+            if (progress) {
+                ++progress->done;
+                if (!ok)
+                    ++progress->failed;
+                if (progress->done < progress->total) {
+                    ui->labelVariantUploadStatus->setText(
+                        tr("Retrieving images (%1/%2)…")
+                            .arg(progress->done).arg(progress->total));
+                } else {
+                    ui->buttonRetrieveImagesAgain->setEnabled(true);
+                    _syncMainImageExclusion();
+                    if (progress->failed > 0) {
+                        ui->labelVariantUploadStatus->setText(
+                            tr("Retrieved %1/%2 image(s) (%3 failed).")
+                                .arg(progress->total - progress->failed)
+                                .arg(progress->total)
+                                .arg(progress->failed));
+                    } else {
+                        ui->labelVariantUploadStatus->setText(
+                            tr("Retrieved %1 image(s).").arg(progress->total));
+                    }
+                }
+            }
+            // Refresh display if this image is currently selected
+            auto *cur = ui->treeWidgetColorVariants->currentItem();
+            if (cur && cur->data(0, Qt::UserRole).toString() == savedPath)
+                onVariantTreeSelectionChanged();
+        });
+    };
 
     for (const auto &[color, urls] : colorImages) {
-        // Excluded colors are invisible everywhere; they only appear in the
-        // "Excluded colors…" dialog where they can be re-included.
         const bool excluded = !color.isEmpty() && m_aplusExcludedColors.contains(color);
-        if (excluded)
+        const QString prefix = multiColor
+            ? colorToFileSegment(color) + QLatin1Char('-')
+            : QString{};
+
+        // Excluded colors are invisible in the tree; only force-refresh downloads
+        // them directly into excluded/ so they are up to date if re-included later.
+        if (excluded) {
+            if (forceRedownload && !urls.isEmpty()) {
+                QDir(dir).mkpath(QStringLiteral("excluded"));
+                int index = 1;
+                for (const QString &url : urls) {
+                    const QString filename = QStringLiteral("%1image-%2.jpg")
+                        .arg(prefix).arg(index, 2, 10, QLatin1Char('0'));
+                    const QString localPath = excludedDirPath + QLatin1Char('/') + filename;
+                    startDownload(url, localPath);
+                    ++index;
+                }
+            }
             continue;
+        }
 
         auto *colorItem = new QTreeWidgetItem(ui->treeWidgetColorVariants);
         colorItem->setText(0, color.isEmpty() ? tr("(default)") : color);
 
-        const QString prefix = multiColor
-            ? colorToFileSegment(color) + QLatin1Char('-')
-            : QString{};
         int index = 1;
         bool firstForColor = true;
 
@@ -2672,26 +2803,8 @@ void PaneSizing::_downloadVariantImages(const QList<QPair<QString, QStringList>>
                 firstForColor = false;
             }
 
-            if (!QFileInfo::exists(localPath)) {
-                QNetworkRequest req{QUrl(url)};
-                QNetworkReply *reply = m_imageNam->get(req);
-                const QString savedPath = localPath;
-                connect(reply, &QNetworkReply::finished, this,
-                        [this, reply, savedPath]() {
-                    reply->deleteLater();
-                    if (reply->error() != QNetworkReply::NoError)
-                        return;
-                    QFile f(savedPath);
-                    if (f.open(QIODevice::WriteOnly)) {
-                        f.write(reply->readAll());
-                        f.close();
-                    }
-                    // Refresh display if this image is currently selected
-                    auto *cur = ui->treeWidgetColorVariants->currentItem();
-                    if (cur && cur->data(0, Qt::UserRole).toString() == savedPath)
-                        onVariantTreeSelectionChanged();
-                });
-            }
+            if (forceRedownload || !QFileInfo::exists(localPath) || staleDuplicatePaths.contains(localPath))
+                startDownload(url, localPath);
             ++index;
         }
         colorItem->setExpanded(true);
@@ -2702,6 +2815,45 @@ void PaneSizing::_downloadVariantImages(const QList<QPair<QString, QStringList>>
             ui->treeWidgetColorVariants->topLevelItem(0));
         onVariantTreeSelectionChanged();
     }
+}
+
+void PaneSizing::onRetrieveImagesAgainClicked()
+{
+    if (!m_productWorkingDir.exists() || m_colorVariants.isEmpty()) {
+        QMessageBox::information(this, tr("Retrieve images again"),
+                                 tr("Load a product first."));
+        return;
+    }
+
+    // Remove previously cached variant images and {ASIN}_main.jpg from both
+    // the product root and excluded/ so stale files (including extra slots)
+    // cannot linger after re-downloading.
+    static const QRegularExpression kVariantImgRe(
+        QStringLiteral(R"(^(?:[a-z0-9-]+-)?image-\d+\.jpg$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    const QString mainFileName = m_currentAsin.isEmpty()
+        ? QString{}
+        : (m_currentAsin + QStringLiteral("_main.jpg"));
+
+    const QList<QDir> dirsToClean = {
+        m_productWorkingDir,
+        QDir(m_productWorkingDir.filePath(QStringLiteral("excluded")))
+    };
+    for (const QDir &d : dirsToClean) {
+        if (!d.exists())
+            continue;
+        for (const QString &f : d.entryList(QDir::Files)) {
+            if (kVariantImgRe.match(f).hasMatch()
+                    || (!mainFileName.isEmpty() && f == mainFileName)) {
+                QFile::remove(d.absoluteFilePath(f));
+            }
+        }
+    }
+
+    if (!m_mainImageUrl.isEmpty() && !m_currentAsin.isEmpty())
+        _downloadMainImage(m_mainImageUrl, m_currentAsin);
+
+    _downloadVariantImagesImpl(m_colorVariants, /*forceRedownload=*/true);
 }
 
 void PaneSizing::onVariantTreeSelectionChanged()

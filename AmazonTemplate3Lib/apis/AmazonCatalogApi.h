@@ -179,6 +179,12 @@ public:
     QCoro::Task<void> fetchItemImages(QString asin, QString marketplaceId,
                                       QStringList* imageUrls);
 
+    // Parses GET /listings/2021-08-01/items/{sellerId}?identifiers=...&identifiersType=ASIN&includedData=summaries,attributes.
+    // Maps each ASIN to its seller-contributed image URLs in order:
+    // main_product_image_locator, then other_product_image_locator_1..8.
+    // Skips refurbished SKUs (isRefurbishedSku) and keeps the richest image set per ASIN.
+    static QHash<QString, QStringList> parseListingsSearchImages(const QByteArray &jsonData);
+
     // PATCH parentage_level=parent on a parent/virtual listing so it has a
     // recognised presence on the target marketplace before children link to it.
     // GCC 13 ICE workaround: params by value.
@@ -593,6 +599,14 @@ private:
     // Fetch a single item and fill it into *out
     // (passes by value: GCC 13 ICE workaround for coroutine frame with const-ref params)
     QCoro::Task<void> _fetchAsinItem(QString asin, QString marketplaceId, AsinItem* out);
+
+    // Batch-queries Listings Items API (searchListingsItems by ASIN, 20 per page)
+    // to retrieve seller-contributed per-variation image locators. Unlike the Catalog
+    // Items API, these are NOT collapsed to an active sibling when a child is inactive.
+    // GCC 13 ICE workaround: params by value.
+    QCoro::Task<void> _fetchListingsImagesByAsin(QString marketplaceId,
+                                                 QStringList asins,
+                                                 QHash<QString, QStringList>* out);
 
     QCoro::Task<void> _fetchListingAttributesFull(QString marketplaceId, QString sku, StoreItem* item,
                                                    QStringList allMarketplaceIds = {});
