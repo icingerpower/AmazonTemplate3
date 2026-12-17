@@ -94,6 +94,7 @@ python3 -u /home/cedric/Applications/AmazonTemplate3/ai-skills/mena-translate-li
 ```
 
 ### Live-Verified SP-API Gotchas (2026-12-14 / 2026-12-15)
+- **FREE AI CLI backend by default (`--backend cli`, `--cli auto`):** `translate_mena.py` and `upload_and_verify.py` default to the free local AI CLIs (`agy --print` -> `codex exec` -> `claude -p`). Never call the paid OpenAI API unless explicitly requested (`--backend openai`).
 - **Single consistent language per marketplace:** `AE` = `en_AE` ONLY, `SA` = `ar_AE` ONLY (never mix `en_AE` and `ar_AE` on the same SKU — triggers `ERROR 100720`; `_enforce_single_language_tag()` enforces this recursively).
 - **FBA (`fulfillment_availability`):** Always send `[{"fulfillment_channel_code": "AMAZON_EU"}]` **without** `marketplace_id` (`additionalProperties: false`). Including `marketplace_id` causes Amazon to drop `purchasable_offer` (`AED 0.00 / Missing offer`). With the clean payload, `fnSku`, `AMAZON_EU`, and live AED/SAR prices populate automatically within ~1–3 hours.
 - **US-only children (`as1` -> `as4`):** `build_mena_payload.py` converts US `as1` women's numeric sizes (`2..24`) to AE/SA `as4` (`+32`, e.g. `numeric_6` -> `numeric_38`) and inherits the sibling median EUR price if any child lacks an EU price.

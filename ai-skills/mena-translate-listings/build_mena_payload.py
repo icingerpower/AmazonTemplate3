@@ -252,6 +252,22 @@ def _build_composite_size(
                 srec = sizes_by_mp.get(src_mp) or {}
                 if srec.get("size_system") == size_system and srec.get("size"):
                     cand = str(srec["size"])
+                    # Guard against kids/height cm values like numeric_160 on adult as4 dresses/swimwear
+                    if size_system == "as4" and comp_name in ("apparel_size", "shapewear_size") and cand.startswith("numeric_"):
+                        try:
+                            n_chk = int(cand.replace("numeric_", ""))
+                            if n_chk < 32 or n_chk > 60:
+                                continue
+                        except ValueError:
+                            pass
+                    # Guard against <32 women's footwear sizes (e.g. numeric_31_point_5 rejected by 90004205)
+                    if comp_name == "footwear_size" and cand.startswith("numeric_"):
+                        try:
+                            f_chk = float(cand.replace("numeric_", "").replace("_point_", "."))
+                            if f_chk < 32.0:
+                                cand = "numeric_32"
+                        except ValueError:
+                            pass
                     if not size_enums or cand in size_enums:
                         size_val = cand
                         size_class = str(srec.get("size_class") or ("numeric" if cand.startswith("numeric_") else "alpha"))
@@ -283,20 +299,32 @@ def _build_composite_size(
             if not size_val and eu_disp:
                 try:
                     de_num = int(float(eu_disp))
-                    cand_as4 = f"numeric_{de_num + 2}" if de_num >= 30 else f"numeric_{de_num + 32}"
-                    if not size_enums or cand_as4 in size_enums:
+                    if 30 <= de_num <= 58:
+                        cand_as4 = f"numeric_{de_num + 2}"
+                    elif 2 <= de_num <= 24:
+                        cand_as4 = f"numeric_{de_num + 32}"
+                    else:
+                        cand_as4 = ""
+                    if cand_as4 and (not size_enums or cand_as4 in size_enums):
                         size_val = cand_as4
                         size_class = "numeric"
                 except ValueError:
                     pass
         if not size_val and eu_disp:
-            cand_num = f"numeric_{eu_disp.replace('.', '_point_')}"
-            if not size_enums or cand_num in size_enums:
-                size_val = cand_num
-                size_class = "numeric"
-            elif eu_disp in size_enums:
-                size_val = eu_disp
-                size_class = "numeric"
+            # Skip height-in-cm numbers (>60) on adult apparel_size/shapewear_size so letter_size fallback runs
+            try:
+                eu_f = float(eu_disp)
+                skip_num = comp_name in ("apparel_size", "shapewear_size") and (eu_f > 60 or eu_f < 2)
+            except ValueError:
+                skip_num = False
+            if not skip_num:
+                cand_num = f"numeric_{eu_disp.replace('.', '_point_')}"
+                if not size_enums or cand_num in size_enums:
+                    size_val = cand_num
+                    size_class = "numeric"
+                elif eu_disp in size_enums:
+                    size_val = eu_disp
+                    size_class = "numeric"
         if not size_val and letter:
             l_norm = letter.strip().upper()
             letter_to_enum = {
@@ -758,26 +786,33 @@ def compile_family_payloads(
             attrs["supplier_declared_dg_hz_regulation"] = [{"value": "not_applicable", "marketplace_id": mp_id}]
         populate_category_required_attrs(attrs, ch, en_title, is_parent=False)
 
-        # Package dimensions & weight (with sensible footwear defaults if missing from EU listing)
+        # Package dimensions & weight (fill any missing L/W/H keys so partial EU dims never trigger 99022!)
         if "item_package_dimensions" in schema_props:
+            def_dims = (30, 20, 12) if pt in ("SHOES", "SANDAL", "BOOT") else (25, 20, 4)
             if ch.get("package_dims"):
                 pd = dict(ch["package_dims"])
+                for k_dim, def_v in zip(("length", "width", "height"), def_dims):
+                    if k_dim not in pd or not isinstance(pd[k_dim], dict) or "value" not in pd[k_dim]:
+                        pd[k_dim] = {"unit": "centimeters", "value": def_v}
                 pd["marketplace_id"] = mp_id
                 attrs["item_package_dimensions"] = [pd]
-            elif pt in ("SHOES", "SANDAL", "BOOT"):
+            else:
                 attrs["item_package_dimensions"] = [{
-                    "length": {"unit": "centimeters", "value": 30},
-                    "width": {"unit": "centimeters", "value": 20},
-                    "height": {"unit": "centimeters", "value": 12},
+                    "length": {"unit": "centimeters", "value": def_dims[0]},
+                    "width": {"unit": "centimeters", "value": def_dims[1]},
+                    "height": {"unit": "centimeters", "value": def_dims[2]},
                     "marketplace_id": mp_id,
                 }]
         if "item_package_weight" in schema_props:
-            if ch.get("package_weight"):
+            def_w = 750 if pt in ("SHOES", "SANDAL", "BOOT") else 450
+            if ch.get("package_weight") and isinstance(ch["package_weight"], dict) and ch["package_weight"].get("value") and ch["package_weight"].get("unit"):
                 pw = dict(ch["package_weight"])
                 pw["marketplace_id"] = mp_id
                 attrs["item_package_weight"] = [pw]
-            elif pt in ("SHOES", "SANDAL", "BOOT"):
-                attrs["item_package_weight"] = [{"unit": "grams", "value": 750, "marketplace_id": mp_id}]
+            else:
+                attrs["item_package_weight"] = [{"unit": "grams", "value": def_w, "marketplace_id": mp_id}]
+        if ("unit_count" in req_fields or pt == "SHOE_INSERT") and "unit_count" in schema_props and "unit_count" not in attrs:
+            attrs["unit_count"] = [{"value": 1, "type": {"value": "count", "language_tag": mp_lang}, "marketplace_id": mp_id}]
 
         # FBA ONLY (User requirement #1) — fulfillment_availability schema has additionalProperties:false (NO marketplace_id!)
         if "fulfillment_availability" in schema_props:

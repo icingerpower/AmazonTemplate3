@@ -25,7 +25,7 @@ sys.path.insert(0, "/home/cedric/Applications/AmazonTemplate3/ai-scripts")
 from spapi_auth import MARKETPLACES, SpApiClient, load_credentials
 
 from build_mena_payload import fetch_ptd_schema
-from translate_mena import load_openai_key
+from translate_mena import call_cli_json
 
 
 def _append_journal(journal_path: Path, event: Dict[str, Any]) -> None:
@@ -57,21 +57,27 @@ def put_listing_item(
         params["mode"] = "VALIDATION_PREVIEW"
 
     for attempt in range(4):
-        resp = client.session.put(
-            url,
-            params=params,
-            headers={
-                "x-amz-access-token": tok,
-                "content-type": "application/json",
-                "accept": "application/json",
-            },
-            json={
-                "productType": product_type,
-                "requirements": requirements,
-                "attributes": attributes,
-            },
-            timeout=35,
-        )
+        try:
+            resp = client.session.put(
+                url,
+                params=params,
+                headers={
+                    "x-amz-access-token": tok,
+                    "content-type": "application/json",
+                    "accept": "application/json",
+                },
+                json={
+                    "productType": product_type,
+                    "requirements": requirements,
+                    "attributes": attributes,
+                },
+                timeout=45,
+            )
+        except requests.RequestException:
+            if attempt < 3:
+                time.sleep(2.0 * (2 ** attempt))
+                continue
+            raise
         if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
             time.sleep(2.0 * (2 ** attempt))
             continue
@@ -154,7 +160,7 @@ def auto_fix_from_issues(
             allowed_8541 = {
                 "item_name", "color", "model_name", "model_number", "style",
                 "manufacturer", "department", "fabric_type", "material",
-                "sole_material", "outer", "target_gender", "brand",
+                "sole_material", "outer", "target_gender", "brand", "size",
                 "shapewear_size", "apparel_size", "footwear_size",
             }
             for conflict_attr, amz_tag, amz_val in m8541:
@@ -182,6 +188,30 @@ def auto_fix_from_issues(
                             cur_list[0]["language_tag"] = amz_tag
                         changed = True
                         notes.append(f"Aligned catalog-locked '{conflict_attr}' (8541) to Amazon value")
+            # Also handle multi-locale 8541 (multiple locales inside Amazon [...]):
+            # e.g. 'color' (Merchant [...] / Amazon [en_AE: value "Dark Blue", standardized_values "undefined", ...])
+            # or   'size'  (Merchant [...] / Amazon [en_GB: "42", en_CA: "12", sv_SE: "42", ...])
+            if not changed and "/ Amazon [" in msg:
+                m_attr = re.search(r"'([a-z0-9_]+)'\s*\(Merchant\s*\[", msg)
+                target_a = m_attr.group(1) if m_attr else (attr_names[0].split(".")[0] if attr_names else "")
+                if target_a in allowed_8541 and target_a in attrs and isinstance(attrs[target_a], list) and attrs[target_a]:
+                    amz_sec = msg.split("/ Amazon [", 1)[1].split("])", 1)[0]
+                    want_lang = item.get("language_tag", "en_AE")
+                    m_val = None
+                    for pref_lang in (want_lang, "en_AE", "ar_AE", "en_GB", "fr_FR", "de_DE", "sv_SE", "en_IE", "en_US"):
+                        m_val = re.search(rf'\b{pref_lang}:\s*(?:value\s*)?"((?:\\.|[^"])*)"', amz_sec)
+                        if m_val:
+                            break
+                    if not m_val:
+                        m_val = re.search(r'(?:value\s*)?"((?:\\.|[^"])*)"', amz_sec)
+                    if m_val and isinstance(attrs[target_a][0], dict) and "value" in attrs[target_a][0]:
+                        new_v = m_val.group(1).replace('\\"', '"')
+                        if new_v != "undefined":
+                            attrs[target_a][0]["value"] = new_v
+                            if target_a == "color" and 'standardized_values "undefined"' in amz_sec:
+                                attrs[target_a][0].pop("standardized_values", None)
+                            changed = True
+                            notes.append(f"Aligned catalog-locked '{target_a}' (8541 multi-locale) to '{new_v}'")
 
         # Rule 1: body_type/height_type disallowed on apparel_size (90248)
         if ("body_type" in msg or "height_type" in msg or "apparel_size" in attr_names) and (
@@ -219,8 +249,9 @@ def auto_fix_from_issues(
                         changed = True
                         notes.append(f"Removed optional rejected attribute '{base_a}' ({code})")
 
-        # Rule 4: AI-assisted schema repair for remaining required/enum errors
-        if openai_key and attr_names and not changed:
+        # Rule 4: AI-assisted schema repair via FREE local AI CLI (agy/codex/claude — zero OpenAI API cost)
+        # Skip 90004205 (out-of-range size enums like kids 152/160 or EU 31) so we don't burn CLI calls per child.
+        if openai_key != "DISABLE_AI" and attr_names and not changed and code != "90004205":
             base_a = attr_names[0].split(".")[0]
             if base_a in props and base_a not in ("fulfillment_availability", "purchasable_offer"):
                 item_schema = props[base_a].get("items", {})
@@ -234,32 +265,17 @@ def auto_fix_from_issues(
                     f"Return ONLY JSON: {{\"action\": \"replace\"|\"delete\", \"value\": [...]}}"
                 )
                 try:
-                    r = requests.post(
-                        "https://api.openai.com/v1/responses",
-                        headers={"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"},
-                        json={"model": "gpt-5-mini", "input": prompt},
-                        timeout=45,
-                    )
-                    if r.status_code == 200:
-                        txt = "".join(
-                            c.get("text", "")
-                            for o in r.json().get("output", [])
-                            for c in o.get("content", [])
-                            if c.get("type") == "output_text"
-                        )
-                        s0, s1 = txt.find("{"), txt.rfind("}")
-                        if s0 >= 0 and s1 > s0:
-                            fix = json.loads(txt[s0 : s1 + 1])
-                            if fix.get("action") == "delete" and base_a in attrs:
-                                del attrs[base_a]
-                                changed = True
-                                notes.append(f"AI deleted '{base_a}'")
-                            elif fix.get("action") == "replace" and isinstance(fix.get("value"), list):
-                                attrs[base_a] = fix["value"]
-                                changed = True
-                                notes.append(f"AI replaced '{base_a}'")
+                    fix = call_cli_json(prompt, cli="auto", timeout_s=90)
+                    if fix.get("action") == "delete" and base_a in attrs:
+                        del attrs[base_a]
+                        changed = True
+                        notes.append(f"CLI-AI deleted '{base_a}'")
+                    elif fix.get("action") == "replace" and isinstance(fix.get("value"), list):
+                        attrs[base_a] = fix["value"]
+                        changed = True
+                        notes.append(f"CLI-AI replaced '{base_a}'")
                 except Exception as e:
-                    notes.append(f"AI repair error on {base_a}: {e}")
+                    notes.append(f"CLI-AI repair error on {base_a}: {e}")
 
     return changed, notes
 
@@ -445,7 +461,7 @@ def main() -> int:
     journal_path = fdir / "upload_journal.jsonl"
     creds = load_credentials()
     client = SpApiClient(creds)
-    openai_key = load_openai_key()
+    openai_key = "CLI_FREE"
 
     overall_ok = True
     for mp_code in [m.strip().upper() for m in args.markets.split(",") if m.strip()]:
@@ -547,7 +563,7 @@ def main() -> int:
                         time.sleep(1.0)
                     else:
                         overall_ok = False
-                time.sleep(0.5)
+                time.sleep(0.25)
             # Persist any auto-repaired attributes
             (fdir / f"spapi_uploaded_{mp_code}.json").write_text(
                 json.dumps(ordered, ensure_ascii=False, indent=2), encoding="utf-8"

@@ -17,9 +17,11 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
@@ -169,6 +171,57 @@ def lint_translation_block(
     return errs
 
 
+def call_cli_json(prompt: str, cli: str = "auto", timeout_s: int = 180) -> Dict[str, Any]:
+    """Invoke a free local AI CLI (agy -> codex -> claude) non-interactively and parse JSON."""
+    guard = (
+        "IMPORTANT: Do NOT use any tools, do NOT read or write files, and do NOT run shell commands. "
+        "Output ONLY a single valid JSON object with no markdown fences and no surrounding commentary.\n\n"
+    )
+    full_prompt = guard + prompt
+
+    candidates = ["agy", "codex", "claude"] if cli == "auto" else [cli]
+    errors: List[str] = []
+
+    for name in candidates:
+        exe = shutil.which(name)
+        if not exe:
+            errors.append(f"{name}: not installed")
+            continue
+        try:
+            if name == "agy":
+                cmd = [exe, "--print", full_prompt, "--print-timeout", "3m"]
+                cp = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s)
+            elif name == "codex":
+                cmd = [exe, "exec", "--skip-git-repo-check", "-"]
+                cp = subprocess.run(cmd, input=full_prompt, capture_output=True, text=True, timeout=timeout_s)
+            elif name == "claude":
+                cmd = [exe, "-p", "-", "--no-session-persistence", "--tools", "", "--output-format", "text"]
+                cp = subprocess.run(cmd, input=full_prompt, capture_output=True, text=True, timeout=timeout_s)
+            else:
+                errors.append(f"{name}: unsupported CLI")
+                continue
+
+            out_txt = (cp.stdout or "").strip()
+            err_txt = (cp.stderr or "").strip()
+            if cp.returncode != 0:
+                errors.append(f"{name} rc={cp.returncode}: {(out_txt or err_txt)[:180]}")
+                continue
+            s0, s1 = out_txt.find("{"), out_txt.rfind("}")
+            if s0 < 0 or s1 <= s0:
+                errors.append(f"{name}: no JSON in output: {out_txt[:180]}")
+                continue
+            return json.loads(out_txt[s0 : s1 + 1])
+        except json.JSONDecodeError as je:
+            # Propagate JSONDecodeError when only 1 CLI was requested or on last fallback so retry loop fixes it
+            errors.append(f"{name} JSONDecodeError: {je}")
+            if name == candidates[-1]:
+                raise
+        except Exception as exc:
+            errors.append(f"{name} error: {exc}")
+
+    raise RuntimeError("All free AI CLIs failed: " + " | ".join(errors))
+
+
 def call_openai_json(api_key: str, prompt: str, model: str = "gpt-5.2") -> Dict[str, Any]:
     r = requests.post(
         "https://api.openai.com/v1/responses",
@@ -280,6 +333,8 @@ def translate_with_validation(
     is_parent: bool,
     brand: str = "",
     max_attempts: int = 3,
+    backend: str = "cli",
+    cli: str = "auto",
 ) -> Dict[str, Any]:
     last_errors: List[str] = []
     for attempt in range(max_attempts):
@@ -287,14 +342,30 @@ def translate_with_validation(
         full_prompt = prompt
         if last_errors:
             full_prompt += "\n\nPREVIOUS ATTEMPT FAILED THESE CHECKS — FIX EVERY ONE:\n- " + "\n- ".join(last_errors)
-        raw = call_openai_json(api_key, full_prompt, model=model)
+        try:
+            if backend == "openai":
+                raw = call_openai_json(api_key, full_prompt, model=model)
+            else:
+                raw = call_cli_json(full_prompt, cli=cli)
+        except json.JSONDecodeError as je:
+            last_errors = [f"Return strictly valid JSON with properly escaped quotes (previous parse error: {je})"]
+            print(f"    [JSON RETRY {attempt + 1}/{max_attempts}] {je}")
+            continue
         # Deterministically sanitize & enforce UTF-8 byte trim on keywords
         for lang in ("en_AE", "ar_AE"):
             blk = raw.get(lang) or {}
-            blk["title"] = sanitize_mena_text(str(blk.get("title", "")))
-            blk["color"] = sanitize_mena_text(str(blk.get("color", ""))) if not is_parent else ""
-            blk["bullets"] = [sanitize_mena_text(str(b)) for b in (blk.get("bullets") or [])]
-            blk["description"] = sanitize_mena_text(str(blk.get("description", "")))
+            def _clean_field(s: str) -> str:
+                s = sanitize_mena_text(s)
+                if lang == "ar_AE":
+                    # Separate accidentally glued Latin+Arabic tokens (e.g. "بـMusuly" or "Musuly،")
+                    s = re.sub(r"([A-Za-z])([\u0600-\u06FF])", r"\1 \2", s)
+                    s = re.sub(r"([\u0600-\u06FF])([A-Za-z])", r"\1 \2", s)
+                    s = re.sub(r"\s{2,}", " ", s).strip()
+                return s
+            blk["title"] = _clean_field(str(blk.get("title", "")))
+            blk["color"] = _clean_field(str(blk.get("color", ""))) if not is_parent else ""
+            blk["bullets"] = [_clean_field(str(b)) for b in (blk.get("bullets") or [])]
+            blk["description"] = _clean_field(str(blk.get("description", "")))
             kw_raw = sanitize_mena_text(str(blk.get("keywords", ""))).replace(",", " ")
             if lang == "ar_AE":
                 kw_raw = " ".join(w for w in kw_raw.split() if not re.search(r"[A-Za-z]", w))
@@ -356,6 +427,18 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Translate extracted family into bilingual en_AE + ar_AE MENA copy.")
     ap.add_argument("--family-dir", required=True, help="Directory containing source_family.json")
     ap.add_argument("--force", action="store_true", help="Ignore cached translations and regenerate")
+    ap.add_argument(
+        "--backend",
+        choices=("cli", "openai"),
+        default=os.environ.get("MENA_AI_BACKEND", "cli"),
+        help="AI backend: 'cli' (default, FREE local agy/codex/claude CLI) or 'openai' (paid API, opt-in only)",
+    )
+    ap.add_argument(
+        "--cli",
+        choices=("auto", "agy", "codex", "claude"),
+        default=os.environ.get("MENA_AI_CLI", "auto"),
+        help="Local CLI to use when --backend=cli (default: auto -> agy, codex, claude)",
+    )
     args = ap.parse_args()
 
     fdir = Path(args.family_dir)
@@ -371,10 +454,12 @@ def main() -> int:
     cache.setdefault("colors", {})
     cache.setdefault("children_titles", {})
 
-    api_key = load_openai_key()
-    if not api_key:
-        print("Missing OpenAI API key in keyring/settings.ini.", file=sys.stderr)
-        return 1
+    api_key = ""
+    if args.backend == "openai":
+        api_key = load_openai_key()
+        if not api_key:
+            print("Missing OpenAI API key in keyring/settings.ini.", file=sys.stderr)
+            return 1
 
     children = family.get("children") or []
     parent = family.get("parent")
@@ -390,9 +475,11 @@ def main() -> int:
         if cache.get("parent") and cache["hashes"].get("parent") == p_hash:
             print("  [CACHE HIT] Parent translation")
         else:
-            print(f"  [TRANSLATING] Parent {parent['sku']}...")
+            print(f"  [TRANSLATING via {args.backend}:{args.cli}] Parent {parent['sku']}...")
             prompt = _group_prompt(brand, pt, True, "", parent_grounding)
-            cache["parent"] = translate_with_validation(api_key, prompt, is_parent=True, brand=brand)
+            cache["parent"] = translate_with_validation(
+                api_key, prompt, is_parent=True, brand=brand, backend=args.backend, cli=args.cli
+            )
             cache["hashes"]["parent"] = p_hash
             out_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -414,9 +501,11 @@ def main() -> int:
         if color_key in cache["colors"] and cache["hashes"].get(f"color:{color_key}") == c_hash:
             print(f"  [CACHE HIT] Color '{color_key}'")
         else:
-            print(f"  [TRANSLATING] Color '{color_key}' ({len(grp)} sizes)...")
+            print(f"  [TRANSLATING via {args.backend}:{args.cli}] Color '{color_key}' ({len(grp)} sizes)...")
             prompt = _group_prompt(brand, pt, False, color_key, rep)
-            cache["colors"][color_key] = translate_with_validation(api_key, prompt, is_parent=False, brand=brand)
+            cache["colors"][color_key] = translate_with_validation(
+                api_key, prompt, is_parent=False, brand=brand, backend=args.backend, cli=args.cli
+            )
             cache["hashes"][f"color:{color_key}"] = c_hash
             out_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
 
