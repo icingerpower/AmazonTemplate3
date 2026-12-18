@@ -69,6 +69,16 @@ ReviewItem ReviewItem::parse(const QJsonObject &o)
     r.title        = o.value(QStringLiteral("title")).toString();
     r.text         = o.value(QStringLiteral("text")).toString();
     r.translation  = o.value(QStringLiteral("translation")).toString();
+    r.hasImages    = o.value(QStringLiteral("hasImages")).toBool(false);
+    r.hasVideo     = o.value(QStringLiteral("hasVideo")).toBool(false);
+    for (const QJsonValue &iv : o.value(QStringLiteral("reviewImageUrls")).toArray()) {
+        const QString u = iv.toString().trimmed();
+        if (!u.isEmpty())
+            r.reviewImageUrls.append(u);
+    }
+    if (!r.reviewImageUrls.isEmpty())
+        r.hasImages = true;
+    r.reviewImagesChecked = o.value(QStringLiteral("reviewImagesChecked")).toBool(!r.reviewImageUrls.isEmpty());
     if (r.translation.contains(QLatin1String("Original is"), Qt::CaseInsensitive)) {
         r.translation.clear();
         r.translationChecked = true;
@@ -80,6 +90,9 @@ ReviewItem ReviewItem::parse(const QJsonObject &o)
 
 QJsonObject ReviewItem::toJson() const
 {
+    QJsonArray reviewImgs;
+    for (const QString &u : reviewImageUrls)
+        reviewImgs.append(u);
     return QJsonObject{
         {QStringLiteral("id"), id},
         {QStringLiteral("country"), country},
@@ -92,7 +105,11 @@ QJsonObject ReviewItem::toJson() const
         {QStringLiteral("title"), title},
         {QStringLiteral("text"), text},
         {QStringLiteral("translation"), translation},
-        {QStringLiteral("translationChecked"), translationChecked}
+        {QStringLiteral("translationChecked"), translationChecked},
+        {QStringLiteral("hasImages"), hasImages},
+        {QStringLiteral("hasVideo"), hasVideo},
+        {QStringLiteral("reviewImageUrls"), reviewImgs},
+        {QStringLiteral("reviewImagesChecked"), reviewImagesChecked}
     };
 }
 
@@ -468,6 +485,7 @@ void CaseWorkerRunner::login(const QString &region,
 }
 
 void CaseWorkerRunner::reviews(const QList<ReviewTarget> &targets, const QString &dumpDir,
+                               const QStringList &skipImageReviewIds,
                                QObject *context, std::function<void(QList<ReviewsResult>)> callback)
 {
     QJsonArray targetArr;
@@ -479,10 +497,17 @@ void CaseWorkerRunner::reviews(const QList<ReviewTarget> &targets, const QString
         });
     }
 
+    QJsonArray skipImgArr;
+    for (const QString &id : skipImageReviewIds) {
+        if (!id.isEmpty())
+            skipImgArr.append(id);
+    }
+
     const QJsonObject job{
         {QStringLiteral("action"), QStringLiteral("reviews")},
         {QStringLiteral("dumpDir"), dumpDir},
-        {QStringLiteral("reviewMarketplaces"), targetArr}
+        {QStringLiteral("reviewMarketplaces"), targetArr},
+        {QStringLiteral("skipImageReviewIds"), skipImgArr}
     };
 
     _run(job, context, [callback](QJsonObject result, QString error) {

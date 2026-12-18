@@ -89,6 +89,10 @@ export interface ReviewItem {
   title: string;
   text: string;
   translation?: string;
+  hasImages?: boolean;
+  hasVideo?: boolean;
+  reviewImageUrls?: string[];
+  reviewImagesChecked?: boolean;
 }
 
 export interface ReviewMarketplace {

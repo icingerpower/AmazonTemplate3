@@ -29,6 +29,7 @@ QVariant TableReviews::headerData(int section, Qt::Orientation orientation, int 
     case ColImage:       return tr("Image");
     case ColCountry:     return tr("Country");
     case ColStars:       return tr("Stars");
+    case ColMedia:       return tr("Media");
     case ColLink:        return tr("Link");
     case ColAsin:        return tr("ASIN");
     case ColReview:      return tr("Review (Title + Text)");
@@ -74,12 +75,24 @@ QVariant TableReviews::data(const QModelIndex &index, int role) const
     }
 
     if (role == Qt::TextAlignmentRole) {
-        if (col == ColCountry || col == ColStars || col == ColDate || col == ColAsin)
+        if (col == ColCountry || col == ColStars || col == ColMedia || col == ColDate || col == ColAsin)
             return QVariant(Qt::AlignCenter);
         return QVariant(Qt::AlignLeft | Qt::AlignVCenter);
     }
 
     if (role == Qt::ToolTipRole) {
+        if (col == ColMedia) {
+            if (!r.reviewImageUrls.isEmpty()) {
+                QString tip = tr("%n customer photo(s) saved — double-click to view", nullptr, r.reviewImageUrls.size());
+                if (r.hasVideo)
+                    tip += tr(" (also has video)");
+                return tip;
+            }
+            if (r.hasImages && r.hasVideo) return tr("Customer attached image(s) and video — double-click to open on Amazon");
+            if (r.hasImages) return tr("Customer attached image(s) — double-click to open on Amazon");
+            if (r.hasVideo) return tr("Customer attached video — double-click to open on Amazon");
+            return {};
+        }
         if (col == ColReview) {
             QString tip;
             if (!r.productTitle.isEmpty())
@@ -102,6 +115,23 @@ QVariant TableReviews::data(const QModelIndex &index, int role) const
             for (int i = 0; i < s; ++i) stars += QString::fromUtf8("\xE2\x98\x85");
             for (int i = s; i < 5; ++i) stars += QString::fromUtf8("\xE2\x98\x86");
             return QStringLiteral("%1 (%2)").arg(stars).arg(s);
+        }
+        case ColMedia: {
+            if (!r.reviewImageUrls.isEmpty()) {
+                QString s = QStringLiteral("%1 %2")
+                    .arg(QString::fromUtf8("\xF0\x9F\x93\xB7"))
+                    .arg(r.reviewImageUrls.size());
+                if (r.hasVideo)
+                    s += QStringLiteral(" ") + QString::fromUtf8("\xF0\x9F\x8E\xAC");
+                return s;
+            }
+            if (r.hasImages && r.hasVideo)
+                return QString::fromUtf8("\xF0\x9F\x93\xB7 \xF0\x9F\x8E\xAC");
+            if (r.hasImages)
+                return QString::fromUtf8("\xF0\x9F\x93\xB7");
+            if (r.hasVideo)
+                return QString::fromUtf8("\xF0\x9F\x8E\xAC");
+            return {};
         }
         case ColLink:
             return r.link.isEmpty() ? QVariant{} : r.link;
@@ -149,6 +179,13 @@ void TableReviews::_sortInternal(int column, Qt::SortOrder order)
         if (column == ColStars) {
             return (order == Qt::AscendingOrder) ? (a.stars < b.stars) : (a.stars > b.stars);
         }
+        if (column == ColMedia) {
+            const int sa = (!a.reviewImageUrls.isEmpty() ? (100 + a.reviewImageUrls.size()) : (a.hasImages ? 2 : 0))
+                           + (a.hasVideo ? 1 : 0);
+            const int sb = (!b.reviewImageUrls.isEmpty() ? (100 + b.reviewImageUrls.size()) : (b.hasImages ? 2 : 0))
+                           + (b.hasVideo ? 1 : 0);
+            return (order == Qt::AscendingOrder) ? (sa < sb) : (sa > sb);
+        }
         if (column == ColCountry) {
             return (order == Qt::AscendingOrder) ? (a.country < b.country) : (a.country > b.country);
         }
@@ -189,11 +226,27 @@ bool TableReviews::addOrUpdateReview(const ReviewItem &review)
         if (m_reviews[i].id == review.id && !review.id.isEmpty()) {
             const QString existingTranslation = m_reviews[i].translation;
             const bool existingChecked = m_reviews[i].translationChecked;
+            const bool existingHasImages = m_reviews[i].hasImages;
+            const bool existingHasVideo = m_reviews[i].hasVideo;
+            const QStringList existingReviewImages = m_reviews[i].reviewImageUrls;
+            const bool existingImagesChecked = m_reviews[i].reviewImagesChecked;
             m_reviews[i] = review;
             if (m_reviews[i].translation.isEmpty()) {
                 m_reviews[i].translation = existingTranslation;
                 m_reviews[i].translationChecked = existingChecked;
             }
+            if (!m_reviews[i].hasImages)
+                m_reviews[i].hasImages = existingHasImages;
+            if (!m_reviews[i].hasVideo)
+                m_reviews[i].hasVideo = existingHasVideo;
+            if (m_reviews[i].reviewImageUrls.isEmpty() && !existingReviewImages.isEmpty()) {
+                m_reviews[i].reviewImageUrls = existingReviewImages;
+                m_reviews[i].reviewImagesChecked = existingImagesChecked;
+            } else if (!m_reviews[i].reviewImagesChecked && existingImagesChecked) {
+                m_reviews[i].reviewImagesChecked = existingImagesChecked;
+            }
+            if (!m_reviews[i].reviewImageUrls.isEmpty())
+                m_reviews[i].hasImages = true;
             emit dataChanged(index(i, 0), index(i, ColumnCount - 1));
             return false;
         }

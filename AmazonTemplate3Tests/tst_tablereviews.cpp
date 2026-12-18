@@ -19,6 +19,7 @@ private slots:
     void testPreserveTranslationOnUpdate();
     void testEditableFlags();
     void testEmptyTranslationOnNoTranslationNeeded();
+    void testMediaColumnAndFlags();
 };
 
 void TableReviewsTests::testInitialState()
@@ -28,6 +29,7 @@ void TableReviewsTests::testInitialState()
     QCOMPARE(table.columnCount(), TableReviews::ColumnCount);
     QCOMPARE(table.headerData(TableReviews::ColImage, Qt::Horizontal).toString(), QStringLiteral("Image"));
     QCOMPARE(table.headerData(TableReviews::ColStars, Qt::Horizontal).toString(), QStringLiteral("Stars"));
+    QCOMPARE(table.headerData(TableReviews::ColMedia, Qt::Horizontal).toString(), QStringLiteral("Media"));
     QCOMPARE(table.headerData(TableReviews::ColLink, Qt::Horizontal).toString(), QStringLiteral("Link"));
     QCOMPARE(table.headerData(TableReviews::ColAsin, Qt::Horizontal).toString(), QStringLiteral("ASIN"));
     QCOMPARE(table.headerData(TableReviews::ColReview, Qt::Horizontal).toString(), QStringLiteral("Review (Title + Text)"));
@@ -134,6 +136,13 @@ void TableReviewsTests::testReviewItemJson()
     r.text = QStringLiteral("とても良いです");
     r.translation = QStringLiteral("Best. Very good.");
     r.translationChecked = true;
+    r.hasImages = true;
+    r.hasVideo = false;
+    r.reviewImageUrls = {
+        QStringLiteral("https://m.media-amazon.com/images/I/71abc123.jpg"),
+        QStringLiteral("https://m.media-amazon.com/images/I/71def456.jpg")
+    };
+    r.reviewImagesChecked = true;
 
     QJsonObject json = r.toJson();
     ReviewItem parsed = ReviewItem::parse(json);
@@ -150,6 +159,21 @@ void TableReviewsTests::testReviewItemJson()
     QCOMPARE(parsed.text, r.text);
     QCOMPARE(parsed.translation, r.translation);
     QCOMPARE(parsed.translationChecked, r.translationChecked);
+    QCOMPARE(parsed.hasImages, true);
+    QCOMPARE(parsed.hasVideo, false);
+    QCOMPARE(parsed.reviewImageUrls, r.reviewImageUrls);
+    QCOMPARE(parsed.reviewImagesChecked, true);
+
+    // Backward compatibility: missing media fields default to false/empty
+    json.remove(QStringLiteral("hasImages"));
+    json.remove(QStringLiteral("hasVideo"));
+    json.remove(QStringLiteral("reviewImageUrls"));
+    json.remove(QStringLiteral("reviewImagesChecked"));
+    ReviewItem legacy = ReviewItem::parse(json);
+    QCOMPARE(legacy.hasImages, false);
+    QCOMPARE(legacy.hasVideo, false);
+    QVERIFY(legacy.reviewImageUrls.isEmpty());
+    QCOMPARE(legacy.reviewImagesChecked, false);
 }
 
 void TableReviewsTests::testParsedDate()
@@ -304,12 +328,15 @@ void TableReviewsTests::testEditableFlags()
     Qt::ItemFlags asinFlags = table.flags(table.index(0, TableReviews::ColAsin));
     QVERIFY(asinFlags & Qt::ItemIsEditable);
 
-    // ColLink, ColStars, ColDate must NOT have Qt::ItemIsEditable
+    // ColLink, ColStars, ColMedia, ColDate must NOT have Qt::ItemIsEditable
     Qt::ItemFlags linkFlags = table.flags(table.index(0, TableReviews::ColLink));
     QVERIFY(!(linkFlags & Qt::ItemIsEditable));
 
     Qt::ItemFlags starsFlags = table.flags(table.index(0, TableReviews::ColStars));
     QVERIFY(!(starsFlags & Qt::ItemIsEditable));
+
+    Qt::ItemFlags mediaFlags = table.flags(table.index(0, TableReviews::ColMedia));
+    QVERIFY(!(mediaFlags & Qt::ItemIsEditable));
 
     Qt::ItemFlags dateFlags = table.flags(table.index(0, TableReviews::ColDate));
     QVERIFY(!(dateFlags & Qt::ItemIsEditable));
@@ -339,6 +366,93 @@ void TableReviewsTests::testEmptyTranslationOnNoTranslationNeeded()
     ReviewItem migrated = ReviewItem::parse(json);
     QCOMPARE(migrated.translation, QString());
     QVERIFY(migrated.translationChecked);
+}
+
+void TableReviewsTests::testMediaColumnAndFlags()
+{
+    TableReviews table;
+
+    ReviewItem rNone;
+    rNone.id = QStringLiteral("m_none");
+    rNone.date = QStringLiteral("2026-09-01");
+
+    ReviewItem rVideo;
+    rVideo.id = QStringLiteral("m_video");
+    rVideo.date = QStringLiteral("2026-09-02");
+    rVideo.hasVideo = true;
+
+    ReviewItem rImg;
+    rImg.id = QStringLiteral("m_img");
+    rImg.date = QStringLiteral("2026-09-03");
+    rImg.hasImages = true;
+
+    ReviewItem rBoth;
+    rBoth.id = QStringLiteral("m_both");
+    rBoth.date = QStringLiteral("2026-09-04");
+    rBoth.hasImages = true;
+    rBoth.hasVideo = true;
+
+    table.addOrUpdateReview(rNone);
+    table.addOrUpdateReview(rVideo);
+    table.addOrUpdateReview(rImg);
+    table.addOrUpdateReview(rBoth);
+
+    // Default descending date order: both (0), img (1), video (2), none (3)
+    QCOMPARE(table.data(table.index(0, TableReviews::ColMedia)).toString(),
+             QString::fromUtf8("\xF0\x9F\x93\xB7 \xF0\x9F\x8E\xAC"));
+    QCOMPARE(table.data(table.index(1, TableReviews::ColMedia)).toString(),
+             QString::fromUtf8("\xF0\x9F\x93\xB7"));
+    QCOMPARE(table.data(table.index(2, TableReviews::ColMedia)).toString(),
+             QString::fromUtf8("\xF0\x9F\x8E\xAC"));
+    QVERIFY(table.data(table.index(3, TableReviews::ColMedia)).isNull());
+
+    QVERIFY(table.data(table.index(0, TableReviews::ColMedia), Qt::ToolTipRole).toString().contains(QStringLiteral("video")));
+    QVERIFY(table.data(table.index(1, TableReviews::ColMedia), Qt::ToolTipRole).toString().contains(QStringLiteral("image")));
+    QVERIFY(table.data(table.index(3, TableReviews::ColMedia), Qt::ToolTipRole).isNull());
+
+    // Sorting ascending by media: none, video, img, both
+    table.sort(TableReviews::ColMedia, Qt::AscendingOrder);
+    QCOMPARE(table.reviewAt(0).id, QStringLiteral("m_none"));
+    QCOMPARE(table.reviewAt(1).id, QStringLiteral("m_video"));
+    QCOMPARE(table.reviewAt(2).id, QStringLiteral("m_img"));
+    QCOMPARE(table.reviewAt(3).id, QStringLiteral("m_both"));
+
+    // Updating an existing review without API flags preserves discovered media flags
+    ReviewItem fallbackUpdate = rBoth;
+    fallbackUpdate.hasImages = false;
+    fallbackUpdate.hasVideo = false;
+    table.addOrUpdateReview(fallbackUpdate);
+    QVERIFY(table.reviewAt(3).hasImages);
+    QVERIFY(table.reviewAt(3).hasVideo);
+
+    // Completing an existing review with fetched customer image URLs updates it
+    ReviewItem withSavedPhotos = rImg;
+    withSavedPhotos.reviewImageUrls = {
+        QStringLiteral("https://m.media-amazon.com/images/I/71one.jpg"),
+        QStringLiteral("https://m.media-amazon.com/images/I/71two.jpg")
+    };
+    withSavedPhotos.reviewImagesChecked = true;
+    QVERIFY(!table.addOrUpdateReview(withSavedPhotos)); // updated existing row, not inserted
+    QCOMPARE(table.reviewAt(2).reviewImageUrls.size(), 2);
+    QVERIFY(table.reviewAt(2).reviewImagesChecked);
+    QCOMPARE(table.data(table.index(2, TableReviews::ColMedia)).toString(),
+             QStringLiteral("%1 2").arg(QString::fromUtf8("\xF0\x9F\x93\xB7")));
+    QVERIFY(table.data(table.index(2, TableReviews::ColMedia), Qt::ToolTipRole).toString().contains(QStringLiteral("saved")));
+
+    // Subsequent scrape without reviewImageUrls preserves already-saved reviewImageUrls
+    ReviewItem laterScrape = rImg;
+    laterScrape.reviewImageUrls.clear();
+    laterScrape.reviewImagesChecked = false;
+    table.addOrUpdateReview(laterScrape);
+    QCOMPARE(table.reviewAt(2).reviewImageUrls.size(), 2);
+    QVERIFY(table.reviewAt(2).reviewImagesChecked);
+
+    // Sorting descending by media puts saved photos (count=2) before unsaved hasImages+hasVideo
+    table.sort(TableReviews::ColMedia, Qt::DescendingOrder);
+    QCOMPARE(table.reviewAt(0).id, QStringLiteral("m_img"));
+    QCOMPARE(table.reviewAt(1).id, QStringLiteral("m_both"));
+    QCOMPARE(table.reviewAt(2).id, QStringLiteral("m_video"));
+    QCOMPARE(table.reviewAt(3).id, QStringLiteral("m_none"));
 }
 
 QTEST_MAIN(TableReviewsTests)

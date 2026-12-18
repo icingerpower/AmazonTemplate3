@@ -112,8 +112,12 @@ struct ReviewItem {
     QString link;
     QString title;
     QString text;
-    QString translation;
-    bool    translationChecked = false;
+    QString     translation;
+    bool        translationChecked = false;
+    bool        hasImages = false;
+    bool        hasVideo = false;
+    QStringList reviewImageUrls;
+    bool        reviewImagesChecked = false;
 
     static ReviewItem parse(const QJsonObject &o);
     QJsonObject toJson() const;
@@ -171,7 +175,9 @@ public:
               QObject *context, std::function<void(QList<GsprResult>)> callback);
 
     // Scrapes brand customer reviews across requested marketplaces.
+    // skipImageReviewIds: review IDs whose customer photos are already cached locally.
     void reviews(const QList<ReviewTarget> &targets, const QString &dumpDir,
+                 const QStringList &skipImageReviewIds,
                  QObject *context, std::function<void(QList<ReviewsResult>)> callback);
 
     // Answer a worker "@@gspr-ask" pause: writes one JSON line to the stdin of

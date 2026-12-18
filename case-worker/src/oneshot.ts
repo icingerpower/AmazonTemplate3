@@ -48,6 +48,7 @@ interface Job {
   manufacturers?: ManufacturerEntry[]; // SKU-prefix → manufacturer contact map
   // reviews-only:
   reviewMarketplaces?: ReviewMarketplace[];
+  skipImageReviewIds?: string[];
 }
 
 // Line-based stdin: the first line is the job; later lines are interactive
@@ -301,6 +302,7 @@ async function main() {
   if (job.action === "reviews") {
     const dumpDir = job.dumpDir ?? "/tmp/reviews";
     const targets = job.reviewMarketplaces ?? [];
+    const skipImageIds = new Set<string>(job.skipImageReviewIds ?? []);
     const byRegion = new Map<Region, ReviewMarketplace[]>();
     for (const t of targets) {
       const r = (t.region ?? "eu") as Region;
@@ -344,7 +346,7 @@ async function main() {
 
         for (const mp of mps) {
           try {
-            const reviews = await scrapeReviewsFor(ctx, cfg, region, mp, dumpDir);
+            const reviews = await scrapeReviewsFor(ctx, cfg, region, mp, dumpDir, skipImageIds);
             results.push({ country: mp.country, ok: true, reviews });
           } catch (e) {
             const msg = (e as Error).message ?? String(e);

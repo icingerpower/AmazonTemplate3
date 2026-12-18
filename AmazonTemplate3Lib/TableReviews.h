@@ -18,6 +18,7 @@ public:
         ColImage = 0,
         ColCountry,
         ColStars,
+        ColMedia,
         ColLink,
         ColAsin,
         ColReview,

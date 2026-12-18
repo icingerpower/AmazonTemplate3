@@ -12,8 +12,10 @@
 #include <QDesktopServices>
 #include <QDialog>
 #include <QFile>
+#include <QFileInfo>
 #include <QFuture>
 #include <QHeaderView>
+#include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -26,13 +28,16 @@
 #include <QProgressBar>
 #include <QPromise>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QSaveFile>
+#include <QScrollArea>
 #include <QSettings>
 #include <QSharedPointer>
 #include <QStyledItemDelegate>
 #include <QTextEdit>
 #include <QTextStream>
 #include <QUrl>
+#include <QVBoxLayout>
 
 #include "../../common/workingdirectory/WorkingDirectoryManager.h"
 
@@ -46,6 +51,23 @@ struct MarketplaceOption {
     QString countryCode;
     QString countryName;
 };
+
+QString reviewImageFileName(const QString &reviewId, int oneBasedIndex, const QString &url)
+{
+    static const QRegularExpression reUnsafe(QStringLiteral("[^A-Za-z0-9_-]"));
+    QString safeId = reviewId;
+    safeId.replace(reUnsafe, QStringLiteral("_"));
+    if (safeId.isEmpty())
+        safeId = QStringLiteral("review");
+
+    QString ext = QFileInfo(QUrl(url).path()).suffix().toLower();
+    if (ext == QLatin1String("jpeg"))
+        ext = QStringLiteral("jpg");
+    if (ext != QLatin1String("jpg") && ext != QLatin1String("png") && ext != QLatin1String("webp"))
+        ext = QStringLiteral("jpg");
+
+    return QStringLiteral("%1_%2.%3").arg(safeId).arg(oneBasedIndex).arg(ext);
+}
 
 class ReviewTextDelegate : public QStyledItemDelegate
 {
@@ -101,6 +123,7 @@ PaneReviews::PaneReviews(QWidget *parent)
     ui->tableViewReviews->horizontalHeader()->setSectionResizeMode(TableReviews::ColImage, QHeaderView::ResizeToContents);
     ui->tableViewReviews->horizontalHeader()->setSectionResizeMode(TableReviews::ColCountry, QHeaderView::ResizeToContents);
     ui->tableViewReviews->horizontalHeader()->setSectionResizeMode(TableReviews::ColStars, QHeaderView::ResizeToContents);
+    ui->tableViewReviews->horizontalHeader()->setSectionResizeMode(TableReviews::ColMedia, QHeaderView::ResizeToContents);
     ui->tableViewReviews->horizontalHeader()->setSectionResizeMode(TableReviews::ColLink, QHeaderView::ResizeToContents);
     ui->tableViewReviews->horizontalHeader()->setSectionResizeMode(TableReviews::ColAsin, QHeaderView::ResizeToContents);
     ui->tableViewReviews->horizontalHeader()->setSectionResizeMode(TableReviews::ColReview, QHeaderView::Stretch);
@@ -165,10 +188,12 @@ void PaneReviews::_ensureReviewsDir()
     if (m_workingDir.path().isEmpty() || m_workingDir.path() == QStringLiteral(".")) {
         m_workingDir = WorkingDirectoryManager::instance()->workingDir();
     }
-    m_reviewsDir = QDir(m_workingDir.filePath(QStringLiteral("reviews")));
-    m_imagesDir  = QDir(m_reviewsDir.filePath(QStringLiteral("images")));
+    m_reviewsDir      = QDir(m_workingDir.filePath(QStringLiteral("reviews")));
+    m_imagesDir       = QDir(m_reviewsDir.filePath(QStringLiteral("images")));
+    m_reviewImagesDir = QDir(m_reviewsDir.filePath(QStringLiteral("review-images")));
     m_reviewsDir.mkpath(QStringLiteral("."));
     m_imagesDir.mkpath(QStringLiteral("."));
+    m_reviewImagesDir.mkpath(QStringLiteral("."));
 }
 
 void PaneReviews::setWorkingDir(const QDir &workingDir)
@@ -326,8 +351,22 @@ void PaneReviews::_onRemove()
 void PaneReviews::_onTableDoubleClicked(const QModelIndex &index)
 {
     if (!index.isValid() || index.row() >= m_reviewsTable->rowCount()) return;
+    const ReviewItem &r = m_reviewsTable->reviewAt(index.row());
+    if (index.column() == TableReviews::ColMedia) {
+        if (!r.reviewImageUrls.isEmpty()) {
+            const QStringList localPaths = _localReviewImagePaths(r);
+            if (!localPaths.isEmpty()) {
+                _showReviewImagesDialog(r);
+                return;
+            }
+            _cacheReviewImagesAsync(r.id, r.reviewImageUrls);
+        }
+        if ((r.hasImages || r.hasVideo) && !r.link.isEmpty()) {
+            QDesktopServices::openUrl(QUrl(r.link));
+        }
+        return;
+    }
     if (index.column() == TableReviews::ColLink) {
-        const ReviewItem &r = m_reviewsTable->reviewAt(index.row());
         if (!r.link.isEmpty()) {
             QDesktopServices::openUrl(QUrl(r.link));
         }
@@ -344,19 +383,25 @@ void PaneReviews::_logToFile(const QString &line)
     }
 }
 
-bool PaneReviews::_applyLiveReview(const QString &json)
+bool PaneReviews::_applyLiveReview(const QString &json, QString *outReviewId)
 {
     const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
     if (!doc.isObject()) return false;
     const ReviewItem r = ReviewItem::parse(doc.object());
     if (r.id.isEmpty() && r.title.isEmpty() && r.text.isEmpty()) return false;
+    if (outReviewId) *outReviewId = r.id;
 
     const bool isNew = m_reviewsTable->addOrUpdateReview(r);
 
-    // Cache image if available
+    // Cache product thumbnail if available
     const QString key = !r.asin.isEmpty() ? r.asin : r.id;
     if (!r.imageUrl.isEmpty()) {
         _cacheImageAsync(key, r.imageUrl);
+    }
+
+    // Cache customer-uploaded review photos if available
+    if (!r.reviewImageUrls.isEmpty()) {
+        _cacheReviewImagesAsync(r.id, r.reviewImageUrls);
     }
 
     _saveCache();
@@ -399,6 +444,124 @@ void PaneReviews::_cacheImageAsync(const QString &idOrAsin, const QString &image
     });
 }
 
+void PaneReviews::_cacheReviewImagesAsync(const QString &reviewId, const QStringList &imageUrls)
+{
+    if (reviewId.isEmpty() || imageUrls.isEmpty()) return;
+
+    _ensureReviewsDir();
+    for (int i = 0; i < imageUrls.size(); ++i) {
+        const QString &url = imageUrls.at(i);
+        if (!url.startsWith(QLatin1String("http://")) && !url.startsWith(QLatin1String("https://")))
+            continue;
+
+        const QString localFile = m_reviewImagesDir.filePath(reviewImageFileName(reviewId, i + 1, url));
+        if (QFile::exists(localFile)) {
+            QPixmap existing(localFile);
+            if (!existing.isNull())
+                continue;
+        }
+        if (m_downloadingReviewImages.contains(localFile))
+            continue;
+
+        m_downloadingReviewImages.insert(localFile);
+        QNetworkReply *reply = m_nam->get(QNetworkRequest(QUrl(url)));
+        connect(reply, &QNetworkReply::finished, this, [this, reply, localFile]() {
+            reply->deleteLater();
+            m_downloadingReviewImages.remove(localFile);
+            if (reply->error() == QNetworkReply::NoError) {
+                const QByteArray data = reply->readAll();
+                QPixmap px;
+                if (px.loadFromData(data)) {
+                    QSaveFile sf(localFile);
+                    if (sf.open(QIODevice::WriteOnly)) {
+                        sf.write(data);
+                        sf.commit();
+                    }
+                }
+            }
+        });
+    }
+}
+
+QStringList PaneReviews::_localReviewImagePaths(const ReviewItem &r) const
+{
+    QStringList paths;
+    for (int i = 0; i < r.reviewImageUrls.size(); ++i) {
+        const QString localFile = m_reviewImagesDir.filePath(
+            reviewImageFileName(r.id, i + 1, r.reviewImageUrls.at(i)));
+        if (QFile::exists(localFile))
+            paths.append(localFile);
+    }
+    return paths;
+}
+
+void PaneReviews::_showReviewImagesDialog(const ReviewItem &r)
+{
+    const QStringList paths = _localReviewImagePaths(r);
+    if (paths.isEmpty()) return;
+
+    auto *dlg = new QDialog(this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setWindowTitle(tr("Customer Photos — %1 %2 (%3)").arg(r.country, r.asin, r.id));
+    dlg->resize(820, 680);
+
+    auto *layout = new QVBoxLayout(dlg);
+    auto *header = new QLabel(
+        tr("<b>%1</b> (%2/5 ★) — %n photo(s) saved in %3", nullptr, paths.size())
+            .arg(r.title.toHtmlEscaped())
+            .arg(r.stars)
+            .arg(m_reviewImagesDir.absolutePath().toHtmlEscaped()),
+        dlg);
+    header->setWordWrap(true);
+    layout->addWidget(header);
+
+    auto *scroll = new QScrollArea(dlg);
+    scroll->setWidgetResizable(true);
+    auto *container = new QWidget(scroll);
+    auto *vbox = new QVBoxLayout(container);
+
+    for (const QString &path : paths) {
+        QPixmap px(path);
+        if (px.isNull()) continue;
+
+        auto *caption = new QLabel(QFileInfo(path).fileName(), container);
+        vbox->addWidget(caption);
+
+        auto *imgLabel = new QLabel(container);
+        imgLabel->setAlignment(Qt::AlignCenter);
+        if (px.width() > 740)
+            px = px.scaledToWidth(740, Qt::SmoothTransformation);
+        imgLabel->setPixmap(px);
+        vbox->addWidget(imgLabel);
+    }
+    vbox->addStretch();
+    scroll->setWidget(container);
+    layout->addWidget(scroll, 1);
+
+    auto *btnRow = new QHBoxLayout();
+    auto *openFolderBtn = new QPushButton(tr("Open Folder"), dlg);
+    connect(openFolderBtn, &QPushButton::clicked, dlg, [dir = m_reviewImagesDir.absolutePath()]() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+    });
+    btnRow->addWidget(openFolderBtn);
+
+    if (!r.link.isEmpty()) {
+        auto *openAmazonBtn = new QPushButton(tr("Open Review on Amazon"), dlg);
+        connect(openAmazonBtn, &QPushButton::clicked, dlg, [link = r.link]() {
+            QDesktopServices::openUrl(QUrl(link));
+        });
+        btnRow->addWidget(openAmazonBtn);
+    }
+    btnRow->addStretch();
+
+    auto *closeBtn = new QPushButton(tr("Close"), dlg);
+    connect(closeBtn, &QPushButton::clicked, dlg, &QDialog::accept);
+    btnRow->addWidget(closeBtn);
+    layout->addLayout(btnRow);
+
+    dlg->show();
+}
+
 void PaneReviews::_loadCache()
 {
     _ensureReviewsDir();
@@ -424,6 +587,10 @@ void PaneReviews::_loadCache()
             }
         } else if (!r.imageUrl.isEmpty()) {
             _cacheImageAsync(key, r.imageUrl);
+        }
+
+        if (!r.reviewImageUrls.isEmpty()) {
+            _cacheReviewImagesAsync(r.id, r.reviewImageUrls);
         }
     }
 
@@ -467,6 +634,7 @@ void PaneReviews::_runTargets(const QList<ReviewTarget> &targets)
     dlg->show();
 
     struct RunStats {
+        QSet<QString> retrievedIds;
         int retrievedCount = 0;
         int newCount = 0;
     };
@@ -475,9 +643,17 @@ void PaneReviews::_runTargets(const QList<ReviewTarget> &targets)
     auto appendLog = [this, h, stats](const QString &line) {
         const auto marker = QLatin1String("@@review-result ");
         if (line.startsWith(marker)) {
-            stats->retrievedCount++;
-            if (_applyLiveReview(line.mid(marker.size()))) {
+            QString reviewId;
+            if (_applyLiveReview(line.mid(marker.size()), &reviewId)) {
                 stats->newCount++;
+            }
+            if (!reviewId.isEmpty()) {
+                if (!stats->retrievedIds.contains(reviewId)) {
+                    stats->retrievedIds.insert(reviewId);
+                    stats->retrievedCount++;
+                }
+            } else {
+                stats->retrievedCount++;
             }
             _logToFile(line);
             return;
@@ -494,10 +670,20 @@ void PaneReviews::_runTargets(const QList<ReviewTarget> &targets)
     appendLog(tr("Scraping reviews started for: %1 (log: %2)")
                   .arg(names.join(QStringLiteral(", ")), m_logFilePath));
 
+    // Only skip storefront customer-photo fetching for reviews already checked with URLs saved.
+    // Any existing review flagged with hasImages=true but missing reviewImageUrls will be completed.
+    QStringList skipImageReviewIds;
+    for (const ReviewItem &existing : m_reviewsTable->reviews()) {
+        if (existing.id.isEmpty()) continue;
+        if (!existing.reviewImagesChecked) continue;
+        if (existing.hasImages && existing.reviewImageUrls.isEmpty()) continue;
+        skipImageReviewIds.append(existing.id);
+    }
+
     m_stopRequested = false;
     _setRunning(true);
 
-    m_runner->reviews(targets, REVIEWS_DUMP_DIR, this,
+    m_runner->reviews(targets, REVIEWS_DUMP_DIR, skipImageReviewIds, this,
                       [this, h, logConn, stats](const QList<ReviewsResult> &results) {
         _setRunning(false);
         disconnect(logConn);
@@ -512,6 +698,8 @@ void PaneReviews::_runTargets(const QList<ReviewTarget> &targets)
                 const QString key = !item.asin.isEmpty() ? item.asin : item.id;
                 if (!item.imageUrl.isEmpty())
                     _cacheImageAsync(key, item.imageUrl);
+                if (!item.reviewImageUrls.isEmpty())
+                    _cacheReviewImagesAsync(item.id, item.reviewImageUrls);
             }
         }
 

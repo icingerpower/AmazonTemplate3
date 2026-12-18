@@ -3,6 +3,7 @@
 
 #include <QDir>
 #include <QList>
+#include <QSet>
 #include <QString>
 #include <QWidget>
 #include <QCoro/QCoroTask>
@@ -33,6 +34,8 @@ private:
     QDir                    m_workingDir;
     QDir                    m_reviewsDir;
     QDir                    m_imagesDir;
+    QDir                    m_reviewImagesDir;
+    QSet<QString>           m_downloadingReviewImages;
     QList<AbstractCli *>    m_availableClis;
     CaseWorkerRunner       *m_runner       = nullptr;
     TableReviews           *m_reviewsTable = nullptr;
@@ -58,7 +61,10 @@ private:
     void _loadCache();
     void _saveCache();
     void _cacheImageAsync(const QString &idOrAsin, const QString &imageUrl);
-    bool _applyLiveReview(const QString &json);
+    void _cacheReviewImagesAsync(const QString &reviewId, const QStringList &imageUrls);
+    QStringList _localReviewImagePaths(const ReviewItem &r) const;
+    void _showReviewImagesDialog(const ReviewItem &r);
+    bool _applyLiveReview(const QString &json, QString *outReviewId = nullptr);
     void _logToFile(const QString &line);
 
     QCoro::Task<void> _translateReviews();
