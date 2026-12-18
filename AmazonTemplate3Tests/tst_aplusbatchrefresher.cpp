@@ -509,21 +509,21 @@ private slots:
     void testMiddleEastLocalesHeadlinesAndArabicShoeChart()
     {
         QCOMPARE(AmazonAplusApi::localeForMarketplace(QStringLiteral("A2VIGQ35RCS4UG")), QStringLiteral("en-AE"));
-        QCOMPARE(AmazonAplusApi::localeForMarketplace(QStringLiteral("A17E79C6D8DWNP")), QStringLiteral("ar-SA"));
+        QCOMPARE(AmazonAplusApi::localeForMarketplace(QStringLiteral("A17E79C6D8DWNP")), QStringLiteral("ar-AE"));
 
         QCOMPARE(APlusUploadDialog::sizeChartKeyForMarketplace(QStringLiteral("A2VIGQ35RCS4UG")), QStringLiteral("ae"));
         QCOMPARE(APlusUploadDialog::sizeChartKeyForMarketplace(QStringLiteral("A17E79C6D8DWNP")), QStringLiteral("sa"));
         QCOMPARE(APlusUploadDialog::faqLangKeyForMarketplace(QStringLiteral("A2VIGQ35RCS4UG")), QStringLiteral("en"));
         QCOMPARE(APlusUploadDialog::faqLangKeyForMarketplace(QStringLiteral("A17E79C6D8DWNP")), QStringLiteral("sa"));
 
-        QCOMPARE(APlusBatchRefresher::sizeChartTitle(QStringLiteral("ar-SA")), QStringLiteral("جدول المقاسات"));
-        QCOMPARE(APlusBatchRefresher::apparelSlogan(QStringLiteral("ar-SA")), QStringLiteral("ارتقِ بحضورك"));
+        QCOMPARE(APlusBatchRefresher::sizeChartTitle(QStringLiteral("ar-AE")), QStringLiteral("جدول المقاسات"));
+        QCOMPARE(APlusBatchRefresher::apparelSlogan(QStringLiteral("ar-AE")), QStringLiteral("ارتقِ بحضورك"));
         QCOMPARE(APlusBatchRefresher::sizeChartTitle(QStringLiteral("en-AE")), QStringLiteral("SIZE GUIDE"));
         QCOMPARE(APlusBatchRefresher::apparelSlogan(QStringLiteral("en-AE")), QStringLiteral("RAISE YOUR AURA"));
 
         const QJsonObject faqAr = APlusBatchRefresher::buildFaqModule(
             QStringLiteral("س: كيف أختار المقاس؟\nج: اختاري مقاسك الأوروبي المعتاد."),
-            QStringLiteral("ar-SA"));
+            QStringLiteral("ar-AE"));
         const QJsonObject stdText = faqAr.value(QStringLiteral("standardText")).toObject();
         QCOMPARE(stdText.value(QStringLiteral("headline")).toObject().value(QStringLiteral("value")).toString(),
                  QStringLiteral("الأسئلة الشائعة"));
@@ -566,7 +566,7 @@ private slots:
         for (const APlusBatchUnit &u : journal.units) {
             if (u.marketplaceId == QLatin1String("A17E79C6D8DWNP")) {
                 sawSaUnit = true;
-                QCOMPARE(u.locale, QStringLiteral("ar-SA"));
+                QCOMPARE(u.locale, QStringLiteral("ar-AE"));
                 QVERIFY(u.sizeChartPath.contains(QStringLiteral("size_chart_sa")));
             }
             if (u.marketplaceId == QLatin1String("A2VIGQ35RCS4UG")) {
