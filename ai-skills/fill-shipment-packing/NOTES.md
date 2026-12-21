@@ -126,3 +126,31 @@ Profiling `page.goto(confirm_content_step?wf=...)` every 1.5 s revealed **two se
   - `[init]` settled cleanly at `(28) SKUs from the uploaded file have errors.`, `prep_missing_on_page1=25`.
   - 1 transient dropdown timeout on SKU #1 auto-recovered cleanly via reload.
   - Cleared all 25 SKUs on Page 1 (`28 → 3`), auto-reloaded (`[refresh #1] banner='(3)...' rows=3 prep_missing_on_page1=3`), cleared the final 3 SKUs (`3 → 2 → 1 → None`), auto-reloaded (`[refresh #2] banner=None`), and exited cleanly with **0 errors remaining** across the entire workflow.
+
+---
+
+## 6. US Seller Central (`sellercentral.amazon.com`) Findings & Live Validation (`wfce070e44-61c3-4159-8971-94d553c51bb7`, Dec 15, 2026)
+
+Tested live on `https://sellercentral.amazon.com/fba/sendtoamazon/confirm_content_step?wf=wfce070e44-61c3-4159-8971-94d553c51bb7` (marketplace `United States`, 94 error SKUs, all `"Prep category is missing"`).
+
+### Four New Edge Cases Discovered & Fixed in `fix_fba_prep.py`
+
+1. **Unfiltered Page 1 already containing prep-missing SKUs (filter race):**
+   - When unfiltered Page 1 already includes some `"Prep category is missing"` rows alongside healthy rows, checking `hasPrep || curSku !== prevSku` after clicking `"Show SKUs with errors"` returned immediately on the stale unfiltered DOM before the filter XHR swapped in the 25 error rows.
+   - **Fix:** Capture the full visible SKU list signature (`skusSig = skus.join('|')`) before clicking the error filter, and wait for `skusSig` to actually change (or settle when all visible rows were already errors) with `spinners === 0` and Stage B templates populated.
+2. **Async `kat-dropdown` option hydration + US option set:**
+   - On US Seller Central, `kat-dropdown[data-testid="prep-guidance-prep-category-dropdown"]` mounts initially with empty `options` (`[]`) and populates 12 `<kat-option>` items (`ADULT`, `HANGER`, `TEXTILE`, `BABY`, `FRAGILE`, `LIQUID`, `PERFORATED`, `GRANULAR`, `SHARP`, `SMALL`, `SET`, `NONE`) asynchronously a moment later. Clicking the dropdown before options arrive leaves it closed.
+   - **Fix:** Wait until `kat-option[value="<CODE>"]` exists in `dd.shadowRoot` (or `options` attribute) before clicking `[part="dropdown-header"]`, then select by `kat-option[value="<CODE>"]` with `scroll_into_view_if_needed()`.
+3. **US modal unmounts dropdown on selection (and opens pre-selected if Save #1 already ran):**
+   - Selecting `"No prep needed"` (`NONE`) on US Seller Central replaces `kat-dropdown` with `<kat-link data-testid="back-to-questionnaire-link">` and `<kat-label data-testid="prep-instruction" text="No prep required">`, while enabling `prep-category-update-btn`.
+   - Similarly, if Save #1 previously succeeded before a Save #2 timeout, reopening `"Prep category is missing"` opens directly to `[data-testid="prep-instruction"]` + enabled Save #1 with no dropdown.
+   - **Fix:** Detect `'dropdown'`, `'preselected'`, and `'packing'` states on modal open; accept either mounted `dd.value === expectedVal` or unmounted dropdown + `prep-instruction` when waiting for Save #1 to enable.
+4. **Transient disabled Save #2 on Stage 2 mount:**
+   - Immediately after Save #1 transitions the modal to `"Packing details"`, `packing-template-save-button` can momentarily render `disabled` before becoming enabled. Treating the first disabled frame as `"packing_save_disabled"` skipped Save #2.
+   - **Fix:** Wait for `packing-template-save-button` to become enabled (only accepting disabled if the danger alert is gone and the row count already decremented, or after 6 s continuously disabled), then wait after clicking Save #2 for both `save2.disabled && !dangerAlert`.
+
+### Live Validation Result
+
+- **Starting state:** `(94) SKUs from the uploaded file have errors.`
+- **Cleared:** All **94 / 94** SKUs (`1` pilot + `2` verification + `2` diagnostic/manual + `89` uninterrupted final batch across 4 pages, with 12 transient Save #2 backend slowdowns auto-recovered cleanly via reload + preselected-modal handling).
+- **Ending state:** `remaining_banner_text: null`, `remaining_banner_count: 0`, `remaining_non_prep_count: 0`.

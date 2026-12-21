@@ -28,13 +28,16 @@ from chrome_daemon import send_cmd  # noqa: E402
 
 PREP_CATEGORY_LABELS: Dict[str, str] = {
     "ADULT": "Adult",
+    "HANGER": "Apparel on hanger",
     "BABY": "Baby products",
     "TEXTILE": "Clothing, fabric, plush and textiles",
     "FRAGILE": "Fragile/glass",
     "LIQUID": "Liquids (non glass)",
     "PERFORATED": "Perforated packaging",
     "GRANULAR": "Powder, pellets and granular",
+    "SHARP": "Sharp",
     "SMALL": "Small",
+    "SET": "Sold as set",
     "NONE": "No prep needed",
 }
 
@@ -127,35 +130,62 @@ else:
     if cb.count() > 0:
         is_checked = bool(cb.evaluate("el => Boolean(el.checked)"))
         if not is_checked and (has_banner_before or filter_link.count() > 0):
-            prev_first_sku = page.evaluate(r'''() => {{
-                const r = document.querySelector('[data-testid="sku-row-information-details"]');
-                const m = r ? (r.innerText || '').match(/SKU:\s*([^\n]+)/) : null;
-                return m ? m[1].trim() : null;
+            import time as _time
+            prev_state = page.evaluate(r'''() => {{
+                const rows = Array.from(document.querySelectorAll('[data-testid="sku-row-information-details"]'));
+                const skus = rows.map(r => {{
+                    const m = (r.innerText || '').match(/SKU:\s*([^\n]+)/);
+                    return m ? m[1].trim() : '';
+                }});
+                const prepCount = document.querySelectorAll('[data-testid="sku-action-info-prep-missing-link"]').length;
+                return {{
+                    skusSig: skus.join('|'),
+                    rowCount: rows.length,
+                    allPrepMissing: rows.length > 0 && prepCount === rows.length,
+                }};
             }}''')
             if filter_link.count() > 0:
                 filter_link.click(timeout=15000)
             else:
                 cb.click(timeout=15000)
-            # Wait for the error-filtered XHR to replace rows AND hydrate Stage B (packing-template non-empty)
-            page.wait_for_function(
-                r'''(prevSku) => {{
+            # Wait for the error-filtered XHR to replace rows AND hydrate Stage B (packing-template non-empty).
+            # Note: Do NOT exit early just because prep-missing links exist — unfiltered Page 1 may already
+            # contain some prep-missing SKUs before the filter XHR replaces the table!
+            t_click = _time.time()
+            saw_change = False
+            deadline_f = t_click + 35.0
+            while _time.time() < deadline_f:
+                cur = page.evaluate(r'''() => {{
                     const cb = document.querySelector('kat-checkbox[data-testid="filter-skus-in-error"]');
-                    if (!cb || !Boolean(cb.checked)) return false;
-                    const spinners = Array.from(document.querySelectorAll('kat-spinner'));
-                    if (spinners.some(s => s.getBoundingClientRect().width > 0 && s.getBoundingClientRect().height > 0)) return false;
-                    const rows = document.querySelectorAll('[data-testid="sku-row-information-details"]');
-                    if (rows.length === 0) return false;
+                    const checked = !!(cb && Boolean(cb.checked));
+                    const spinners = Array.from(document.querySelectorAll('kat-spinner')).filter(s => s.getBoundingClientRect().width > 0 && s.getBoundingClientRect().height > 0).length;
+                    const rows = Array.from(document.querySelectorAll('[data-testid="sku-row-information-details"]'));
                     const templates = Array.from(document.querySelectorAll('[data-testid="packing-template"]'));
-                    if (templates.length === 0 || !templates.every(t => t.innerHTML.trim() !== '')) return false;
-                    const hasPrep = document.querySelectorAll('[data-testid="sku-action-info-prep-missing-link"]').length > 0;
-                    const m = (rows[0].innerText || '').match(/SKU:\s*([^\n]+)/);
-                    const curSku = m ? m[1].trim() : null;
-                    return hasPrep || (Boolean(prevSku) && curSku !== prevSku);
-                }}''',
-                arg=prev_first_sku,
-                timeout=35000,
-            )
-            page.wait_for_timeout(800)
+                    const templatesReady = templates.length > 0 && templates.every(t => t.innerHTML.trim() !== '');
+                    const skusSig = rows.map(r => {{
+                        const m = (r.innerText || '').match(/SKU:\s*([^\n]+)/);
+                        return m ? m[1].trim() : '';
+                    }}).join('|');
+                    return {{
+                        checked,
+                        spinners,
+                        rowCount: rows.length,
+                        templatesReady,
+                        skusSig,
+                    }};
+                }}''')
+                if cur["skusSig"] != prev_state["skusSig"]:
+                    saw_change = True
+                ready_now = cur["checked"] and cur["spinners"] == 0 and cur["rowCount"] > 0 and cur["templatesReady"]
+                elapsed_f = _time.time() - t_click
+                if ready_now:
+                    if saw_change:
+                        page.wait_for_timeout(800)
+                        break
+                    # If every visible row was already an error SKU (list legitimately unchanged), allow exit once settled
+                    if (prev_state["allPrepMissing"] and elapsed_f >= 3.5) or elapsed_f >= 12.0:
+                        break
+                page.wait_for_timeout(400)
         elif is_checked:
             # Ensure Stage B has finished hydrating if reusing an already-filtered page
             page.wait_for_function(
@@ -252,16 +282,34 @@ else:
     link.scroll_into_view_if_needed()
     link.click()
 
-    # Step 2: Wait for modal & prep category dropdown
-    page.wait_for_function(
-        r'''() => {{
+    # Step 2: Wait for modal to settle into either:
+    #   - 'dropdown': prep category dropdown with async options populated
+    #   - 'preselected': US modal already showing [data-testid="prep-instruction"] + enabled Save #1
+    #   - 'packing': modal already in Stage 2 ("Packing details")
+    modal_state = page.wait_for_function(
+        r'''(expectedVal) => {{
             const m = document.querySelector('kat-modal[data-testid="modal-overlay"]');
             if (!m || (m.getAttribute('visible') !== 'true' && m.getAttribute('visible') !== '')) return false;
             const dd = m.querySelector('kat-dropdown[data-testid="prep-guidance-prep-category-dropdown"]');
-            return !!dd;
+            if (dd) {{
+                const sr = dd.shadowRoot;
+                if (sr && sr.querySelector(`kat-option[value="${{expectedVal}}"]`)) return 'dropdown';
+                const attrOpts = dd.getAttribute('options') || '';
+                if (attrOpts.includes(`"${{expectedVal}}"`)) return 'dropdown';
+                return false;
+            }}
+            const save1 = m.querySelector('kat-button[data-testid="prep-category-update-btn"]');
+            const instr = m.querySelector('[data-testid="prep-instruction"]');
+            if (save1 && instr && !(save1.disabled || save1.hasAttribute('disabled'))) {{
+                return 'preselected';
+            }}
+            const save2 = m.querySelector('kat-button[data-testid="packing-template-save-button"]');
+            if (save2) return 'packing';
+            return false;
         }}''',
-        timeout=20000,
-    )
+        arg=prep_value,
+        timeout=25000,
+    ).json_value()
 
     modal_sku = page.evaluate(r'''() => {{
         const el = document.querySelector('kat-modal[data-testid="modal-overlay"] [data-testid="msku"]');
@@ -270,48 +318,118 @@ else:
         return m ? m[1].trim() : (el.innerText || '').trim();
     }}''')
 
-    # Step 3: Select prep category (default: "No prep needed" / value "NONE")
-    dd = page.locator('kat-modal[data-testid="modal-overlay"] kat-dropdown[data-testid="prep-guidance-prep-category-dropdown"]').first
-    dd.click()
-    opt = dd.locator('[role="option"]', has_text=prep_label).first
-    if opt.count() == 0:
+    if modal_state == "preselected":
+        # Verify the preselected instruction matches desired prep_value; if not, restart selection
+        instr_text = (page.evaluate(r'''() => {{
+            const el = document.querySelector('kat-modal[data-testid="modal-overlay"] [data-testid="prep-instruction"]');
+            return el ? ((el.getAttribute('text') || '') + ' ' + (el.innerText || '')).trim() : '';
+        }}''') or "").lower()
+        matches_desired = (prep_value == "NONE" and "no prep" in instr_text)
+        if not matches_desired:
+            restart = page.locator('kat-modal[data-testid="modal-overlay"] [data-testid="back-to-questionnaire-link"]').first
+            if restart.count() > 0:
+                restart.click()
+                page.wait_for_function(
+                    r'''(expectedVal) => {{
+                        const m = document.querySelector('kat-modal[data-testid="modal-overlay"]');
+                        if (!m) return false;
+                        const dd = m.querySelector('kat-dropdown[data-testid="prep-guidance-prep-category-dropdown"]');
+                        if (!dd) return false;
+                        const sr = dd.shadowRoot;
+                        if (sr && sr.querySelector(`kat-option[value="${{expectedVal}}"]`)) return true;
+                        const attrOpts = dd.getAttribute('options') || '';
+                        return attrOpts.includes(`"${{expectedVal}}"`);
+                    }}''',
+                    arg=prep_value,
+                    timeout=15000,
+                )
+                modal_state = "dropdown"
+
+    if modal_state == "dropdown":
+        # Step 3: Select prep category (default: "No prep needed" / value "NONE")
+        dd = page.locator('kat-modal[data-testid="modal-overlay"] kat-dropdown[data-testid="prep-guidance-prep-category-dropdown"]').first
+        header = dd.locator('[part="dropdown-header"]').first
+        if header.count() > 0:
+            header.click()
+        else:
+            dd.click()
         opt = dd.locator(f'kat-option[value="{{prep_value}}"]').first
-    opt.wait_for(state="visible", timeout=10000)
-    opt.click()
+        if opt.count() == 0:
+            opt = dd.locator('[role="option"]', has_text=prep_label).first
+        try:
+            opt.wait_for(state="visible", timeout=4000)
+        except Exception:
+            # Retry opening dropdown once in case the initial click landed before Katal attached listeners
+            if header.count() > 0:
+                header.click()
+            else:
+                dd.click()
+            opt.wait_for(state="visible", timeout=10000)
+        opt.scroll_into_view_if_needed()
+        opt.click()
 
-    # Wait for value to update and Save #1 button to be enabled
-    page.wait_for_function(
-        r'''(expectedVal) => {{
+        # Wait for selection to apply and Save #1 button to be enabled.
+        # UK/EU keeps kat-dropdown mounted with value===expectedVal; US replaces kat-dropdown with
+        # [data-testid="prep-instruction"] / [data-testid="back-to-questionnaire-link"].
+        page.wait_for_function(
+            r'''(expectedVal) => {{
+                const m = document.querySelector('kat-modal[data-testid="modal-overlay"]');
+                if (!m) return false;
+                const btn = m.querySelector('kat-button[data-testid="prep-category-update-btn"]');
+                if (!btn) return false;
+                const disabled = btn.disabled || btn.hasAttribute('disabled');
+                if (disabled) return false;
+                const dd = m.querySelector('kat-dropdown[data-testid="prep-guidance-prep-category-dropdown"]');
+                if (dd) return dd.value === expectedVal;
+                return Boolean(m.querySelector('[data-testid="prep-instruction"], [data-testid="back-to-questionnaire-link"]'));
+            }}''',
+            arg=prep_value,
+            timeout=15000,
+        )
+
+    if modal_state in ("dropdown", "preselected"):
+        # Step 4: Click Save #1 ("Prepare your FBA items" modal)
+        save1 = page.locator('kat-modal[data-testid="modal-overlay"] kat-button[data-testid="prep-category-update-btn"]').first
+        save1.click()
+
+    # Step 5: Wait for transition to "Packing details" modal (or modal self-close).
+    # Do NOT exit immediately if Save #2 renders transiently disabled during Stage 2 mount;
+    # wait for Save #2 to become enabled unless it stays disabled with no danger alert.
+    import time as _time
+    transition = None
+    first_disabled_at = None
+    t_stage2_deadline = _time.time() + 25.0
+    while _time.time() < t_stage2_deadline:
+        st2 = page.evaluate(r'''() => {{
             const m = document.querySelector('kat-modal[data-testid="modal-overlay"]');
-            if (!m) return false;
-            const dd = m.querySelector('kat-dropdown[data-testid="prep-guidance-prep-category-dropdown"]');
-            const btn = m.querySelector('kat-button[data-testid="prep-category-update-btn"]');
-            if (!dd || !btn) return false;
-            const disabled = btn.disabled || btn.hasAttribute('disabled');
-            return dd.value === expectedVal && !disabled;
-        }}''',
-        arg=prep_value,
-        timeout=15000,
-    )
-
-    # Step 4: Click Save #1 ("Prepare your FBA items" modal)
-    save1 = page.locator('kat-modal[data-testid="modal-overlay"] kat-button[data-testid="prep-category-update-btn"]').first
-    save1.click()
-
-    # Step 5: Wait for transition to "Packing details" modal (or modal self-close)
-    transition = page.wait_for_function(
-        r'''() => {{
-            const m = document.querySelector('kat-modal[data-testid="modal-overlay"]');
-            if (!m || m.getAttribute('visible') === 'false') return 'closed';
+            if (!m || m.getAttribute('visible') === 'false') return {{ state: 'closed' }};
             const save2 = m.querySelector('kat-button[data-testid="packing-template-save-button"]');
-            if (save2) {{
-                const dis = save2.disabled || save2.hasAttribute('disabled');
-                return dis ? 'packing_save_disabled' : 'packing_save_enabled';
-            }}
-            return false;
-        }}''',
-        timeout=25000,
-    ).json_value()
+            if (!save2) return {{ state: 'waiting' }};
+            const dis = Boolean(save2.disabled || save2.hasAttribute('disabled'));
+            const hasAlert = Boolean(m.querySelector('kat-alert[data-testid="packing-template-danger-alert"]'));
+            const prepNow = document.querySelectorAll('[data-testid="sku-action-info-prep-missing-link"]').length;
+            return {{ state: dis ? 'disabled' : 'enabled', hasAlert, prepNow }};
+        }}''')
+        if st2["state"] == "closed":
+            transition = "closed"
+            break
+        if st2["state"] == "enabled":
+            transition = "packing_save_enabled"
+            break
+        if st2["state"] == "disabled":
+            if not st2["hasAlert"] and st2["prepNow"] < before_count:
+                transition = "packing_save_disabled"
+                break
+            if first_disabled_at is None:
+                first_disabled_at = _time.time()
+            elif _time.time() - first_disabled_at >= 6.0:
+                transition = "packing_save_disabled"
+                break
+        else:
+            first_disabled_at = None
+        page.wait_for_timeout(200)
+    if transition is None:
+        raise TimeoutError("Timed out waiting for transition to Packing details modal")
 
     saw_danger_alert = False
     save2_clicked = False
@@ -327,14 +445,16 @@ else:
         save2.click()
         save2_clicked = True
 
-        # Wait until Save #2 becomes disabled (or modal closes)
+        # Wait until Save #2 becomes disabled AND danger alert clears (or modal closes)
         page.wait_for_function(
             r'''() => {{
                 const m = document.querySelector('kat-modal[data-testid="modal-overlay"]');
                 if (!m || m.getAttribute('visible') === 'false') return true;
                 const save2 = m.querySelector('kat-button[data-testid="packing-template-save-button"]');
                 if (!save2) return true;
-                return Boolean(save2.disabled || save2.hasAttribute('disabled'));
+                const dis = Boolean(save2.disabled || save2.hasAttribute('disabled'));
+                const hasAlert = Boolean(m.querySelector('kat-alert[data-testid="packing-template-danger-alert"]'));
+                return dis && !hasAlert;
             }}''',
             timeout=25000,
         )
