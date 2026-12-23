@@ -49,10 +49,14 @@ private:
 class CjSettingsSection : public AbstractApiSettingsSection
 {
 public:
-    static inline const QString SECTION_ID           = QStringLiteral("cj_dropshipping");
-    static inline const QString KEY_API_KEY          = QStringLiteral("CjApi/apiKey");
-    static inline const QString KEY_STORAGE_ID       = QStringLiteral("CjApi/defaultStorageId");
-    static inline const QString KEY_STORAGE_NAME     = QStringLiteral("CjApi/defaultStorageName");
+    static inline const QString SECTION_ID             = QStringLiteral("cj_dropshipping");
+    static inline const QString KEY_API_KEY            = QStringLiteral("CjApi/apiKey");
+    static inline const QString KEY_STORAGE_ID         = QStringLiteral("CjApi/defaultStorageId");
+    static inline const QString KEY_STORAGE_NAME       = QStringLiteral("CjApi/defaultStorageName");
+    static inline const QString KEY_MAX_SHIPPING_DAYS  = QStringLiteral("CjApi/maxShippingDays");
+    static inline const QString KEY_PREFERRED_LOGISTIC = QStringLiteral("CjApi/preferredLogisticName");
+    static inline const QString KEY_IOSS_TYPE          = QStringLiteral("CjApi/iossType");
+    static inline const QString KEY_IOSS_NUMBER        = QStringLiteral("CjApi/iossNumber");
 
     QString sectionId()    const override { return SECTION_ID; }
     QString displayTitle() const override { return QStringLiteral("CJ Dropshipping"); }

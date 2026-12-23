@@ -362,5 +362,23 @@ target_link_libraries(PaneSettingsTests PRIVATE AmazonTemplate3Lib_Tests Qt6::Te
 add_test(NAME PaneSettingsTests COMMAND PaneSettingsTests)
 set_tests_properties(PaneSettingsTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;DBUS_SESSION_BUS_ADDRESS=disabled:" TIMEOUT 15)
 
+add_executable(OrderFulfillmentTests tst_orderfulfillment.cpp
+    ../AmazonTemplate3/gui/DialogSuggestProducts.h
+    ../AmazonTemplate3/gui/DialogSuggestProducts.cpp
+    ../AmazonTemplate3/gui/panes/PaneMarketplaces.h
+    ../AmazonTemplate3/gui/panes/PaneMarketplaces.cpp
+    ../AmazonTemplate3/gui/panes/PaneMarketplaces.ui
+    ../../common/workingdirectory/WorkingDirectoryManager.cpp)
+target_include_directories(OrderFulfillmentTests PRIVATE
+    ../AmazonTemplate3
+    ../AmazonTemplate3/gui
+    ../AmazonTemplate3/gui/panes
+    ../AmazonTemplate3Lib
+    ../AmazonTemplate3Lib/marketplaces
+    ../../common)
+target_link_libraries(OrderFulfillmentTests PRIVATE AmazonTemplate3Lib_Tests Qt6::Test Qt6::Widgets Qt6::Network QCoro6::Core)
+add_test(NAME OrderFulfillmentTests COMMAND OrderFulfillmentTests)
+set_tests_properties(OrderFulfillmentTests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;DBUS_SESSION_BUS_ADDRESS=disabled:" TIMEOUT 30)
+
 
 

@@ -130,6 +130,85 @@ public:
     // (sellerFulfillmentOrderId, destinationAddress, items…). True on success.
     QCoro::Task<bool> createFulfillmentOrder(const QJsonObject &payload);
 
+    // ── Amazon FBM (MFN) Orders API v0 + RDT PII + Confirm Shipment ─────
+    struct FbmOrderItem {
+        QString orderItemId;
+        QString sellerSku;
+        QString asin;
+        QString title;
+        int     quantityOrdered = 0;
+        int     quantityShipped = 0;
+        QString iossNumber;
+    };
+
+    struct FbmOrder {
+        QString   amazonOrderId;
+        QString   marketplaceId;
+        QString   orderStatus;
+        QDateTime purchaseDateUtc;
+        QString   buyerEmail;
+        QList<FbmOrderItem> items;
+    };
+
+    struct FbmOrderAddress {
+        QString name;
+        QString addressLine1;
+        QString addressLine2;
+        QString city;
+        QString stateOrRegion;
+        QString postalCode;
+        QString countryCode;
+        QString phone;
+    };
+
+    struct ShipmentConfirmItem {
+        QString orderItemId;
+        int     quantity = 0;
+    };
+
+    // Fetch unshipped / partially-shipped FBM (FulfillmentChannels=MFN) orders
+    // and their line items for the given marketplaceIds (all must belong to the
+    // same SP-API region as m_marketplaceId).
+    QCoro::Task<void> fetchUnshippedFbmOrders(
+        QStringList marketplaceIds,
+        QDateTime createdAfterUtc,
+        QList<FbmOrder> *out,
+        std::function<void(const QString &)> onProgress = nullptr);
+
+    // POST /tokens/2021-03-01/restrictedDataToken for PII access.
+    QCoro::Task<void> fetchRestrictedDataToken(QJsonArray restrictedResources, QString *rdtOut);
+
+    // Fetch PII shipping address (+ optional buyer email) for an FBM order using RDT.
+    QCoro::Task<void> fetchFbmOrderAddress(QString amazonOrderId,
+                                           FbmOrderAddress *addressOut,
+                                           QString *buyerEmailOut = nullptr);
+
+    // POST /orders/v0/orders/{orderId}/shipmentConfirmation
+    QCoro::Task<void> confirmFbmShipment(QString amazonOrderId,
+                                         QString marketplaceId,
+                                         QString packageReferenceId,
+                                         QString carrierCode,
+                                         QString carrierName,
+                                         QString shippingMethod,
+                                         QString trackingNumber,
+                                         QDateTime shipDateUtc,
+                                         QList<ShipmentConfirmItem> items,
+                                         bool *okOut);
+
+    // Map a raw carrier / CJ logisticName (e.g. "USPS+", "CJPacket Ordinary")
+    // to Amazon's accepted carrierCode + optional carrierName (when "Other").
+    static void mapCarrierForAmazon(const QString &rawCarrier,
+                                    QString *carrierCodeOut,
+                                    QString *carrierNameOut);
+    static QJsonObject buildConfirmShipmentPayload(const QString &marketplaceId,
+                                                   const QString &packageReferenceId,
+                                                   const QString &carrierCode,
+                                                   const QString &carrierName,
+                                                   const QString &shippingMethod,
+                                                   const QString &trackingNumber,
+                                                   const QDateTime &shipDateUtc,
+                                                   const QList<ShipmentConfirmItem> &items);
+
     QString lastError() const { return m_lastError; }
     void clearLastError() { m_lastError.clear(); }
 

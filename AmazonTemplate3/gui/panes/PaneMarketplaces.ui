@@ -193,6 +193,9 @@
         <layout class="QHBoxLayout" name="horizontalLayout_2">
          <item>
           <widget class="QPushButton" name="buttonLoadOrders">
+           <property name="toolTip">
+            <string>Load unshipped orders and fulfillment tracking for every marketplace</string>
+           </property>
            <property name="text">
             <string>Load</string>
            </property>
@@ -201,7 +204,7 @@
          <item>
           <widget class="QPushButton" name="buttonSyncOrders">
            <property name="toolTip">
-            <string>Mark the temu order as shipped, adding the tracking number</string>
+            <string>Mark the selected marketplace orders as shipped, adding the tracking number</string>
            </property>
            <property name="text">
             <string>Sync orders</string>
@@ -211,7 +214,7 @@
          <item>
           <widget class="QPushButton" name="buttonShipByAmz">
            <property name="toolTip">
-            <string>Create an Amazon MCF fulfillment order for the selected order(s), with id marketplace-orderID (e.g. temu-PO-…)</string>
+            <string>Create fulfillment orders for the selected order(s)</string>
            </property>
            <property name="text">
             <string>Ship orders by Amz</string>
@@ -234,7 +237,32 @@
         </layout>
        </item>
        <item>
-        <widget class="QTableView" name="tableViewOrders"/>
+        <widget class="QSplitter" name="splitterOrders">
+         <property name="orientation">
+          <enum>Qt::Orientation::Horizontal</enum>
+         </property>
+         <widget class="QListView" name="listViewOrderMarketplaces">
+          <property name="minimumSize">
+           <size>
+            <width>140</width>
+            <height>0</height>
+           </size>
+          </property>
+          <property name="maximumSize">
+           <size>
+            <width>260</width>
+            <height>16777215</height>
+           </size>
+          </property>
+          <property name="editTriggers">
+           <set>QAbstractItemView::EditTrigger::NoEditTriggers</set>
+          </property>
+          <property name="selectionMode">
+           <enum>QAbstractItemView::SelectionMode::SingleSelection</enum>
+          </property>
+         </widget>
+         <widget class="QTableView" name="tableViewOrders"/>
+        </widget>
        </item>
       </layout>
      </widget>

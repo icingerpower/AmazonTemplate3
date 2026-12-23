@@ -27,6 +27,12 @@ set(MARKETPLACE_FILES
     ${CMAKE_CURRENT_LIST_DIR}/MarketplaceInventoryCache.cpp
     ${CMAKE_CURRENT_LIST_DIR}/AbstractApiSettingsSection.h
     ${CMAKE_CURRENT_LIST_DIR}/AbstractApiSettingsSection.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/AbstractOrderFulfillmentMarketplace.h
+    ${CMAKE_CURRENT_LIST_DIR}/AbstractOrderFulfillmentMarketplace.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/TemuOrderFulfillmentMarketplace.h
+    ${CMAKE_CURRENT_LIST_DIR}/TemuOrderFulfillmentMarketplace.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/AmazonFbmOrderFulfillmentMarketplace.h
+    ${CMAKE_CURRENT_LIST_DIR}/AmazonFbmOrderFulfillmentMarketplace.cpp
     ${CMAKE_CURRENT_LIST_DIR}/CjSkuMappingStore.h
     ${CMAKE_CURRENT_LIST_DIR}/CjSkuMappingStore.cpp
     ${CMAKE_CURRENT_LIST_DIR}/CjInventorySource.h

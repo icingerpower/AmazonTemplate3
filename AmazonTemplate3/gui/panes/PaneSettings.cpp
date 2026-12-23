@@ -400,6 +400,29 @@ void PaneSettings::_buildDynamicApiSections()
 
         QHash<QString, QLineEdit *> editorsByKey;
         for (const ApiSettingField &field : sec->fields()) {
+            // Special dropdown widget for CJ EU IOSS Mode (0=Auto, 1=No IOSS, 2=Own IOSS, 3=CJ IOSS)
+            if (sec->sectionId() == CjSettingsSection::SECTION_ID
+                && field.key == CjSettingsSection::KEY_IOSS_TYPE) {
+                auto *combo = new QComboBox(box);
+                combo->setObjectName(QStringLiteral("comboApi_") + field.key);
+                combo->setToolTip(field.toolTip);
+                combo->addItem(tr("Auto (use Amazon order IOSS if present, else Own IOSS)"), QStringLiteral("0"));
+                combo->addItem(tr("2 — Use my own IOSS number (do not use CJ IOSS)"),      QStringLiteral("2"));
+                combo->addItem(tr("1 — No IOSS (recipient handles import VAT)"),           QStringLiteral("1"));
+                combo->addItem(tr("3 — Use CJ's IOSS"),                                    QStringLiteral("3"));
+                const QString curVal = st->value(field.key, field.defaultValue).trimmed();
+                const int curIdx = combo->findData(curVal);
+                combo->setCurrentIndex(curIdx >= 0 ? curIdx : 0);
+                const QString key = field.key;
+                connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                        this, [st, key, combo](int idx) {
+                    if (idx >= 0)
+                        st->setValue(key, combo->itemData(idx).toString());
+                });
+                form->addRow(tr("EU IOSS Mode"), combo);
+                continue;
+            }
+
             auto *edit = new QLineEdit(box);
             edit->setObjectName(QStringLiteral("lineEditApi_") + field.key);
             if (!field.placeholder.isEmpty())

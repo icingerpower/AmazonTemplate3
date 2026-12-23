@@ -118,34 +118,68 @@ QCoro::Task<void> CjInventorySource::fetchSalesUnits(QString, int, int *out)
     co_return;
 }
 
-QCoro::Task<void> CjInventorySource::fetchTracking(QString, TrackingInfo *out)
+QCoro::Task<void> CjInventorySource::fetchTracking(QString fulfillmentOrderId, TrackingInfo *out)
 {
     if (out) *out = {};
-    m_lastError = QStringLiteral("CJ Dropshipping outbound tracking lookup is not implemented yet.");
-    co_return;
+    clearLastError();
+    if (!out || fulfillmentOrderId.trimmed().isEmpty())
+        co_return;
+
+    CjDropshippingApi::CustomerOrderDetail detail;
+    co_await m_api->fetchOrderDetail(fulfillmentOrderId.trimmed(), &detail);
+    if (!m_api->lastError().isEmpty()) {
+        m_lastError = m_api->lastError();
+        co_return;
+    }
+    out->trackingNumber = detail.trackNumber;
+    out->carrierName    = detail.logisticName;
 }
 
 QJsonObject CjInventorySource::previewFulfillmentOrder(FulfillmentRequest request) const
 {
-    QJsonArray items;
+    CjSkuMappingStore mappings(m_workingDir);
+    if (!m_workingDir.path().isEmpty() && m_workingDir.path() != QLatin1String("."))
+        mappings.load();
+
+    QList<CjDropshippingApi::CustomerOrderProduct> products;
     for (const auto &it : request.items) {
-        items.append(QJsonObject{
-            {QStringLiteral("sku"),      it.sku},
-            {QStringLiteral("quantity"), it.quantity},
-        });
+        QString baseSku = it.sku.trimmed();
+        if (baseSku.endsWith(QLatin1String("-FBM"), Qt::CaseInsensitive))
+            baseSku.chop(4);
+        CjSkuMapping m = mappings.mappingFor(it.sku);
+        if (!m.isValid())
+            m = mappings.mappingFor(baseSku);
+        products.append({!m.cjVid.isEmpty() ? m.cjVid : it.sku, it.quantity, it.itemId});
     }
-    return QJsonObject{
-        {QStringLiteral("provider"),    ID},
-        {QStringLiteral("storageId"),   m_storageId},
-        {QStringLiteral("orderNumber"), request.fulfillmentOrderId},
-        {QStringLiteral("items"),       items},
-    };
+    return CjDropshippingApi::buildCustomerOrderV2Payload(
+        request.fulfillmentOrderId,
+        request.address.name,
+        request.address.addressLine1,
+        request.address.addressLine2,
+        request.address.city,
+        request.address.region,
+        request.address.postalCode,
+        request.address.countryCode,
+        request.address.phone,
+        {},
+        products,
+        {},
+        m_storageId,
+        QStringLiteral("CN"),
+        request.comment);
 }
 
-QCoro::Task<bool> CjInventorySource::createFulfillmentOrder(FulfillmentRequest)
+QCoro::Task<bool> CjInventorySource::createFulfillmentOrder(FulfillmentRequest request)
 {
-    m_lastError = QStringLiteral("CJ Dropshipping outbound fulfillment is not implemented yet.");
-    co_return false;
+    clearLastError();
+    const QJsonObject payload = previewFulfillmentOrder(std::move(request));
+    CjDropshippingApi::CustomerOrderResult res;
+    co_await m_api->createUnpaidOrderV2(payload, &res);
+    if (!res.success) {
+        m_lastError = !res.message.isEmpty() ? res.message : m_api->lastError();
+        co_return false;
+    }
+    co_return true;
 }
 
 QList<AbstractInventorySource *> CjInventorySourceFactory::createInstances(QSettings *settings) const

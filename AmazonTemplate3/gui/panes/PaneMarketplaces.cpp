@@ -4,7 +4,9 @@
 
 #include "AbstractInventorySource.h"
 #include "AbstractInventorySourceFactory.h"
+#include "AbstractOrderFulfillmentMarketplace.h"
 #include "AmazonFbaInventorySource.h"
+#include "AmazonFbmOrderFulfillmentMarketplace.h"
 #include "AbstractTargetMarketplace.h"
 #include "AbstractTargetMarketplaceFactory.h"
 #include "MarketplaceTypes.h"
@@ -19,9 +21,12 @@
 #include <QFontDatabase>
 #include <QGuiApplication>
 #include <QClipboard>
+#include <QComboBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QItemSelectionModel>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPointer>
@@ -29,6 +34,8 @@
 #include <QPushButton>
 #include <QShowEvent>
 #include <QSpinBox>
+#include <QStandardItem>
+#include <QStandardItemModel>
 #include <QTableWidget>
 #include <QTextEdit>
 #include <QVBoxLayout>
@@ -142,6 +149,11 @@ PaneMarketplaces::PaneMarketplaces(QWidget *parent)
     ui->tableViewOrders->horizontalHeader()->setStretchLastSection(true);
     ui->tableViewOrders->verticalHeader()->hide();
 
+    _initOrderMarketplacesList();
+    ui->splitterOrders->setStretchFactor(0, 0);
+    ui->splitterOrders->setStretchFactor(1, 1);
+    ui->splitterOrders->setSizes({170, 630});
+
     // Restore sync parameters from the working directory settings.
     {
         auto s = WorkingDirectoryManager::instance()->settings();
@@ -191,6 +203,33 @@ PaneMarketplaces::PaneMarketplaces(QWidget *parent)
     ui->tableViewOrders->setSelectionBehavior(QAbstractItemView::SelectRows);
     connect(ui->buttonShipByAmz, &QPushButton::clicked, this, [this]() {
         m_shipByAmzTask = _onShipByAmazon();
+    });
+
+    // Right-click on an Amazon FBM order row with an unpaid/in-cart CJ order:
+    // allow deleting it from CJ (if CREATED/IN_CART) and unlinking locally so it can be recreated.
+    ui->tableViewOrders->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(ui->tableViewOrders, &QTableView::customContextMenuRequested, this,
+            [this](const QPoint &pos) {
+        auto *amzMkt = dynamic_cast<AmazonFbmOrderFulfillmentMarketplace *>(_selectedOrderMarketplace());
+        if (!amzMkt || !m_ordersModel)
+            return;
+        const QModelIndex idx = ui->tableViewOrders->indexAt(pos);
+        if (!idx.isValid())
+            return;
+        const auto rows = m_ordersModel->orders();
+        if (idx.row() < 0 || idx.row() >= rows.size())
+            return;
+        const auto &row = rows.at(idx.row());
+        if (row.sourceOrderId.isEmpty() || !row.trackingNumber.isEmpty())
+            return;
+
+        QMenu menu(this);
+        QAction *actDelete = menu.addAction(
+            tr("Delete unpaid CJ order (%1) & unlink").arg(row.sourceOrderId));
+        if (menu.exec(ui->tableViewOrders->viewport()->mapToGlobal(pos)) == actDelete) {
+            const QString amzOid = !row.parentOrderSn.isEmpty() ? row.parentOrderSn : row.targetOrderId;
+            m_deleteOrderTask = _onDeleteUnpaidCjOrder(amzOid, row.sourceOrderId);
+        }
     });
 
     connect(ui->buttonClearCache, &QPushButton::clicked, this, [this]() {
@@ -331,6 +370,94 @@ AbstractTargetMarketplace *PaneMarketplaces::_marketplaceById(const QString &id)
         if (m->id() == id)
             return m;
     return nullptr;
+}
+
+void PaneMarketplaces::_initOrderMarketplacesList()
+{
+    m_orderMarketplacesModel = new QStandardItemModel(this);
+    const auto &all = AbstractOrderFulfillmentMarketplace::ALL_MARKETPLACES();
+    for (auto *mkt : all) {
+        auto *item = new QStandardItem(mkt->displayName());
+        item->setData(mkt->id(), Qt::UserRole);
+        item->setEditable(false);
+        m_orderMarketplacesModel->appendRow(item);
+    }
+    ui->listViewOrderMarketplaces->setModel(m_orderMarketplacesModel);
+    if (ui->listViewOrderMarketplaces->selectionModel()) {
+        connect(ui->listViewOrderMarketplaces->selectionModel(),
+                &QItemSelectionModel::currentRowChanged,
+                this, [this](const QModelIndex &, const QModelIndex &) {
+                    _onSelectedOrderMarketplaceChanged();
+                });
+    }
+    if (m_orderMarketplacesModel->rowCount() > 0) {
+        ui->listViewOrderMarketplaces->setCurrentIndex(m_orderMarketplacesModel->index(0, 0));
+    }
+    _onSelectedOrderMarketplaceChanged();
+}
+
+void PaneMarketplaces::_refreshOrderMarketplaceLabels()
+{
+    if (!m_orderMarketplacesModel)
+        return;
+    for (int r = 0; r < m_orderMarketplacesModel->rowCount(); ++r) {
+        QStandardItem *item = m_orderMarketplacesModel->item(r);
+        if (!item)
+            continue;
+        const QString id = item->data(Qt::UserRole).toString();
+        auto *mkt = AbstractOrderFulfillmentMarketplace::findById(id);
+        if (!mkt)
+            continue;
+
+        if (m_loadedOrderMarketplaces.contains(id)) {
+            const int count = AbstractOrderFulfillmentMarketplace::countActionableOrders(
+                m_ordersByMarketplaceId.value(id));
+            item->setText(QStringLiteral("%1 (%2)").arg(mkt->displayName()).arg(count));
+            QFont f = item->font();
+            f.setBold(count > 0);
+            item->setFont(f);
+        } else {
+            item->setText(mkt->displayName());
+            QFont f = item->font();
+            f.setBold(false);
+            item->setFont(f);
+        }
+    }
+}
+
+AbstractOrderFulfillmentMarketplace *PaneMarketplaces::_selectedOrderMarketplace() const
+{
+    if (!m_orderMarketplacesModel)
+        return nullptr;
+    QModelIndex idx = ui->listViewOrderMarketplaces->currentIndex();
+    if (!idx.isValid() && m_orderMarketplacesModel->rowCount() > 0)
+        idx = m_orderMarketplacesModel->index(0, 0);
+    if (!idx.isValid())
+        return nullptr;
+    const QString id = idx.data(Qt::UserRole).toString();
+    return AbstractOrderFulfillmentMarketplace::findById(id);
+}
+
+void PaneMarketplaces::_onSelectedOrderMarketplaceChanged()
+{
+    auto *mkt = _selectedOrderMarketplace();
+    if (!mkt) {
+        ui->buttonSyncOrders->setEnabled(false);
+        ui->buttonShipByAmz->setEnabled(false);
+        m_ordersModel->setOrders({});
+        return;
+    }
+
+    ui->buttonSyncOrders->setEnabled(true);
+    ui->buttonSyncOrders->setText(mkt->syncButtonText());
+    ui->buttonSyncOrders->setToolTip(mkt->syncButtonToolTip());
+
+    ui->buttonShipByAmz->setEnabled(true);
+    ui->buttonShipByAmz->setText(mkt->shipButtonText());
+    ui->buttonShipByAmz->setToolTip(mkt->shipButtonToolTip());
+
+    m_ordersModel->setOrders(m_ordersByMarketplaceId.value(mkt->id()));
+    ui->tableViewOrders->resizeColumnsToContents();
 }
 
 void PaneMarketplaces::_applyRedOnlyFilter()
@@ -1137,7 +1264,6 @@ QCoro::Task<void> PaneMarketplaces::_onLoadOrders()
 {
     _rebuildPlatforms();
 
-    // Disable UI
     setEnabled(false);
 
     // --- Progress dialog ---
@@ -1155,7 +1281,7 @@ QCoro::Task<void> PaneMarketplaces::_onLoadOrders()
     vLayout->addWidget(statusLabel);
 
     auto *progressBar = new QProgressBar(dlg);
-    progressBar->setRange(0, 0); // indeterminate spinner
+    progressBar->setRange(0, 0);
     vLayout->addWidget(progressBar);
 
     auto *logEdit = new QTextEdit(dlg);
@@ -1195,167 +1321,30 @@ QCoro::Task<void> PaneMarketplaces::_onLoadOrders()
     QPointer<QDialog> dlgPtr(dlg);
     dlg->show();
 
-    QList<TableMarketplaceOrders::OrderRow> orderRows;
+    auto settings = WorkingDirectoryManager::instance()->settings();
+    const QDir workDir = WorkingDirectoryManager::instance()->workingDir();
 
-    // 1. Fetch unshipped orders and fulfilled return requests from every target marketplace
-    QList<MarketOrder> allOrders;
-    QList<MarketOrder> returnOrdersAll;
-    for (auto *mkt : m_marketplaces) {
+    const auto &allOrderMarketplaces = AbstractOrderFulfillmentMarketplace::ALL_MARKETPLACES();
+    for (auto *mkt : allOrderMarketplaces) {
         if (!dlgPtr) { setEnabled(true); co_return; }
-        setStatus(tr("Fetching %1 orders…").arg(mkt->displayName()));
-        appendLog(tr("→ %1: requesting unshipped orders").arg(mkt->displayName()));
+        setStatus(tr("Loading %1 orders…").arg(mkt->displayName()));
+        appendLog(tr("═══ %1 (%2) ═══").arg(mkt->displayName(), mkt->fulfillmentSourceName()));
 
-        const QList<MarketOrder> storeOrders = co_await mkt->fetchUnshippedOrders();
-        if (!dlgPtr) { setEnabled(true); co_return; }
-
-        if (!mkt->lastError().isEmpty()) {
-            appendLog(tr("  ✗ Failed to retrieve orders: %1").arg(mkt->lastError()));
-        } else {
-            appendLog(tr("  ✓ Retrieved %1 unshipped order(s)").arg(storeOrders.size()));
-            allOrders.append(storeOrders);
-        }
-
-        setStatus(tr("Fetching %1 return requests…").arg(mkt->displayName()));
-        appendLog(tr("→ %1: requesting fulfilled return requests").arg(mkt->displayName()));
-
-        const QList<MarketOrder> storeReturns = co_await mkt->fetchReturnRequests();
+        QList<TableMarketplaceOrders::OrderRow> rows;
+        co_await mkt->loadOrders(settings.data(), workDir, &rows, appendLog);
         if (!dlgPtr) { setEnabled(true); co_return; }
 
-        if (!mkt->lastError().isEmpty()) {
-            appendLog(tr("  ✗ Failed to retrieve return requests: %1").arg(mkt->lastError()));
-        } else {
-            appendLog(tr("  ✓ Retrieved %1 return request(s)").arg(storeReturns.size()));
-            returnOrdersAll.append(storeReturns);
+        m_ordersByMarketplaceId.insert(mkt->id(), rows);
+        m_loadedOrderMarketplaces.insert(mkt->id());
+        _refreshOrderMarketplaceLabels();
+
+        if (_selectedOrderMarketplace() == mkt) {
+            m_ordersModel->setOrders(rows);
+            ui->tableViewOrders->resizeColumnsToContents();
         }
     }
 
-    // Deduplicate against unshipped orders and sort return requests newest-updated first.
-    QSet<QString> unshippedKeys;
-    for (const MarketOrder &o : allOrders)
-        unshippedKeys.insert(o.marketplaceId + QChar(u'\0') + o.itemId);
-
-    QList<MarketOrder> filteredReturns;
-    for (const MarketOrder &r : returnOrdersAll) {
-        const QString key = r.marketplaceId + QChar(u'\0') + r.itemId;
-        if (!unshippedKeys.contains(key))
-            filteredReturns.append(r);
-    }
-    std::sort(filteredReturns.begin(), filteredReturns.end(),
-              [](const MarketOrder &a, const MarketOrder &b) {
-                  const QDateTime ta = a.returnUpdatedAt.isValid() ? a.returnUpdatedAt : a.orderDate;
-                  const QDateTime tb = b.returnUpdatedAt.isValid() ? b.returnUpdatedAt : b.orderDate;
-                  return ta > tb;
-              });
-    allOrders.append(filteredReturns);
-
-    // 2. For each marketplace order, fetch the fulfillment order tracking
-    // directly by id: orderIdPrefix() + "-" + orderId (e.g. "temu-PO-…").
-    // Cache per fulfillmentId so multi-item parent orders only query the
-    // fulfillment source once while still resolving per-item packages.
-    setStatus(tr("Fetching fulfillment tracking details…"));
-    struct CachedFulfillmentTracking {
-        QHash<QString, TrackingInfo> byItemId;
-        TrackingInfo fallback;
-        QString error;
-    };
-    QHash<QString, CachedFulfillmentTracking> trackingCache;
-    bool authErrorLogged = false;
-    for (const MarketOrder &order : allOrders) {
-        if (!dlgPtr) { setEnabled(true); co_return; }
-
-        AbstractTargetMarketplace *mkt = _marketplaceById(order.marketplaceId);
-
-        TableMarketplaceOrders::OrderRow row;
-        row.marketplaceId = order.marketplaceId;
-        row.targetStore = mkt ? mkt->displayName() : order.marketplaceId;
-        row.parentOrderSn = order.orderId;
-        row.orderSn = order.itemId;
-        row.targetOrderId = order.itemId;
-        row.sku = order.sku;
-        row.goodsId = order.goodsId;
-        row.skuId = order.skuId;
-        row.quantity = order.quantity;
-        row.orderDate = order.orderDate;
-        row.isReturnRequest = order.isReturnRequest;
-        row.returnState = order.returnState;
-        row.afterSalesId = order.afterSalesId;
-        row.returnReason = order.returnReason;
-        row.returnTrackingNumber = order.returnTrackingNumber;
-        row.returnCarrierName = order.returnCarrierName;
-        row.returnUpdatedAt = order.returnUpdatedAt;
-
-        if (!_source()) {
-            appendLog(tr("→ %1: no fulfillment source configured — cannot fetch tracking")
-                      .arg(order.itemId));
-            row.source = tr("None");
-            if (order.isReturnRequest && !order.returnTrackingNumber.isEmpty())
-                row.trackingNumber = order.returnTrackingNumber;
-            orderRows.append(row);
-            continue;
-        }
-
-        const QString fulfillmentId =
-            (mkt ? mkt->orderIdPrefix() : QStringLiteral("temu"))
-            + QStringLiteral("-") + order.orderId;
-
-        if (!trackingCache.contains(fulfillmentId)) {
-            appendLog(tr("→ Order %1 — fetching %2 order %3")
-                      .arg(order.itemId, _source()->displayName(), fulfillmentId));
-            CachedFulfillmentTracking cached;
-            _source()->clearLastError();
-            co_await _source()->fetchTrackingByItem(fulfillmentId, &cached.byItemId, &cached.fallback);
-            if (!dlgPtr) { setEnabled(true); co_return; }
-            cached.error = _source()->lastError();
-            trackingCache.insert(fulfillmentId, cached);
-        } else {
-            appendLog(tr("→ Order %1 — reusing %2 order %3")
-                      .arg(order.itemId, _source()->displayName(), fulfillmentId));
-        }
-
-        const CachedFulfillmentTracking &cached = trackingCache.value(fulfillmentId);
-        if (!cached.error.isEmpty()) {
-            const QString &err = cached.error;
-            const bool isAuth = err.contains(QLatin1String("403"));
-            if (!isAuth) {
-                appendLog(tr("  ✗ %1").arg(err));
-            } else if (!authErrorLogged) {
-                appendLog(tr("  ✗ %1").arg(err));
-                authErrorLogged = true;
-            } else {
-                appendLog(tr("  ✗ 403 — see message above"));
-            }
-            row.source = tr("None");
-            row.sourceOrderId = QString();
-            row.trackingNumber = (order.isReturnRequest && !order.returnTrackingNumber.isEmpty())
-                ? order.returnTrackingNumber : QString();
-            orderRows.append(row);
-            continue;
-        }
-
-        const TrackingInfo tracking = cached.byItemId.contains(order.itemId)
-            ? cached.byItemId.value(order.itemId)
-            : cached.fallback;
-
-        row.source = QStringLiteral("%1 (%2)")
-            .arg(_source()->displayName(),
-                 tracking.carrierName.isEmpty() ? QStringLiteral("?") : tracking.carrierName);
-        row.sourceOrderId = fulfillmentId;
-        row.trackingNumber = tracking.hasTracking()
-            ? tracking.trackingNumber
-            : (order.isReturnRequest ? order.returnTrackingNumber : QString());
-
-        if (!tracking.hasTracking()) {
-            appendLog(tr("  ⚠ No tracking number yet for %1.").arg(fulfillmentId));
-        } else {
-            appendLog(tr("  ✓ Tracking number: %1 (carrier %2)")
-                      .arg(tracking.trackingNumber, tracking.carrierName));
-        }
-
-        orderRows.append(row);
-    }
-
-    m_ordersModel->setOrders(orderRows);
-    ui->tableViewOrders->resizeColumnsToContents();
+    _onSelectedOrderMarketplaceChanged();
 
     if (barPtr) { barPtr->setRange(0, 1); barPtr->setValue(1); }
     setStatus(tr("Done."));
@@ -1367,14 +1356,18 @@ QCoro::Task<void> PaneMarketplaces::_onLoadOrders()
 
 QCoro::Task<void> PaneMarketplaces::_onSyncOrders()
 {
-    if (m_marketplaces.isEmpty())
-        _rebuildPlatforms();
+    auto *mkt = _selectedOrderMarketplace();
+    if (!mkt) {
+        QMessageBox::information(this, tr("No marketplace selected"),
+            tr("Select a marketplace in the list on the left first."));
+        co_return;
+    }
 
     setEnabled(false);
 
     auto *dlg = new QDialog(this);
     dlg->setAttribute(Qt::WA_DeleteOnClose);
-    dlg->setWindowTitle(tr("Syncing tracking numbers…"));
+    dlg->setWindowTitle(tr("Syncing %1 tracking numbers…").arg(mkt->displayName()));
     dlg->resize(560, 400);
 
     auto *vLayout = new QVBoxLayout(dlg);
@@ -1419,61 +1412,16 @@ QCoro::Task<void> PaneMarketplaces::_onSyncOrders()
     QPointer<QDialog> dlgPtr(dlg);
     dlg->show();
 
-    const auto orders = m_ordersModel->orders();
-    const TableMarketplaceOrders::SyncPlan syncPlan = TableMarketplaceOrders::buildSyncPlan(orders);
-    for (const QString &msg : syncPlan.skippedMessages)
-        appendLog(msg);
-
+    auto settings = WorkingDirectoryManager::instance()->settings();
+    const QDir workDir = WorkingDirectoryManager::instance()->workingDir();
     int successOrderCount = 0;
     int successItemCount = 0;
 
-    for (int i = 0; i < syncPlan.batches.size(); ++i) {
-        if (!dlgPtr) { setEnabled(true); co_return; }
-        const auto &batch = syncPlan.batches[i];
-
-        QStringList itemIds;
-        QStringList trackingNums;
-        for (const ShipmentPackage &pkg : batch.packages) {
-            trackingNums.append(pkg.tracking.trackingNumber);
-            for (const MarketOrder &item : pkg.items)
-                itemIds.append(item.itemId);
-        }
-
-        AbstractTargetMarketplace *mkt = _marketplaceById(batch.marketplaceId);
-        if (!mkt) {
-            appendLog(tr("Skipping order %1: marketplace \"%2\" is not configured anymore.")
-                      .arg(batch.parentOrderSn, batch.marketplaceId));
-            continue;
-        }
-
-        if (statusPtr) {
-            statusPtr->setText(tr("Syncing order %1 (%2/%3)…")
-                               .arg(batch.parentOrderSn)
-                               .arg(i + 1)
-                               .arg(syncPlan.batches.size()));
-        }
-        appendLog(tr("→ Shipping order %1 (%2 item(s): %3) on %4 with tracking %5…")
-                  .arg(batch.parentOrderSn)
-                  .arg(itemIds.size())
-                  .arg(itemIds.join(QStringLiteral(", ")),
-                       mkt->displayName(),
-                       trackingNums.join(QStringLiteral(", "))));
-
-        const bool ok = co_await mkt->confirmShipment(batch.packages,
-            [appendLog](const QString &msg) { appendLog(QStringLiteral("  ") + msg); });
-        if (!dlgPtr) { setEnabled(true); co_return; }
-
-        if (ok) {
-            appendLog(tr("  ✓ Successfully shipped order %1 (%2 item(s)) on %3.")
-                      .arg(batch.parentOrderSn)
-                      .arg(itemIds.size())
-                      .arg(mkt->displayName()));
-            successOrderCount++;
-            successItemCount += itemIds.size();
-        } else {
-            appendLog(tr("  ✗ Failed to ship order %1: %2").arg(batch.parentOrderSn, mkt->lastError()));
-        }
-    }
+    if (statusPtr)
+        statusPtr->setText(tr("Syncing %1 orders…").arg(mkt->displayName()));
+    co_await mkt->syncOrders(settings.data(), workDir, m_ordersModel->orders(),
+                             &successOrderCount, &successItemCount, appendLog);
+    if (!dlgPtr) { setEnabled(true); co_return; }
 
     if (barPtr) { barPtr->setRange(0, 1); barPtr->setValue(1); }
     if (statusPtr) statusPtr->setText(tr("Done."));
@@ -1487,11 +1435,10 @@ QCoro::Task<void> PaneMarketplaces::_onSyncOrders()
 
 QCoro::Task<void> PaneMarketplaces::_onShipByAmazon()
 {
-    if (m_marketplaces.isEmpty())
-        _rebuildPlatforms();
-    if (!_source()) {
-        QMessageBox::warning(this, tr("No fulfillment source"),
-            tr("No fulfillment source is configured — check API credentials in Settings."));
+    auto *mkt = _selectedOrderMarketplace();
+    if (!mkt) {
+        QMessageBox::information(this, tr("No marketplace selected"),
+            tr("Select a marketplace in the list on the left first."));
         co_return;
     }
 
@@ -1505,185 +1452,395 @@ QCoro::Task<void> PaneMarketplaces::_onShipByAmazon()
     }
 
     const auto orders = m_ordersModel->orders();
-
-    // --- Phase 1: build one candidate per parent order (address + payload) ---
-    // Multiple selected rows sharing the same parentOrderSn belong to the same
-    // customer shipment and must be merged into one MCF fulfillment order.
-    struct Candidate {
-        FulfillmentRequest request;
-        QJsonObject payload; // exact JSON the source would send (preview)
-        QStringList skus;    // display-only, all SKUs in this MCF order
-        bool hasTracking = false;
-    };
-    QList<Candidate> candidates;
-
-    // Group selected rows by parentOrderSn (preserving first-seen order),
-    // skipping fulfilled return-request rows.
-    QMap<QString, QList<TableMarketplaceOrders::OrderRow>> byParent;
-    QStringList parentOrder; // insertion order for byParent
-    int skippedReturnRows = 0;
+    QList<TableMarketplaceOrders::OrderRow> selectedRows;
     for (const QModelIndex &idx : selected) {
-        if (idx.row() < 0 || idx.row() >= orders.size())
-            continue;
-        const auto &order = orders.at(idx.row());
-        if (order.isReturnRequest) {
-            ++skippedReturnRows;
-            continue;
-        }
-        if (!byParent.contains(order.parentOrderSn))
-            parentOrder.append(order.parentOrderSn);
-        byParent[order.parentOrderSn].append(order);
+        if (idx.row() >= 0 && idx.row() < orders.size())
+            selectedRows.append(orders.at(idx.row()));
     }
-    if (parentOrder.isEmpty()) {
-        if (skippedReturnRows > 0) {
-            QMessageBox::information(this, tr("Return request selected"),
-                tr("Return request orders are already fulfilled and cannot be shipped again."));
-        }
+    if (selectedRows.isEmpty())
         co_return;
+
+    auto settings = WorkingDirectoryManager::instance()->settings();
+    const QDir workDir = WorkingDirectoryManager::instance()->workingDir();
+
+    // --- Phase 1: build shipment candidates (addresses, inventory checks, freight) ---
+    setEnabled(false);
+    auto *prepDlg = new QDialog(this);
+    prepDlg->setAttribute(Qt::WA_DeleteOnClose);
+    prepDlg->setWindowTitle(tr("Preparing %1 shipment(s)…").arg(mkt->fulfillmentSourceName()));
+    prepDlg->resize(520, 320);
+    auto *prepLayout = new QVBoxLayout(prepDlg);
+    auto *prepStatus = new QLabel(tr("Fetching addresses and preparing order payload(s)…"), prepDlg);
+    prepLayout->addWidget(prepStatus);
+    auto *prepBar = new QProgressBar(prepDlg);
+    prepBar->setRange(0, 0);
+    prepLayout->addWidget(prepBar);
+    auto *prepLog = new QTextEdit(prepDlg);
+    prepLog->setReadOnly(true);
+    prepLog->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    prepLayout->addWidget(prepLog);
+
+    QPointer<QDialog> prepDlgPtr(prepDlg);
+    QPointer<QTextEdit> prepLogPtr(prepLog);
+    auto appendPrepLog = [prepLogPtr](const QString &msg) {
+        if (!prepLogPtr) return;
+        const QString ts = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
+        prepLogPtr->append(QStringLiteral("[%1] %2").arg(ts, msg));
+    };
+    prepDlg->show();
+
+    QList<OrderShipmentCandidate> candidates;
+    QStringList prepErrors;
+    co_await mkt->buildShipmentCandidates(settings.data(), workDir, selectedRows,
+                                          &candidates, &prepErrors, appendPrepLog);
+    if (prepDlgPtr)
+        prepDlgPtr->close();
+    setEnabled(true);
+
+    if (!prepErrors.isEmpty()) {
+        QMessageBox::warning(this, tr("Order preparation warnings"),
+                             prepErrors.join(QStringLiteral("\n\n")));
     }
-
-    for (const QString &parentSn : parentOrder) {
-        const QList<TableMarketplaceOrders::OrderRow> &group = byParent[parentSn];
-
-        // Validate all rows in the group share a known marketplace and have SKUs.
-        AbstractTargetMarketplace *mkt = nullptr;
-        bool groupValid = true;
-        for (const auto &order : group) {
-            if (!mkt) mkt = _marketplaceById(order.marketplaceId);
-            if (!mkt) {
-                QMessageBox::warning(this, tr("Unknown marketplace"),
-                    tr("Order %1 belongs to marketplace \"%2\" which is not configured anymore.")
-                        .arg(order.orderSn, order.marketplaceId));
-                groupValid = false;
-                break;
-            }
-            if (order.sku.isEmpty()) {
-                QMessageBox::warning(this, tr("Missing SKU"),
-                    tr("Order %1 has no SKU — reload orders first.").arg(order.orderSn));
-                groupValid = false;
-                break;
-            }
-        }
-        if (!groupValid)
-            continue;
-
-        ShippingAddress address;
-        co_await mkt->fetchOrderAddress(parentSn, &address);
-        if (!mkt->lastError().isEmpty() || !address.isValid()) {
-            QMessageBox::warning(this, tr("Address error"),
-                tr("Could not fetch the shipping address of order %1:\n%2")
-                    .arg(parentSn, mkt->lastError()));
-            continue;
-        }
-
-        FulfillmentRequest request;
-        request.fulfillmentOrderId = mkt->orderIdPrefix() + QStringLiteral("-") + parentSn;
-        request.comment = QStringLiteral("%1 order %2").arg(mkt->displayName(), parentSn);
-        request.address = address;
-
-        Candidate c;
-        for (const auto &order : group) {
-            FulfillmentItem item;
-            item.sku      = order.sku;
-            item.itemId   = order.orderSn;
-            item.quantity = order.quantity;
-            request.items.append(item);
-            c.skus.append(order.sku);
-            if (!order.trackingNumber.isEmpty())
-                c.hasTracking = true;
-        }
-
-        c.request = request;
-        c.payload = _source()->previewFulfillmentOrder(request);
-        candidates.append(c);
-    }
-
     if (candidates.isEmpty())
         co_return;
 
-    // --- Phase 2: one confirmation dialog, one checkable line per order ---
+    // --- Phase 2: confirmation dialog, one checkable line per order ---
     QDialog dlg(this);
-    dlg.setWindowTitle(tr("Ship by %1 — confirmation").arg(_source()->displayName()));
-    dlg.resize(940, 520);
+    dlg.setWindowTitle(tr("Ship by %1 — confirmation").arg(mkt->fulfillmentSourceName()));
+    dlg.resize(1120, 580);
     auto *vLayout = new QVBoxLayout(&dlg);
     vLayout->addWidget(new QLabel(
-        tr("These %1 orders will be created. Uncheck a line to skip it.")
-            .arg(_source()->displayName()), &dlg));
+        tr("These %1 order(s) will be created. Uncheck a line to skip it.")
+            .arg(mkt->fulfillmentSourceName()), &dlg));
 
-    auto *table = new QTableWidget(candidates.size(), 6, &dlg);
-    table->setHorizontalHeaderLabels({tr("New order ID"), tr("SKU"), tr("Qty"),
-                                      tr("Recipient"), tr("Address"), tr("Note")});
+    bool hasShippingChoices = false;
+    for (const auto &c : candidates) {
+        if (!c.freightOptions.isEmpty()) {
+            hasShippingChoices = true;
+            break;
+        }
+    }
+
+    const int colCount = hasShippingChoices ? 9 : 8;
+    auto *table = new QTableWidget(candidates.size(), colCount, &dlg);
+    QStringList headers = {tr("Order ID"), tr("SKU"), tr("Qty"), tr("Mode")};
+    if (hasShippingChoices)
+        headers << tr("Shipping");
+    headers << tr("Recipient") << tr("Phone") << tr("Address") << tr("Note");
+    table->setHorizontalHeaderLabels(headers);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->verticalHeader()->hide();
-    for (int i = 0; i < candidates.size(); ++i) {
-        const Candidate &c = candidates.at(i);
-
-        auto *idItem = new QTableWidgetItem(c.request.fulfillmentOrderId);
-        idItem->setFlags(idItem->flags() | Qt::ItemIsUserCheckable);
-        // Orders that already have a tracking number probably already exist at
-        // the source — leave them unchecked by default.
-        idItem->setCheckState(c.hasTracking ? Qt::Unchecked : Qt::Checked);
-        table->setItem(i, 0, idItem);
-        table->setItem(i, 1, new QTableWidgetItem(c.skus.join(QStringLiteral(", "))));
-        int totalQty = 0;
-        for (const FulfillmentItem &it : c.request.items) totalQty += it.quantity;
-        table->setItem(i, 2, new QTableWidgetItem(QString::number(totalQty)));
-        table->setItem(i, 3, new QTableWidgetItem(c.request.address.name));
-        table->setItem(i, 4, new QTableWidgetItem(QStringLiteral("%1, %2 %3 (%4)")
-            .arg(c.request.address.addressLine1,
-                 c.request.address.postalCode,
-                 c.request.address.city,
-                 c.request.address.countryCode)));
-        table->setItem(i, 5, new QTableWidgetItem(c.hasTracking
-            ? tr("⚠ already has tracking number")
-            : QString()));
-    }
-    table->resizeColumnsToContents();
-    table->horizontalHeader()->setStretchLastSection(true);
-    vLayout->addWidget(table, 1);
 
     auto *payloadView = new QTextEdit(&dlg);
     payloadView->setReadOnly(true);
     payloadView->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     payloadView->setPlaceholderText(tr("Click a line to preview the exact payload sent to the source."));
-    payloadView->setMaximumHeight(150);
+    payloadView->setMaximumHeight(170);
+
+    int phoneColIdx = hasShippingChoices ? 6 : 5;
+    for (int i = 0; i < candidates.size(); ++i) {
+        const OrderShipmentCandidate &c = candidates.at(i);
+
+        auto *idItem = new QTableWidgetItem(c.request.fulfillmentOrderId);
+        idItem->setFlags(idItem->flags() | Qt::ItemIsUserCheckable);
+        idItem->setCheckState(c.checkedByDefault ? Qt::Checked : Qt::Unchecked);
+        table->setItem(i, 0, idItem);
+        table->setItem(i, 1, new QTableWidgetItem(c.skus.join(QStringLiteral(", "))));
+        int totalQty = 0;
+        for (const FulfillmentItem &it : c.request.items) totalQty += it.quantity;
+        table->setItem(i, 2, new QTableWidgetItem(QString::number(totalQty)));
+        table->setItem(i, 3, new QTableWidgetItem(c.modeLabel));
+
+        int nextCol = 4;
+        if (hasShippingChoices) {
+            if (!c.freightOptions.isEmpty()) {
+                auto *combo = new QComboBox(table);
+                int selectedIdx = 0;
+                for (int fi = 0; fi < c.freightOptions.size(); ++fi) {
+                    const auto &opt = c.freightOptions.at(fi);
+                    QString label = opt.logisticName;
+                    QStringList meta;
+                    if (!opt.logisticAging.isEmpty())
+                        meta << (opt.logisticAging + QStringLiteral("d"));
+                    if (opt.logisticPriceUsd > 0.0)
+                        meta << QStringLiteral("$%1").arg(opt.logisticPriceUsd, 0, 'f', 2);
+                    if (!meta.isEmpty())
+                        label += QStringLiteral(" — ") + meta.join(QStringLiteral(" "));
+                    combo->addItem(label, opt.logisticName);
+                    if (opt.logisticName.compare(c.cjLogisticName, Qt::CaseInsensitive) == 0)
+                        selectedIdx = fi;
+                }
+                combo->setCurrentIndex(selectedIdx);
+                connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg,
+                        [i, combo, table, payloadView, &candidates](int idx) {
+                    if (idx < 0 || i < 0 || i >= candidates.size())
+                        return;
+                    const QString chosen = combo->itemData(idx).toString();
+                    candidates[i].cjLogisticName = chosen;
+                    candidates[i].payload.insert(QStringLiteral("logisticName"), chosen);
+                    if (table->currentRow() == i) {
+                        payloadView->setPlainText(QString::fromUtf8(
+                            QJsonDocument(candidates.at(i).payload).toJson(QJsonDocument::Indented)));
+                    }
+                });
+                table->setCellWidget(i, nextCol, combo);
+            } else {
+                table->setItem(i, nextCol, new QTableWidgetItem(c.cjLogisticName));
+            }
+            ++nextCol;
+        }
+
+        table->setItem(i, nextCol, new QTableWidgetItem(c.request.address.name));
+
+        // Phone: read-only when retrieved from the marketplace, editable when missing
+        const QString retrievedPhone = c.request.address.phone.trimmed();
+        if (!retrievedPhone.isEmpty()) {
+            table->setItem(i, nextCol + 1, new QTableWidgetItem(retrievedPhone));
+        } else {
+            auto *phoneEdit = new QLineEdit(table);
+            phoneEdit->setObjectName(QStringLiteral("editMissingPhone_%1").arg(i));
+            phoneEdit->setPlaceholderText(tr("Missing (0000000000)"));
+            phoneEdit->setToolTip(tr("Phone was not returned by the marketplace API. "
+                                     "Paste the customer phone here or leave blank to use 0000000000."));
+            connect(phoneEdit, &QLineEdit::textChanged, &dlg,
+                    [i, table, payloadView, &candidates](const QString &text) {
+                if (i < 0 || i >= candidates.size())
+                    return;
+                const QString trimmed = text.trimmed();
+                candidates[i].request.address.phone = trimmed;
+                if (candidates[i].payload.contains(QStringLiteral("shippingPhone"))) {
+                    candidates[i].payload.insert(
+                        QStringLiteral("shippingPhone"),
+                        trimmed.isEmpty() ? QStringLiteral("0000000000") : trimmed);
+                } else if (candidates[i].payload.contains(QStringLiteral("destinationAddress"))) {
+                    QJsonObject dest = candidates[i].payload.value(QStringLiteral("destinationAddress")).toObject();
+                    if (trimmed.isEmpty())
+                        dest.remove(QStringLiteral("phone"));
+                    else
+                        dest.insert(QStringLiteral("phone"), trimmed);
+                    candidates[i].payload.insert(QStringLiteral("destinationAddress"), dest);
+                }
+                if (table->currentRow() == i) {
+                    payloadView->setPlainText(QString::fromUtf8(
+                        QJsonDocument(candidates.at(i).payload).toJson(QJsonDocument::Indented)));
+                }
+            });
+            table->setCellWidget(i, nextCol + 1, phoneEdit);
+        }
+
+        table->setItem(i, nextCol + 2, new QTableWidgetItem(QStringLiteral("%1, %2 %3 (%4)")
+            .arg(c.request.address.addressLine1,
+                 c.request.address.postalCode,
+                 c.request.address.city,
+                 c.request.address.countryCode)));
+        table->setItem(i, nextCol + 3, new QTableWidgetItem(c.note));
+    }
+    table->resizeColumnsToContents();
+    if (hasShippingChoices)
+        table->setColumnWidth(4, qMax(table->columnWidth(4), 250));
+    table->setColumnWidth(phoneColIdx, qMax(table->columnWidth(phoneColIdx), 150));
+    table->horizontalHeader()->setStretchLastSection(true);
+    vLayout->addWidget(table, 1);
     vLayout->addWidget(payloadView);
     connect(table, &QTableWidget::currentCellChanged, &dlg,
-            [table, payloadView, &candidates](int row, int, int, int) {
+            [payloadView, &candidates](int row, int, int, int) {
         if (row >= 0 && row < candidates.size())
             payloadView->setPlainText(QString::fromUtf8(
                 QJsonDocument(candidates.at(row).payload).toJson(QJsonDocument::Indented)));
     });
+    if (!candidates.isEmpty())
+        table->selectRow(0);
 
     auto *btns = new QDialogButtonBox(QDialogButtonBox::Yes | QDialogButtonBox::No, &dlg);
-    connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept); // Yes
-    connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject); // No
+    connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     vLayout->addWidget(btns);
 
     if (dlg.exec() != QDialog::Accepted)
         co_return;
 
     // --- Phase 3: create the checked orders ---
-    QStringList results;
+    QList<OrderShipmentCandidate> checkedCandidates;
     for (int i = 0; i < candidates.size(); ++i) {
-        if (table->item(i, 0)->checkState() != Qt::Checked)
-            continue;
-        const Candidate &c = candidates.at(i);
-        _source()->clearLastError();
-        const bool ok = co_await _source()->createFulfillmentOrder(c.request);
-        results.append(ok ? tr("✓ %1 created").arg(c.request.fulfillmentOrderId)
-                          : tr("✗ %1 failed: %2").arg(c.request.fulfillmentOrderId,
-                                                      _source()->lastError()));
+        if (table->item(i, 0)->checkState() == Qt::Checked)
+            checkedCandidates.append(candidates.at(i));
     }
-
-    if (results.isEmpty()) {
+    if (checkedCandidates.isEmpty()) {
         QMessageBox::information(this, tr("Nothing sent"),
             tr("All lines were unchecked — no order was created."));
         co_return;
     }
-    QMessageBox::information(this, tr("Ship by %1 — results").arg(_source()->displayName()),
-        results.join(QStringLiteral("\n"))
-        + tr("\n\nUse \"Load\" then \"Sync orders\" once the source generates the tracking numbers."));
+
+    setEnabled(false);
+    QStringList results;
+    co_await mkt->createFulfillmentOrders(settings.data(), workDir, checkedCandidates,
+                                          &results, nullptr);
+    setEnabled(true);
+
+    QMessageBox resBox(QMessageBox::Information,
+                       tr("Ship by %1 — results").arg(mkt->fulfillmentSourceName()),
+                       results.join(QStringLiteral("\n"))
+                           + tr("\n\nUse \"Load\" then \"Sync orders\" once the source generates the tracking numbers."),
+                       QMessageBox::Ok, this);
+    resBox.setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::LinksAccessibleByMouse);
+    resBox.exec();
+
+    // After creating CJ order(s) for Amazon FBM, offer to decrement the same FBM SKU(s)
+    // in other configured Amazon continents (e.g. America / Japan when ordered in Europe).
+    if (auto *amzMkt = dynamic_cast<AmazonFbmOrderFulfillmentMarketplace *>(mkt)) {
+        QList<OrderShipmentCandidate> succeededCandidates;
+        for (const OrderShipmentCandidate &c : checkedCandidates) {
+            const QString okPrefix = QStringLiteral("✓ %1 ").arg(c.marketplaceOrderId);
+            for (const QString &line : results) {
+                if (line.startsWith(okPrefix)) {
+                    succeededCandidates.append(c);
+                    break;
+                }
+            }
+        }
+
+        const auto crossUpdates =
+            AmazonFbmOrderFulfillmentMarketplace::collectCrossRegionFbmUpdates(succeededCandidates);
+        if (!crossUpdates.isEmpty()) {
+            QSet<QString> otherContinentsSet;
+            QStringList summaryLines;
+            for (const auto &u : crossUpdates) {
+                const QStringList others =
+                    amzMkt->otherConfiguredContinentNames(settings.data(), u.originRegionKey);
+                for (const QString &n : others)
+                    otherContinentsSet.insert(n);
+                summaryLines << tr("  • %1 → set qty to %2 (ordered in %3)")
+                                    .arg(u.fbmSku)
+                                    .arg(u.newQuantity)
+                                    .arg(AmazonFbmOrderFulfillmentMarketplace::continentLabelForRegion(
+                                        u.originRegionKey));
+            }
+            if (!otherContinentsSet.isEmpty()) {
+                QStringList otherContinents = otherContinentsSet.values();
+                std::sort(otherContinents.begin(), otherContinents.end());
+                const auto answer = QMessageBox::question(
+                    this,
+                    tr("Update FBM inventory in other continents?"),
+                    tr("The ordered Amazon region already decremented its FBM quantity automatically, "
+                       "but other continents (%1) may still show the previous stock:\n\n%2\n\n"
+                       "Do you want to check and update FBM inventory in those other continents now?")
+                        .arg(otherContinents.join(QStringLiteral(", ")),
+                             summaryLines.join(QLatin1Char('\n'))),
+                    QMessageBox::Yes | QMessageBox::No,
+                    QMessageBox::Yes);
+
+                if (answer == QMessageBox::Yes) {
+                    setEnabled(false);
+                    auto *updDlg = new QDialog(this);
+                    updDlg->setAttribute(Qt::WA_DeleteOnClose);
+                    updDlg->setWindowTitle(tr("Updating FBM inventory in other continents…"));
+                    updDlg->resize(600, 380);
+                    auto *uLay = new QVBoxLayout(updDlg);
+                    auto *uStatus = new QLabel(tr("Checking & updating FBM listings…"), updDlg);
+                    uLay->addWidget(uStatus);
+                    auto *uBar = new QProgressBar(updDlg);
+                    uBar->setRange(0, 0);
+                    uLay->addWidget(uBar);
+                    auto *uLog = new QTextEdit(updDlg);
+                    uLog->setReadOnly(true);
+                    uLog->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+                    uLay->addWidget(uLog);
+                    auto *uBtns = new QDialogButtonBox(QDialogButtonBox::Close, updDlg);
+                    QPushButton *uClose = uBtns->button(QDialogButtonBox::Close);
+                    if (uClose) uClose->setEnabled(false);
+                    connect(uBtns, &QDialogButtonBox::rejected, updDlg, &QDialog::close);
+                    uLay->addWidget(uBtns);
+
+                    QPointer<QDialog> uDlgPtr(updDlg);
+                    QPointer<QTextEdit> uLogPtr(uLog);
+                    QPointer<QLabel> uStatusPtr(uStatus);
+                    QPointer<QProgressBar> uBarPtr(uBar);
+                    QPointer<QPushButton> uClosePtr(uClose);
+                    auto appendUpdLog = [uLogPtr](const QString &msg) {
+                        if (!uLogPtr) return;
+                        const QString ts = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
+                        uLogPtr->append(QStringLiteral("[%1] %2").arg(ts, msg));
+                    };
+                    updDlg->show();
+
+                    int updatedCount = 0;
+                    int failedCount = 0;
+                    co_await amzMkt->updateFbmInventoryInOtherContinents(
+                        settings.data(), workDir, crossUpdates,
+                        &updatedCount, &failedCount, appendUpdLog);
+
+                    if (uDlgPtr) {
+                        if (uBarPtr) { uBarPtr->setRange(0, 1); uBarPtr->setValue(1); }
+                        if (uStatusPtr) {
+                            uStatusPtr->setText(tr("Done — %1 marketplace(s) updated, %2 failed.")
+                                                    .arg(updatedCount).arg(failedCount));
+                        }
+                        appendUpdLog(tr("─── Cross-continent FBM sync complete (%1 updated, %2 failed) ───")
+                                         .arg(updatedCount).arg(failedCount));
+                        if (uClosePtr) uClosePtr->setEnabled(true);
+                    }
+                    setEnabled(true);
+                } else {
+                    QMessageBox::information(
+                        this,
+                        tr("How to update FBM inventory later"),
+                        tr("No other-continent inventory was changed.\n\n"
+                           "If you clicked No by accident, you can sync all FBM quantities at any time "
+                           "from the \"Amz FBM offer\" tab using \"Retrieve CJ Stock & Create/Update FBM Offers\":\n"
+                           "it checks live CJ stock AND existing <sku>-FBM offers across all enabled marketplaces, "
+                           "and updates any listing whose Amazon quantity is higher than CJ stock (including setting "
+                           "out-of-stock SKUs down to 0)."));
+                }
+            }
+        }
+    }
     co_return;
+}
+
+QCoro::Task<void> PaneMarketplaces::_onDeleteUnpaidCjOrder(QString amazonOrderId, QString cjOrderId)
+{
+    auto *amzMkt = dynamic_cast<AmazonFbmOrderFulfillmentMarketplace *>(
+        AbstractOrderFulfillmentMarketplace::findById(AmazonFbmOrderFulfillmentMarketplace::ID));
+    if (!amzMkt)
+        co_return;
+
+    const auto ans = QMessageBox::question(
+        this,
+        tr("Delete unpaid CJ order"),
+        tr("Delete unpaid CJ order %1 (if still in Created / Cart status) and unlink it from Amazon order %2 "
+           "so you can recreate it?").arg(cjOrderId, amazonOrderId),
+        QMessageBox::Yes | QMessageBox::No);
+    if (ans != QMessageBox::Yes)
+        co_return;
+
+    auto settings = WorkingDirectoryManager::instance()->settings();
+    const QDir workDir = WorkingDirectoryManager::instance()->workingDir();
+    setEnabled(false);
+    bool ok = false;
+    QString msg;
+    co_await amzMkt->deleteUnpaidCjOrder(settings.data(), workDir, amazonOrderId, cjOrderId, &ok, &msg);
+    setEnabled(true);
+
+    if (!ok) {
+        QMessageBox::warning(this, tr("Cannot delete CJ order"), msg);
+        co_return;
+    }
+
+    // Clear CJ order fields from cached rows for this Amazon order immediately
+    auto rows = m_ordersByMarketplaceId.value(AmazonFbmOrderFulfillmentMarketplace::ID);
+    for (auto &r : rows) {
+        const QString oid = !r.parentOrderSn.isEmpty() ? r.parentOrderSn : r.targetOrderId;
+        if (oid == amazonOrderId) {
+            r.source = tr("None");
+            r.sourceOrderId.clear();
+            r.cjStatus.clear();
+            r.trackingNumber.clear();
+        }
+    }
+    m_ordersByMarketplaceId.insert(AmazonFbmOrderFulfillmentMarketplace::ID, rows);
+    _onSelectedOrderMarketplaceChanged();
+
+    QMessageBox::information(this, tr("CJ order unlinked"),
+        msg + tr("\n\nYou can now select the order and click \"Ship orders by CJ\" to recreate it."));
 }

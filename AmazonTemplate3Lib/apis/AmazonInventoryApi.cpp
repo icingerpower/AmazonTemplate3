@@ -1628,3 +1628,604 @@ QCoro::Task<QJsonObject> AmazonInventoryApi::getFulfillmentOrder(const QString &
 
     co_return {};
 }
+
+// ---------------------------------------------------------------------------
+// Amazon FBM (MFN) Orders API v0 + RDT PII + Confirm Shipment
+// ---------------------------------------------------------------------------
+
+void AmazonInventoryApi::mapCarrierForAmazon(const QString &rawCarrier,
+                                             QString *carrierCodeOut,
+                                             QString *carrierNameOut)
+{
+    const QString trimmed = rawCarrier.trimmed();
+    const QString low = trimmed.toLower();
+
+    struct CarrierRule {
+        const char *needle;
+        const char *code;
+    };
+    static const CarrierRule kRules[] = {
+        {"usps",        "USPS"},
+        {"ups",         "UPS"},
+        {"fedex",       "FedEx"},
+        {"dhl express", "DHL"},
+        {"dhl",         "DHL"},
+        {"dpd",         "DPD"},
+        {"colissimo",   "Colissimo"},
+        {"chronopost",  "Chronopost"},
+        {"la poste",    "La Poste"},
+        {"royal mail",  "Royal Mail"},
+        {"evri",        "Evri"},
+        {"hermes",      "Hermes"},
+        {"gls",         "GLS"},
+        {"canada post", "Canada Post"},
+        {"japan post",  "Japan Post"},
+        {"australia post", "Australia Post"},
+        {"yunexpress",  "YunExpress"},
+        {"yun express", "YunExpress"},
+        {"yanwen",      "Yanwen"},
+        {"4px",         "4PX"},
+        {"cainiao",     "Cainiao"},
+        {"sf express",  "SF Express"},
+        {"china post",  "China Post"},
+        {"ems",         "EMS"},
+        {"ontrac",      "OnTrac"},
+        {"lasership",   "LaserShip"},
+        {"uniuni",      "UniUni"},
+        {"gofo",        "GOFO"},
+        {"speedx",      "SpeedX"},
+        {"aramex",      "Aramex"},
+        {"correos",     "Correos"},
+        {"poste italiane", "Poste Italiane"},
+        {"postnl",      "PostNL"},
+        {"bpost",       "BPost"},
+        {"postnord",    "PostNord"},
+        {"inpost",      "InPost"},
+    };
+
+    for (const auto &rule : kRules) {
+        if (low.contains(QLatin1String(rule.needle))) {
+            if (carrierCodeOut) *carrierCodeOut = QString::fromLatin1(rule.code);
+            if (carrierNameOut) carrierNameOut->clear();
+            return;
+        }
+    }
+
+    if (carrierCodeOut) *carrierCodeOut = QStringLiteral("Other");
+    if (carrierNameOut) *carrierNameOut = trimmed.isEmpty() ? QStringLiteral("CJ Logistics") : trimmed;
+}
+
+QJsonObject AmazonInventoryApi::buildConfirmShipmentPayload(
+    const QString &marketplaceId,
+    const QString &packageReferenceId,
+    const QString &carrierCode,
+    const QString &carrierName,
+    const QString &shippingMethod,
+    const QString &trackingNumber,
+    const QDateTime &shipDateUtc,
+    const QList<ShipmentConfirmItem> &items)
+{
+    QJsonArray itemArr;
+    for (const ShipmentConfirmItem &it : items) {
+        if (it.orderItemId.trimmed().isEmpty() || it.quantity <= 0)
+            continue;
+        itemArr.append(QJsonObject{
+            {QStringLiteral("orderItemId"), it.orderItemId.trimmed()},
+            {QStringLiteral("quantity"), it.quantity},
+        });
+    }
+
+    const QString effectiveCode = carrierCode.trimmed().isEmpty()
+        ? QStringLiteral("Other")
+        : carrierCode.trimmed();
+    QJsonObject pkg;
+    pkg.insert(QStringLiteral("packageReferenceId"),
+               packageReferenceId.trimmed().isEmpty() ? QStringLiteral("1") : packageReferenceId.trimmed());
+    pkg.insert(QStringLiteral("carrierCode"), effectiveCode);
+    if (effectiveCode.compare(QLatin1String("Other"), Qt::CaseInsensitive) == 0) {
+        pkg.insert(QStringLiteral("carrierName"),
+                   carrierName.trimmed().isEmpty() ? QStringLiteral("CJ Logistics") : carrierName.trimmed());
+    }
+    if (!shippingMethod.trimmed().isEmpty())
+        pkg.insert(QStringLiteral("shippingMethod"), shippingMethod.trimmed());
+    pkg.insert(QStringLiteral("trackingNumber"), trackingNumber.trimmed());
+    const QDateTime dt = shipDateUtc.isValid() ? shipDateUtc.toUTC() : QDateTime::currentDateTimeUtc();
+    pkg.insert(QStringLiteral("shipDate"), dt.toString(Qt::ISODate));
+    pkg.insert(QStringLiteral("orderItems"), itemArr);
+
+    return QJsonObject{
+        {QStringLiteral("marketplaceId"), marketplaceId.trimmed()},
+        {QStringLiteral("packageDetail"), pkg},
+    };
+}
+
+QCoro::Task<void> AmazonInventoryApi::fetchUnshippedFbmOrders(
+    QStringList marketplaceIds,
+    QDateTime createdAfterUtc,
+    QList<FbmOrder> *out,
+    std::function<void(const QString &)> onProgress)
+{
+    if (out) out->clear();
+    m_lastError.clear();
+    if (!out || marketplaceIds.isEmpty())
+        co_return;
+
+    QString token;
+    co_await _getAccessToken(&token);
+    if (token.isEmpty()) {
+        if (m_lastError.isEmpty())
+            m_lastError = QStringLiteral("No LWA access token available");
+        co_return;
+    }
+
+    const QString host = endpointForMarketplace(m_marketplaceId);
+    const QDateTime since = createdAfterUtc.isValid()
+        ? createdAfterUtc.toUTC()
+        : QDateTime::currentDateTimeUtc().addDays(-30);
+
+    // 1. Paginate GET /orders/v0/orders with FulfillmentChannels=MFN
+    QList<FbmOrder> rawOrders;
+    QString nextToken;
+    for (int page = 0; page < 20; ++page) {
+        if (readCancelled())
+            co_return;
+
+        QUrl url(QStringLiteral("https://%1/orders/v0/orders").arg(host));
+        QUrlQuery q;
+        if (nextToken.isEmpty()) {
+            q.addQueryItem(QStringLiteral("MarketplaceIds"), marketplaceIds.join(QLatin1Char(',')));
+            q.addQueryItem(QStringLiteral("FulfillmentChannels"), QStringLiteral("MFN"));
+            q.addQueryItem(QStringLiteral("OrderStatuses"), QStringLiteral("Unshipped,PartiallyShipped"));
+            q.addQueryItem(QStringLiteral("CreatedAfter"), since.toString(Qt::ISODate));
+        } else {
+            q.addQueryItem(QStringLiteral("NextToken"), nextToken);
+        }
+        url.setQuery(q);
+
+        QJsonObject payload;
+        bool pageOk = false;
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            QNetworkRequest req(url);
+            req.setRawHeader("x-amz-access-token", token.toUtf8());
+            req.setRawHeader("Accept", "application/json");
+
+            QNetworkReply *reply = _nam()->get(req);
+            co_await qCoro(reply).waitForFinished();
+
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QByteArray data = reply->readAll();
+            reply->deleteLater();
+
+            if (status == 429) {
+                const int delayMs = 2000 << attempt;
+                if (attempt < 4) {
+                    QTimer timer;
+                    timer.setSingleShot(true);
+                    timer.start(delayMs);
+                    co_await qCoro(&timer).waitForTimeout();
+                    continue;
+                }
+                m_lastError = QStringLiteral("Amazon getOrders throttled (429)");
+                co_return;
+            }
+
+            if (status != 200) {
+                m_lastError = QStringLiteral("Amazon getOrders HTTP %1 — %2")
+                                  .arg(status)
+                                  .arg(QString::fromUtf8(data.left(600)));
+                co_return;
+            }
+
+            payload = QJsonDocument::fromJson(data).object().value(QStringLiteral("payload")).toObject();
+            pageOk = true;
+            break;
+        }
+        if (!pageOk)
+            co_return;
+
+        const QJsonArray ordersArr = payload.value(QStringLiteral("Orders")).toArray();
+        for (const QJsonValue &ov : ordersArr) {
+            const QJsonObject oo = ov.toObject();
+            const QString orderId = oo.value(QStringLiteral("AmazonOrderId")).toString().trimmed();
+            if (orderId.isEmpty())
+                continue;
+            FbmOrder ord;
+            ord.amazonOrderId   = orderId;
+            ord.marketplaceId   = oo.value(QStringLiteral("MarketplaceId")).toString().trimmed();
+            ord.orderStatus     = oo.value(QStringLiteral("OrderStatus")).toString().trimmed();
+            ord.purchaseDateUtc = QDateTime::fromString(
+                oo.value(QStringLiteral("PurchaseDate")).toString().trimmed(), Qt::ISODate).toUTC();
+            ord.buyerEmail      = oo.value(QStringLiteral("BuyerInfo")).toObject()
+                                    .value(QStringLiteral("BuyerEmail")).toString().trimmed();
+            rawOrders.append(std::move(ord));
+        }
+
+        nextToken = payload.value(QStringLiteral("NextToken")).toString().trimmed();
+        if (nextToken.isEmpty() || ordersArr.isEmpty())
+            break;
+    }
+
+    // 2. For each MFN order, fetch line items via GET /orders/v0/orders/{orderId}/orderItems
+    for (int i = 0; i < rawOrders.size(); ++i) {
+        if (readCancelled())
+            co_return;
+
+        FbmOrder &ord = rawOrders[i];
+        if (onProgress) {
+            onProgress(QStringLiteral("  Fetching items for Amazon order %1 (%2/%3)…")
+                           .arg(ord.amazonOrderId).arg(i + 1).arg(rawOrders.size()));
+        }
+
+        QString itemNextToken;
+        for (int ipage = 0; ipage < 10; ++ipage) {
+            QUrl url(QStringLiteral("https://%1/orders/v0/orders/%2/orderItems")
+                         .arg(host, QString::fromUtf8(QUrl::toPercentEncoding(ord.amazonOrderId))));
+            if (!itemNextToken.isEmpty()) {
+                QUrlQuery q;
+                q.addQueryItem(QStringLiteral("NextToken"), itemNextToken);
+                url.setQuery(q);
+            }
+
+            QJsonObject itemPayload;
+            bool ok = false;
+            for (int attempt = 0; attempt < 5; ++attempt) {
+                QNetworkRequest req(url);
+                req.setRawHeader("x-amz-access-token", token.toUtf8());
+                req.setRawHeader("Accept", "application/json");
+
+                QNetworkReply *reply = _nam()->get(req);
+                co_await qCoro(reply).waitForFinished();
+
+                const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                const QByteArray data = reply->readAll();
+                reply->deleteLater();
+
+                if (status == 429) {
+                    const int delayMs = 2000 << attempt;
+                    if (attempt < 4) {
+                        QTimer timer;
+                        timer.setSingleShot(true);
+                        timer.start(delayMs);
+                        co_await qCoro(&timer).waitForTimeout();
+                        continue;
+                    }
+                    m_lastError = QStringLiteral("Amazon getOrderItems throttled (429) for %1")
+                                      .arg(ord.amazonOrderId);
+                    break;
+                }
+
+                if (status != 200) {
+                    m_lastError = QStringLiteral("Amazon getOrderItems HTTP %1 for %2 — %3")
+                                      .arg(status)
+                                      .arg(ord.amazonOrderId, QString::fromUtf8(data.left(400)));
+                    break;
+                }
+
+                itemPayload = QJsonDocument::fromJson(data).object()
+                                  .value(QStringLiteral("payload")).toObject();
+                ok = true;
+                break;
+            }
+            if (!ok)
+                break;
+
+            const QJsonArray itemsArr = itemPayload.value(QStringLiteral("OrderItems")).toArray();
+            for (const QJsonValue &iv : itemsArr) {
+                const QJsonObject io = iv.toObject();
+                FbmOrderItem it;
+                it.orderItemId     = io.value(QStringLiteral("OrderItemId")).toString().trimmed();
+                it.sellerSku       = io.value(QStringLiteral("SellerSKU")).toString().trimmed();
+                it.asin            = io.value(QStringLiteral("ASIN")).toString().trimmed();
+                it.title           = io.value(QStringLiteral("Title")).toString().trimmed();
+                it.quantityOrdered = io.value(QStringLiteral("QuantityOrdered")).toInt(0);
+                it.quantityShipped = io.value(QStringLiteral("QuantityShipped")).toInt(0);
+                it.iossNumber      = io.value(QStringLiteral("IossNumber")).toString().trimmed();
+                if (!it.orderItemId.isEmpty() && it.quantityOrdered > it.quantityShipped)
+                    ord.items.append(std::move(it));
+            }
+
+            itemNextToken = itemPayload.value(QStringLiteral("NextToken")).toString().trimmed();
+            if (itemNextToken.isEmpty() || itemsArr.isEmpty())
+                break;
+        }
+    }
+
+    *out = std::move(rawOrders);
+}
+
+QCoro::Task<void> AmazonInventoryApi::fetchRestrictedDataToken(QJsonArray restrictedResources,
+                                                               QString *rdtOut)
+{
+    if (rdtOut) rdtOut->clear();
+    m_lastError.clear();
+    if (!rdtOut || restrictedResources.isEmpty())
+        co_return;
+
+    QString token;
+    co_await _getAccessToken(&token);
+    if (token.isEmpty()) {
+        if (m_lastError.isEmpty())
+            m_lastError = QStringLiteral("No LWA access token available");
+        co_return;
+    }
+
+    const QString host = endpointForMarketplace(m_marketplaceId);
+    QUrl url(QStringLiteral("https://%1/tokens/2021-03-01/restrictedDataToken").arg(host));
+    const QJsonObject bodyObj{
+        {QStringLiteral("restrictedResources"), restrictedResources},
+    };
+    const QByteArray body = QJsonDocument(bodyObj).toJson(QJsonDocument::Compact);
+
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        QNetworkRequest req(url);
+        req.setRawHeader("x-amz-access-token", token.toUtf8());
+        req.setRawHeader("Accept", "application/json");
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+
+        QNetworkReply *reply = _nam()->post(req, body);
+        co_await qCoro(reply).waitForFinished();
+
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray data = reply->readAll();
+        reply->deleteLater();
+
+        if (status == 429) {
+            const int delayMs = 2000 << attempt;
+            if (attempt < 4) {
+                QTimer timer;
+                timer.setSingleShot(true);
+                timer.start(delayMs);
+                co_await qCoro(&timer).waitForTimeout();
+                continue;
+            }
+            m_lastError = QStringLiteral("Amazon RDT throttled (429)");
+            co_return;
+        }
+
+        if (status != 200) {
+            m_lastError = QStringLiteral("Amazon RDT HTTP %1 — %2")
+                              .arg(status)
+                              .arg(QString::fromUtf8(data.left(500)));
+            co_return;
+        }
+
+        const QJsonObject obj = QJsonDocument::fromJson(data).object();
+        *rdtOut = obj.value(QStringLiteral("restrictedDataToken")).toString().trimmed();
+        if (rdtOut->isEmpty())
+            m_lastError = QStringLiteral("Amazon RDT response did not contain restrictedDataToken.");
+        co_return;
+    }
+}
+
+QCoro::Task<void> AmazonInventoryApi::fetchFbmOrderAddress(QString amazonOrderId,
+                                                           FbmOrderAddress *addressOut,
+                                                           QString *buyerEmailOut)
+{
+    if (addressOut) *addressOut = FbmOrderAddress{};
+    if (buyerEmailOut) buyerEmailOut->clear();
+    m_lastError.clear();
+
+    const QString oid = amazonOrderId.trimmed();
+    if (oid.isEmpty() || !addressOut)
+        co_return;
+
+    const QString host = endpointForMarketplace(m_marketplaceId);
+    const QString addrPath = QStringLiteral("/orders/v0/orders/%1/address").arg(oid);
+    const QString buyerPath = QStringLiteral("/orders/v0/orders/%1/buyerInfo").arg(oid);
+
+    // 1. Obtain RDT for address (+ buyerInfo when caller wants email)
+    QString rdt;
+    QString rdtError;
+    if (buyerEmailOut) {
+        QJsonArray resources{
+            QJsonObject{{QStringLiteral("method"), QStringLiteral("GET")}, {QStringLiteral("path"), addrPath}},
+            QJsonObject{{QStringLiteral("method"), QStringLiteral("GET")}, {QStringLiteral("path"), buyerPath}},
+        };
+        co_await fetchRestrictedDataToken(resources, &rdt);
+        if (rdt.isEmpty())
+            rdtError = m_lastError;
+    }
+    if (rdt.isEmpty()) {
+        QJsonArray addrOnly{
+            QJsonObject{{QStringLiteral("method"), QStringLiteral("GET")}, {QStringLiteral("path"), addrPath}},
+        };
+        co_await fetchRestrictedDataToken(addrOnly, &rdt);
+        if (rdt.isEmpty())
+            rdtError = m_lastError;
+    }
+
+    QString authToken = rdt;
+    if (authToken.isEmpty()) {
+        // Fallback to standard LWA token (Amazon may still return city/postal/country
+        // or 403 if Direct-to-Consumer Shipping PII role is missing).
+        co_await _getAccessToken(&authToken);
+        if (authToken.isEmpty()) {
+            if (m_lastError.isEmpty())
+                m_lastError = !rdtError.isEmpty() ? rdtError : QStringLiteral("No LWA access token available");
+            co_return;
+        }
+    }
+
+    // 2. GET /orders/v0/orders/{orderId}/address
+    m_lastError.clear();
+    QUrl addrUrl(QStringLiteral("https://%1%2").arg(host, addrPath));
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        QNetworkRequest req(addrUrl);
+        req.setRawHeader("x-amz-access-token", authToken.toUtf8());
+        req.setRawHeader("Accept", "application/json");
+
+        QNetworkReply *reply = _nam()->get(req);
+        co_await qCoro(reply).waitForFinished();
+
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray data = reply->readAll();
+        reply->deleteLater();
+
+        if (status == 429) {
+            const int delayMs = 2000 << attempt;
+            if (attempt < 4) {
+                QTimer timer;
+                timer.setSingleShot(true);
+                timer.start(delayMs);
+                co_await qCoro(&timer).waitForTimeout();
+                continue;
+            }
+            m_lastError = QStringLiteral("Amazon getOrderAddress throttled (429)");
+            co_return;
+        }
+
+        if (status != 200) {
+            m_lastError = QStringLiteral("Amazon getOrderAddress HTTP %1 — %2")
+                              .arg(status)
+                              .arg(QString::fromUtf8(data.left(500)));
+            if (!rdtError.isEmpty())
+                m_lastError += QStringLiteral(" (RDT error: %1)").arg(rdtError);
+            co_return;
+        }
+
+        const QJsonObject addr = QJsonDocument::fromJson(data).object()
+                                     .value(QStringLiteral("payload")).toObject()
+                                     .value(QStringLiteral("ShippingAddress")).toObject();
+        addressOut->name          = addr.value(QStringLiteral("Name")).toString().trimmed();
+        addressOut->addressLine1  = addr.value(QStringLiteral("AddressLine1")).toString().trimmed();
+        QString line2             = addr.value(QStringLiteral("AddressLine2")).toString().trimmed();
+        const QString line3       = addr.value(QStringLiteral("AddressLine3")).toString().trimmed();
+        if (!line3.isEmpty())
+            line2 = line2.isEmpty() ? line3 : (line2 + QStringLiteral(", ") + line3);
+        addressOut->addressLine2  = line2;
+        addressOut->city          = addr.value(QStringLiteral("City")).toString().trimmed();
+        addressOut->stateOrRegion = addr.value(QStringLiteral("StateOrRegion")).toString().trimmed();
+        addressOut->postalCode    = addr.value(QStringLiteral("PostalCode")).toString().trimmed();
+        addressOut->countryCode   = addr.value(QStringLiteral("CountryCode")).toString().trimmed();
+        addressOut->phone         = addr.value(QStringLiteral("Phone")).toString().trimmed();
+
+        if (addressOut->name.isEmpty() || addressOut->addressLine1.isEmpty()) {
+            m_lastError = QStringLiteral(
+                "Amazon redacted recipient Name/AddressLine1 for order %1. "
+                "Your SP-API app needs the 'Direct-to-Consumer Shipping' (PII) role and a fresh RDT/refresh token.%2")
+                              .arg(oid, rdtError.isEmpty() ? QString()
+                                                           : QStringLiteral(" [RDT: %1]").arg(rdtError));
+            co_return;
+        }
+        break;
+    }
+
+    // 3. Best-effort phone fallback via Orders API v2026-01-01 (when v0 omitted Phone)
+    if (addressOut->phone.isEmpty()) {
+        QString lwaToken;
+        co_await _getAccessToken(&lwaToken);
+        if (!lwaToken.isEmpty()) {
+            QUrl v26Url(QStringLiteral("https://%1/orders/2026-01-01/orders/%2?includedData=RECIPIENT")
+                            .arg(host, QString::fromUtf8(QUrl::toPercentEncoding(oid))));
+            QNetworkRequest req(v26Url);
+            req.setRawHeader("x-amz-access-token", lwaToken.toUtf8());
+            req.setRawHeader("Accept", "application/json");
+            QNetworkReply *reply = _nam()->get(req);
+            co_await qCoro(reply).waitForFinished();
+            const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QByteArray data = reply->readAll();
+            reply->deleteLater();
+            if (status == 200) {
+                const QJsonObject delivery = QJsonDocument::fromJson(data).object()
+                                                 .value(QStringLiteral("order")).toObject()
+                                                 .value(QStringLiteral("recipient")).toObject()
+                                                 .value(QStringLiteral("deliveryAddress")).toObject();
+                const QString v26Phone = delivery.value(QStringLiteral("phone")).toString().trimmed();
+                if (!v26Phone.isEmpty())
+                    addressOut->phone = v26Phone;
+            }
+        }
+    }
+
+    // 4. Best-effort buyer email (non-fatal)
+    if (buyerEmailOut && !rdt.isEmpty()) {
+        QUrl buyerUrl(QStringLiteral("https://%1%2").arg(host, buyerPath));
+        QNetworkRequest req(buyerUrl);
+        req.setRawHeader("x-amz-access-token", rdt.toUtf8());
+        req.setRawHeader("Accept", "application/json");
+        QNetworkReply *reply = _nam()->get(req);
+        co_await qCoro(reply).waitForFinished();
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray data = reply->readAll();
+        reply->deleteLater();
+        if (status == 200) {
+            const QJsonObject payload = QJsonDocument::fromJson(data).object()
+                                            .value(QStringLiteral("payload")).toObject();
+            *buyerEmailOut = payload.value(QStringLiteral("BuyerEmail")).toString().trimmed();
+        }
+    }
+}
+
+QCoro::Task<void> AmazonInventoryApi::confirmFbmShipment(
+    QString amazonOrderId,
+    QString marketplaceId,
+    QString packageReferenceId,
+    QString carrierCode,
+    QString carrierName,
+    QString shippingMethod,
+    QString trackingNumber,
+    QDateTime shipDateUtc,
+    QList<ShipmentConfirmItem> items,
+    bool *okOut)
+{
+    if (okOut) *okOut = false;
+    m_lastError.clear();
+
+    const QString oid = amazonOrderId.trimmed();
+    if (oid.isEmpty() || marketplaceId.trimmed().isEmpty() || trackingNumber.trimmed().isEmpty() || items.isEmpty()) {
+        m_lastError = QStringLiteral("Missing required parameters for Amazon confirmShipment.");
+        co_return;
+    }
+
+    QString token;
+    co_await _getAccessToken(&token);
+    if (token.isEmpty()) {
+        if (m_lastError.isEmpty())
+            m_lastError = QStringLiteral("No LWA access token available");
+        co_return;
+    }
+
+    const QString host = endpointForMarketplace(marketplaceId);
+    QUrl url(QStringLiteral("https://%1/orders/v0/orders/%2/shipmentConfirmation")
+                 .arg(host, QString::fromUtf8(QUrl::toPercentEncoding(oid))));
+    const QJsonObject payload = buildConfirmShipmentPayload(
+        marketplaceId, packageReferenceId, carrierCode, carrierName,
+        shippingMethod, trackingNumber, shipDateUtc, items);
+    const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        QNetworkRequest req(url);
+        req.setRawHeader("x-amz-access-token", token.toUtf8());
+        req.setRawHeader("Accept", "application/json");
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+
+        QNetworkReply *reply = _nam()->post(req, body);
+        co_await qCoro(reply).waitForFinished();
+
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray data = reply->readAll();
+        reply->deleteLater();
+
+        if (status == 429) {
+            const int delayMs = 2000 << attempt;
+            if (attempt < 4) {
+                QTimer timer;
+                timer.setSingleShot(true);
+                timer.start(delayMs);
+                co_await qCoro(&timer).waitForTimeout();
+                continue;
+            }
+            m_lastError = QStringLiteral("Amazon confirmShipment throttled (429) for %1").arg(oid);
+            co_return;
+        }
+
+        if (status != 204 && status != 200) {
+            m_lastError = QStringLiteral("Amazon confirmShipment HTTP %1 for %2 — %3")
+                              .arg(status).arg(oid, QString::fromUtf8(data.left(600)));
+            co_return;
+        }
+
+        if (okOut) *okOut = true;
+        co_return;
+    }
+}

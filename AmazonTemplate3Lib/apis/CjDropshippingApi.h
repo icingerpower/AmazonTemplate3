@@ -109,6 +109,39 @@ public:
         QString currency = QStringLiteral("USD");
     };
 
+    struct FreightOption {
+        QString logisticName;
+        QString logisticAging;
+        double  logisticPriceUsd = 0.0;
+    };
+
+    struct CustomerOrderProduct {
+        QString vid;
+        int     quantity = 0;
+        QString storeLineItemId;
+    };
+
+    struct CustomerOrderResult {
+        bool        success = false;
+        QString     cjOrderId;        // e.g. SD...
+        QString     orderNumber;      // caller order number (e.g. Amazon Order ID)
+        double      productAmountUsd = 0.0;
+        double      postageUsd = 0.0;
+        QString     message;
+        QJsonObject rawResponse;
+    };
+
+    struct CustomerOrderDetail {
+        QString     cjOrderId;
+        QString     orderNumber;
+        QString     orderStatus;      // CREATED, UNPAID, PAID, UNSHIPPED, SHIPPED, DELIVERED, ...
+        QString     trackNumber;
+        QString     logisticName;
+        QString     fromCountryCode;
+        QString     storageId;
+        QJsonObject raw;
+    };
+
     explicit CjDropshippingApi(QString apiKey, QObject *parent = nullptr);
 
     void setCacheDir(const QDir &cacheDir) { m_cacheDir = cacheDir; }
@@ -159,6 +192,75 @@ public:
     // Retrieves the complete detail and ALL line items for a single CJ order (e.g. SY...).
     QCoro::Task<void> fetchPrivateInventoryOrderDetail(QString orderCode,
                                                        PrivateOrder *out);
+
+    // ── Outbound customer fulfillment (createOrderV2 + cart + tracking) ──
+    // POST /api2.0/v1/logistic/freightCalculate
+    QCoro::Task<void> calculateFreight(QString startCountryCode,
+                                       QString endCountryCode,
+                                       QList<CustomerOrderProduct> products,
+                                       QList<FreightOption> *out);
+
+    // POST /api2.0/v1/shopping/order/createOrderV2
+    // Hard guard: ALWAYS forces payType=3 (unpaid). Never triggers wallet payment.
+    QCoro::Task<void> createUnpaidOrderV2(QJsonObject payloadBody,
+                                          CustomerOrderResult *out);
+
+    // POST /api2.0/v1/shopping/order/addCart
+    QCoro::Task<void> addOrdersToCart(QStringList cjOrderIds, QJsonObject *respOut = nullptr);
+
+    // POST /api2.0/v1/shopping/order/addCartConfirm -> shipmentsId
+    QCoro::Task<void> confirmCartOrders(QStringList cjOrderIds, QString *shipmentsIdOut);
+
+    // POST /api2.0/v1/shopping/order/saveGenerateParentOrder -> parentOrderId
+    QCoro::Task<void> generateParentOrder(QString shipmentsId, QString *parentOrderIdOut);
+
+    // GET /api2.0/v1/shopping/order/getOrderDetail?orderId=...
+    QCoro::Task<void> fetchOrderDetail(QString cjOrderId, CustomerOrderDetail *out);
+
+    // GET /api2.0/v1/shopping/order/list (optional orderNumber filter; returns matching/recent orders)
+    QCoro::Task<void> fetchOrderList(QString orderNumberFilter,
+                                     int pageNum,
+                                     int pageSize,
+                                     QList<CustomerOrderDetail> *out);
+
+    // DELETE /api2.0/v1/shopping/order/deleteOrder?orderId=...
+    // Only works on CREATED or IN_CART CJ orders.
+    QCoro::Task<void> deleteOrder(QString cjOrderId, bool *okOut);
+
+    // True for terminal cancelled/deleted CJ order statuses (CANCELLED, TRASH, DELETED, CLOSED).
+    static bool isCancelledStatus(const QString &orderStatus);
+
+    // Pure helpers (mirrored from WebsiteEcom/orders/cj_order_push.py)
+    static QString normalizeWarehouseCountry(const QString &raw,
+                                             const QString &fallback = QStringLiteral("CN"));
+    static bool    isEuMemberState(const QString &iso2);
+    static void    parseAgingDays(const QString &aging, int *minDaysOut, int *maxDaysOut);
+    static QList<FreightOption> sortFreightOptions(const QList<FreightOption> &options,
+                                                   const QString &preferredName = {},
+                                                   int maxShippingDays = 15);
+    static QString pickLogisticName(const QList<FreightOption> &options,
+                                    const QString &preferredName = {},
+                                    double *priceOut = nullptr,
+                                    int maxShippingDays = 15,
+                                    QString *agingOut = nullptr);
+    static QJsonObject buildCustomerOrderV2Payload(
+        const QString &orderNumber,
+        const QString &customerName,
+        const QString &addressLine1,
+        const QString &addressLine2,
+        const QString &city,
+        const QString &province,
+        const QString &postalCode,
+        const QString &countryCode,
+        const QString &phone,
+        const QString &email,
+        const QList<CustomerOrderProduct> &products,
+        const QString &logisticName,
+        const QString &storageId,
+        const QString &fromCountryCode,
+        const QString &remark = {},
+        int iossType = 0,
+        const QString &iossNumber = {});
 
     // Pure CSV export of planned CJ pre-inventory order items.
     static QString exportOrderCsv(const QList<PreOrderItem> &items);

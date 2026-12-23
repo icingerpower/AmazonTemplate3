@@ -8,9 +8,12 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QUrl>
 #include <QUrlQuery>
+
+#include <algorithm>
 
 #include <QCoro/QCoroNetworkReply>
 
@@ -180,6 +183,8 @@ QCoro::Task<void> CjDropshippingApi::_sendJson(QString method,
     QNetworkReply *reply = nullptr;
     if (method == QLatin1String("GET")) {
         reply = _nam()->get(req);
+    } else if (method == QLatin1String("DELETE")) {
+        reply = _nam()->deleteResource(req);
     } else {
         const QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
         reply = _nam()->post(req, payload);
@@ -975,4 +980,510 @@ QString CjDropshippingApi::exportAccountingInventoryTsv(const QList<AccountingIn
         }.join(QLatin1Char('\t'));
     }
     return lines.join(QLatin1Char('\n'));
+}
+
+// ---------------------------------------------------------------------------
+// Outbound customer fulfillment (createOrderV2 + cart + tracking)
+// ---------------------------------------------------------------------------
+
+QString CjDropshippingApi::normalizeWarehouseCountry(const QString &raw,
+                                                     const QString &fallback)
+{
+    const QString cleaned = raw.trimmed();
+    if (cleaned.isEmpty())
+        return fallback;
+    static const QHash<QString, QString> kMap = {
+        {QStringLiteral("china"), QStringLiteral("CN")},
+        {QStringLiteral("cn"), QStringLiteral("CN")},
+        {QStringLiteral("united states"), QStringLiteral("US")},
+        {QStringLiteral("usa"), QStringLiteral("US")},
+        {QStringLiteral("us"), QStringLiteral("US")},
+        {QStringLiteral("germany"), QStringLiteral("DE")},
+        {QStringLiteral("de"), QStringLiteral("DE")},
+        {QStringLiteral("france"), QStringLiteral("FR")},
+        {QStringLiteral("fr"), QStringLiteral("FR")},
+        {QStringLiteral("united kingdom"), QStringLiteral("GB")},
+        {QStringLiteral("uk"), QStringLiteral("GB")},
+        {QStringLiteral("gb"), QStringLiteral("GB")},
+        {QStringLiteral("poland"), QStringLiteral("PL")},
+        {QStringLiteral("pl"), QStringLiteral("PL")},
+        {QStringLiteral("italy"), QStringLiteral("IT")},
+        {QStringLiteral("it"), QStringLiteral("IT")},
+        {QStringLiteral("spain"), QStringLiteral("ES")},
+        {QStringLiteral("es"), QStringLiteral("ES")},
+        {QStringLiteral("australia"), QStringLiteral("AU")},
+        {QStringLiteral("au"), QStringLiteral("AU")},
+        {QStringLiteral("canada"), QStringLiteral("CA")},
+        {QStringLiteral("ca"), QStringLiteral("CA")},
+        {QStringLiteral("thailand"), QStringLiteral("TH")},
+        {QStringLiteral("th"), QStringLiteral("TH")},
+        {QStringLiteral("indonesia"), QStringLiteral("ID")},
+        {QStringLiteral("id"), QStringLiteral("ID")},
+        {QStringLiteral("japan"), QStringLiteral("JP")},
+        {QStringLiteral("jp"), QStringLiteral("JP")},
+    };
+    const QString low = cleaned.toLower();
+    if (kMap.contains(low))
+        return kMap.value(low);
+    if (cleaned.size() == 2 && cleaned.at(0).isLetter() && cleaned.at(1).isLetter())
+        return cleaned.toUpper();
+    return fallback;
+}
+
+bool CjDropshippingApi::isEuMemberState(const QString &iso2)
+{
+    static const QSet<QString> kEu27 = {
+        QStringLiteral("AT"), QStringLiteral("BE"), QStringLiteral("BG"),
+        QStringLiteral("HR"), QStringLiteral("CY"), QStringLiteral("CZ"),
+        QStringLiteral("DK"), QStringLiteral("EE"), QStringLiteral("FI"),
+        QStringLiteral("FR"), QStringLiteral("DE"), QStringLiteral("GR"),
+        QStringLiteral("HU"), QStringLiteral("IE"), QStringLiteral("IT"),
+        QStringLiteral("LV"), QStringLiteral("LT"), QStringLiteral("LU"),
+        QStringLiteral("MT"), QStringLiteral("NL"), QStringLiteral("PL"),
+        QStringLiteral("PT"), QStringLiteral("RO"), QStringLiteral("SK"),
+        QStringLiteral("SI"), QStringLiteral("ES"), QStringLiteral("SE"),
+    };
+    return kEu27.contains(iso2.trimmed().toUpper());
+}
+
+void CjDropshippingApi::parseAgingDays(const QString &aging, int *minDaysOut, int *maxDaysOut)
+{
+    if (minDaysOut) *minDaysOut = 0;
+    if (maxDaysOut) *maxDaysOut = 0;
+    static const QRegularExpression kNumRe(QStringLiteral("(\\d+)"));
+    QList<int> nums;
+    auto it = kNumRe.globalMatch(aging);
+    while (it.hasNext()) {
+        const auto m = it.next();
+        bool ok = false;
+        const int v = m.captured(1).toInt(&ok);
+        if (ok && v > 0)
+            nums.append(v);
+    }
+    if (nums.isEmpty())
+        return;
+    const int minD = nums.first();
+    const int maxD = nums.size() >= 2 ? qMax(minD, nums.at(1)) : minD;
+    if (minDaysOut) *minDaysOut = minD;
+    if (maxDaysOut) *maxDaysOut = maxD;
+}
+
+QList<CjDropshippingApi::FreightOption> CjDropshippingApi::sortFreightOptions(
+    const QList<FreightOption> &options,
+    const QString &preferredName,
+    int maxShippingDays)
+{
+    QList<FreightOption> valid;
+    for (const FreightOption &opt : options) {
+        if (!opt.logisticName.trimmed().isEmpty())
+            valid.append(opt);
+    }
+    const QString pref = preferredName.trimmed();
+    const int limit = maxShippingDays > 0 ? maxShippingDays : 0;
+
+    auto speedBucket = [limit](int maxDays) -> int {
+        if (limit > 0) {
+            if (maxDays > 0 && maxDays <= limit)
+                return 0; // meets target speed (e.g. <= 15 days)
+            if (maxDays > 0 && maxDays <= limit + 5)
+                return 1; // close to target (e.g. 16-20 days)
+            if (maxDays > 0 && maxDays <= 25)
+                return 2; // acceptable air (<= 25 days)
+            if (maxDays > 0)
+                return 3; // slow line (e.g. 30-50 days)
+            return 4;     // unknown transit time
+        }
+        return 0;
+    };
+
+    std::stable_sort(valid.begin(), valid.end(),
+                     [&](const FreightOption &a, const FreightOption &b) {
+        if (!pref.isEmpty()) {
+            const bool aPref = a.logisticName.trimmed().compare(pref, Qt::CaseInsensitive) == 0;
+            const bool bPref = b.logisticName.trimmed().compare(pref, Qt::CaseInsensitive) == 0;
+            if (aPref != bPref)
+                return aPref;
+        }
+        int aMin = 0, aMax = 0, bMin = 0, bMax = 0;
+        parseAgingDays(a.logisticAging, &aMin, &aMax);
+        parseAgingDays(b.logisticAging, &bMin, &bMax);
+        const int aBucket = speedBucket(aMax);
+        const int bBucket = speedBucket(bMax);
+        if (aBucket != bBucket)
+            return aBucket < bBucket;
+
+        const double aPrice = a.logisticPriceUsd > 0.0 ? a.logisticPriceUsd : 1e17;
+        const double bPrice = b.logisticPriceUsd > 0.0 ? b.logisticPriceUsd : 1e17;
+        if (!qFuzzyCompare(aPrice + 1.0, bPrice + 1.0))
+            return aPrice < bPrice;
+
+        if (aMax != bMax)
+            return (aMax > 0 ? aMax : 9999) < (bMax > 0 ? bMax : 9999);
+        return (aMin > 0 ? aMin : 9999) < (bMin > 0 ? bMin : 9999);
+    });
+    return valid;
+}
+
+QString CjDropshippingApi::pickLogisticName(const QList<FreightOption> &options,
+                                            const QString &preferredName,
+                                            double *priceOut,
+                                            int maxShippingDays,
+                                            QString *agingOut)
+{
+    if (priceOut) *priceOut = 0.0;
+    if (agingOut) agingOut->clear();
+
+    const QList<FreightOption> sorted = sortFreightOptions(options, preferredName, maxShippingDays);
+    if (!sorted.isEmpty()) {
+        const FreightOption &best = sorted.first();
+        if (priceOut) *priceOut = best.logisticPriceUsd;
+        if (agingOut) *agingOut = best.logisticAging.trimmed();
+        return best.logisticName.trimmed();
+    }
+    const QString pref = preferredName.trimmed();
+    return !pref.isEmpty() ? pref : QStringLiteral("CJPacket Ordinary");
+}
+
+QJsonObject CjDropshippingApi::buildCustomerOrderV2Payload(
+    const QString &orderNumber,
+    const QString &customerName,
+    const QString &addressLine1,
+    const QString &addressLine2,
+    const QString &city,
+    const QString &province,
+    const QString &postalCode,
+    const QString &countryCode,
+    const QString &phone,
+    const QString &email,
+    const QList<CustomerOrderProduct> &products,
+    const QString &logisticName,
+    const QString &storageId,
+    const QString &fromCountryCode,
+    const QString &remark,
+    int iossType,
+    const QString &iossNumber)
+{
+    const QString destCc = countryCode.trimmed().toUpper().left(2);
+    const QString originCc = normalizeWarehouseCountry(fromCountryCode, QStringLiteral("CN"));
+    const QString cleanedProvince = !province.trimmed().isEmpty()
+        ? province.trimmed()
+        : (!city.trimmed().isEmpty() ? city.trimmed() : destCc);
+    const QString cleanedPhone = !phone.trimmed().isEmpty()
+        ? phone.trimmed()
+        : QStringLiteral("0000000000");
+
+    QJsonArray prodArr;
+    for (const CustomerOrderProduct &p : products) {
+        if (p.vid.trimmed().isEmpty() || p.quantity <= 0)
+            continue;
+        QJsonObject po;
+        po.insert(QStringLiteral("vid"), p.vid.trimmed());
+        po.insert(QStringLiteral("quantity"), p.quantity);
+        if (!p.storeLineItemId.trimmed().isEmpty())
+            po.insert(QStringLiteral("storeLineItemId"), p.storeLineItemId.trimmed());
+        prodArr.append(po);
+    }
+
+    QJsonObject payload;
+    payload.insert(QStringLiteral("orderNumber"), orderNumber.trimmed());
+    payload.insert(QStringLiteral("shippingZip"), postalCode.trimmed());
+    payload.insert(QStringLiteral("shippingCountryCode"), destCc);
+    payload.insert(QStringLiteral("shippingCountry"), destCc);
+    payload.insert(QStringLiteral("shippingProvince"), cleanedProvince);
+    payload.insert(QStringLiteral("shippingCity"), city.trimmed());
+    payload.insert(QStringLiteral("shippingAddress"), addressLine1.trimmed());
+    payload.insert(QStringLiteral("shippingAddress2"), addressLine2.trimmed());
+    payload.insert(QStringLiteral("shippingCustomerName"),
+                   !customerName.trimmed().isEmpty() ? customerName.trimmed() : QStringLiteral("Customer"));
+    payload.insert(QStringLiteral("shippingPhone"), cleanedPhone);
+    payload.insert(QStringLiteral("email"), email.trimmed());
+    payload.insert(QStringLiteral("fromCountryCode"), originCc);
+    payload.insert(QStringLiteral("logisticName"),
+                   !logisticName.trimmed().isEmpty() ? logisticName.trimmed() : QStringLiteral("CJPacket Ordinary"));
+    payload.insert(QStringLiteral("payType"), 3); // Hard guard: create-only UNPAID
+    if (!remark.trimmed().isEmpty())
+        payload.insert(QStringLiteral("remark"), remark.trimmed());
+    payload.insert(QStringLiteral("products"), prodArr);
+
+    if (!storageId.trimmed().isEmpty())
+        payload.insert(QStringLiteral("storageId"), storageId.trimmed());
+
+    // EU IOSS applies only to imports from outside EU27 into EU27.
+    if (iossType > 0 && isEuMemberState(destCc) && !isEuMemberState(originCc)) {
+        payload.insert(QStringLiteral("iossType"), iossType);
+        if (iossType == 2 && !iossNumber.trimmed().isEmpty())
+            payload.insert(QStringLiteral("iossNumber"), iossNumber.trimmed().toUpper());
+    }
+    return payload;
+}
+
+QCoro::Task<void> CjDropshippingApi::calculateFreight(QString startCountryCode,
+                                                      QString endCountryCode,
+                                                      QList<CustomerOrderProduct> products,
+                                                      QList<FreightOption> *out)
+{
+    if (out) out->clear();
+    if (!out || products.isEmpty())
+        co_return;
+
+    QJsonArray prodArr;
+    for (const CustomerOrderProduct &p : products) {
+        if (p.vid.trimmed().isEmpty() || p.quantity <= 0)
+            continue;
+        prodArr.append(QJsonObject{
+            {QStringLiteral("vid"), p.vid.trimmed()},
+            {QStringLiteral("quantity"), p.quantity},
+        });
+    }
+    if (prodArr.isEmpty())
+        co_return;
+
+    QJsonObject req;
+    req.insert(QStringLiteral("startCountryCode"),
+               normalizeWarehouseCountry(startCountryCode, QStringLiteral("CN")));
+    req.insert(QStringLiteral("endCountryCode"),
+               endCountryCode.trimmed().isEmpty() ? QStringLiteral("US")
+                                                  : endCountryCode.trimmed().toUpper().left(2));
+    req.insert(QStringLiteral("products"), prodArr);
+
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("POST"),
+                       QStringLiteral("/api2.0/v1/logistic/freightCalculate"),
+                       req, true, &resp);
+    if (!m_lastError.isEmpty())
+        co_return;
+
+    const QJsonArray arr = resp.value(QStringLiteral("data")).toArray();
+    for (const QJsonValue &v : arr) {
+        const QJsonObject o = v.toObject();
+        FreightOption opt;
+        opt.logisticName     = firstNonEmptyStr(o, {QStringLiteral("logisticName")});
+        opt.logisticAging    = firstNonEmptyStr(o, {QStringLiteral("logisticAging")});
+        opt.logisticPriceUsd = firstDouble(o, {QStringLiteral("logisticPrice"), QStringLiteral("totalPostageFee")}, 0.0);
+        if (!opt.logisticName.isEmpty())
+            out->append(std::move(opt));
+    }
+}
+
+QCoro::Task<void> CjDropshippingApi::createUnpaidOrderV2(QJsonObject payloadBody,
+                                                         CustomerOrderResult *out)
+{
+    if (out) *out = CustomerOrderResult{};
+    // Hard guard: NEVER allow automatic wallet payment (payType=2).
+    payloadBody.insert(QStringLiteral("payType"), 3);
+
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("POST"),
+                       QStringLiteral("/api2.0/v1/shopping/order/createOrderV2"),
+                       payloadBody, true, &resp);
+    if (!m_lastError.isEmpty()) {
+        if (out) {
+            out->success = false;
+            out->message = m_lastError;
+            out->rawResponse = resp;
+        }
+        co_return;
+    }
+
+    const QJsonObject data = resp.value(QStringLiteral("data")).toObject();
+    const QString cjOid = firstNonEmptyStr(data, {QStringLiteral("orderId"), QStringLiteral("cjOrderId")});
+    if (cjOid.isEmpty()) {
+        m_lastError = QStringLiteral("CJ createOrderV2 succeeded but returned no orderId.");
+        if (out) {
+            out->success = false;
+            out->message = m_lastError;
+            out->rawResponse = resp;
+        }
+        co_return;
+    }
+
+    if (out) {
+        out->success          = true;
+        out->cjOrderId        = cjOid;
+        out->orderNumber      = payloadBody.value(QStringLiteral("orderNumber")).toString();
+        out->productAmountUsd = firstDouble(data, {QStringLiteral("productAmount"), QStringLiteral("orderAmount")}, 0.0);
+        out->postageUsd       = firstDouble(data, {QStringLiteral("postageAmount")}, 0.0);
+        out->message          = firstNonEmptyStr(resp, {QStringLiteral("message")});
+        out->rawResponse      = resp;
+    }
+}
+
+QCoro::Task<void> CjDropshippingApi::addOrdersToCart(QStringList cjOrderIds, QJsonObject *respOut)
+{
+    if (respOut) *respOut = {};
+    QJsonArray idArr;
+    for (const QString &id : cjOrderIds) {
+        if (!id.trimmed().isEmpty())
+            idArr.append(id.trimmed());
+    }
+    if (idArr.isEmpty())
+        co_return;
+
+    QJsonObject req;
+    req.insert(QStringLiteral("cjOrderIdList"), idArr);
+
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("POST"),
+                       QStringLiteral("/api2.0/v1/shopping/order/addCart"),
+                       req, true, &resp);
+    if (respOut)
+        *respOut = resp;
+}
+
+QCoro::Task<void> CjDropshippingApi::confirmCartOrders(QStringList cjOrderIds, QString *shipmentsIdOut)
+{
+    if (shipmentsIdOut) shipmentsIdOut->clear();
+    QJsonArray idArr;
+    for (const QString &id : cjOrderIds) {
+        if (!id.trimmed().isEmpty())
+            idArr.append(id.trimmed());
+    }
+    if (idArr.isEmpty())
+        co_return;
+
+    QJsonObject req;
+    req.insert(QStringLiteral("cjOrderIdList"), idArr);
+
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("POST"),
+                       QStringLiteral("/api2.0/v1/shopping/order/addCartConfirm"),
+                       req, true, &resp);
+    if (!m_lastError.isEmpty())
+        co_return;
+
+    const QJsonObject data = resp.value(QStringLiteral("data")).toObject();
+    if (shipmentsIdOut)
+        *shipmentsIdOut = firstNonEmptyStr(data, {QStringLiteral("shipmentsId")});
+}
+
+QCoro::Task<void> CjDropshippingApi::generateParentOrder(QString shipmentsId, QString *parentOrderIdOut)
+{
+    if (parentOrderIdOut) parentOrderIdOut->clear();
+    const QString sid = shipmentsId.trimmed();
+    if (sid.isEmpty())
+        co_return;
+
+    QJsonObject req;
+    req.insert(QStringLiteral("shipmentOrderId"), sid);
+
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("POST"),
+                       QStringLiteral("/api2.0/v1/shopping/order/saveGenerateParentOrder"),
+                       req, true, &resp);
+    if (!m_lastError.isEmpty())
+        co_return;
+
+    const QJsonValue dataVal = resp.value(QStringLiteral("data"));
+    if (parentOrderIdOut) {
+        if (dataVal.isObject()) {
+            const QJsonObject po = dataVal.toObject();
+            *parentOrderIdOut = firstNonEmptyStr(po, {QStringLiteral("shipmentOrderId"),
+                                                      QStringLiteral("parentOrderId"),
+                                                      QStringLiteral("payId")});
+        } else if (dataVal.isString()) {
+            *parentOrderIdOut = dataVal.toString().trimmed();
+        }
+        if (parentOrderIdOut->isEmpty())
+            *parentOrderIdOut = sid;
+    }
+}
+
+namespace {
+CjDropshippingApi::CustomerOrderDetail parseCustomerOrderDetail(const QJsonObject &o)
+{
+    CjDropshippingApi::CustomerOrderDetail d;
+    d.cjOrderId       = firstNonEmptyStr(o, {QStringLiteral("orderId"), QStringLiteral("cjOrderId")});
+    d.orderNumber     = firstNonEmptyStr(o, {QStringLiteral("orderNum"), QStringLiteral("orderNumber")});
+    d.orderStatus     = firstNonEmptyStr(o, {QStringLiteral("orderStatus"), QStringLiteral("status")});
+    d.trackNumber     = firstNonEmptyStr(o, {QStringLiteral("trackNumber"), QStringLiteral("trackingNumber")});
+    d.logisticName    = firstNonEmptyStr(o, {QStringLiteral("logisticName")});
+    d.fromCountryCode = firstNonEmptyStr(o, {QStringLiteral("fromCountryCode")});
+    d.storageId       = firstNonEmptyStr(o, {QStringLiteral("storageId")});
+    d.raw             = o;
+    return d;
+}
+} // namespace
+
+QCoro::Task<void> CjDropshippingApi::fetchOrderDetail(QString cjOrderId, CustomerOrderDetail *out)
+{
+    if (out) *out = CustomerOrderDetail{};
+    const QString oid = cjOrderId.trimmed();
+    if (oid.isEmpty() || !out)
+        co_return;
+
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("orderId"), oid);
+    const QString path = QStringLiteral("/api2.0/v1/shopping/order/getOrderDetail?") + q.toString(QUrl::FullyEncoded);
+
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("GET"), path, {}, true, &resp);
+    if (!m_lastError.isEmpty())
+        co_return;
+
+    const QJsonObject data = resp.value(QStringLiteral("data")).toObject();
+    if (!data.isEmpty())
+        *out = parseCustomerOrderDetail(data);
+}
+
+QCoro::Task<void> CjDropshippingApi::fetchOrderList(QString orderNumberFilter,
+                                                    int pageNum,
+                                                    int pageSize,
+                                                    QList<CustomerOrderDetail> *out)
+{
+    if (out) out->clear();
+    if (!out)
+        co_return;
+
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("pageNum"), QString::number(qMax(1, pageNum)));
+    q.addQueryItem(QStringLiteral("pageSize"), QString::number(qBound(1, pageSize, 100)));
+    const QString filter = orderNumberFilter.trimmed();
+    if (!filter.isEmpty())
+        q.addQueryItem(QStringLiteral("orderIds"), filter);
+
+    const QString path = QStringLiteral("/api2.0/v1/shopping/order/list?") + q.toString(QUrl::FullyEncoded);
+
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("GET"), path, {}, true, &resp);
+    if (!m_lastError.isEmpty())
+        co_return;
+
+    const QJsonObject data = resp.value(QStringLiteral("data")).toObject();
+    const QJsonArray list = data.value(QStringLiteral("list")).toArray();
+    for (const QJsonValue &v : list) {
+        CustomerOrderDetail d = parseCustomerOrderDetail(v.toObject());
+        if (!d.cjOrderId.isEmpty() || !d.orderNumber.isEmpty())
+            out->append(std::move(d));
+    }
+}
+
+QCoro::Task<void> CjDropshippingApi::deleteOrder(QString cjOrderId, bool *okOut)
+{
+    if (okOut) *okOut = false;
+    const QString oid = cjOrderId.trimmed();
+    if (oid.isEmpty()) {
+        m_lastError = QStringLiteral("CJ orderId is empty.");
+        co_return;
+    }
+
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("orderId"), oid);
+    const QString path = QStringLiteral("/api2.0/v1/shopping/order/deleteOrder?") + q.toString(QUrl::FullyEncoded);
+
+    QJsonObject resp;
+    co_await _sendJson(QStringLiteral("DELETE"), path, {}, true, &resp);
+    if (!m_lastError.isEmpty())
+        co_return;
+    if (okOut)
+        *okOut = true;
+}
+
+bool CjDropshippingApi::isCancelledStatus(const QString &orderStatus)
+{
+    const QString s = orderStatus.trimmed().toUpper();
+    return s == QLatin1String("CANCELLED")
+        || s == QLatin1String("CANCELED")
+        || s == QLatin1String("TRASH")
+        || s == QLatin1String("DELETED")
+        || s == QLatin1String("CLOSED");
 }

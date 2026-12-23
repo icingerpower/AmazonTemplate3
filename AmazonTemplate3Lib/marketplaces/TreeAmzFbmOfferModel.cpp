@@ -1333,7 +1333,33 @@ TreeAmzFbmOfferModel::collectListingRefreshPlan(
         }
     }
 
-    if (targetBaseSkus.isEmpty())
+    // Also collect zero-stock mapped / known -FBM base SKUs so Pass B can
+    // discover any existing <sku>-FBM listing on other continents whose CJ stock
+    // just dropped to 0 and PATCH it down to 0.
+    QStringList zeroStockFbmBaseSkus;
+    QSet<QString> seenZeroFbmLower;
+    auto addZeroFbmBase = [&](const QString &sku) {
+        const QString trimmed = sku.trimmed();
+        const QString low = trimmed.toLower();
+        if (low.isEmpty() || isFbmSku(trimmed)
+            || seenBaseLower.contains(low) || seenZeroFbmLower.contains(low)) {
+            return;
+        }
+        seenZeroFbmLower.insert(low);
+        zeroStockFbmBaseSkus.append(trimmed);
+    };
+    if (m_mappingStore) {
+        const auto &allMappings = m_mappingStore->all();
+        for (auto it = allMappings.cbegin(); it != allMappings.cend(); ++it)
+            addZeroFbmBase(it.value().amazonSku);
+    }
+    for (auto it = fbmRowByLower.cbegin(); it != fbmRowByLower.cend(); ++it)
+        addZeroFbmBase(baseSkuFromFbm(it.value()->sku));
+    for (auto it = m_extraExistingFbmMarkets.cbegin(); it != m_extraExistingFbmMarkets.cend(); ++it)
+        addZeroFbmBase(it.key());
+    zeroStockFbmBaseSkus.sort(Qt::CaseInsensitive);
+
+    if (targetBaseSkus.isEmpty() && zeroStockFbmBaseSkus.isEmpty())
         return {};
 
     auto isFresh = [&](const Pricing::Listing &l) {
@@ -1371,6 +1397,29 @@ TreeAmzFbmOfferModel::collectListingRefreshPlan(
             if (needBase)
                 addFetchSku(baseSku);
 
+            const QString fbmSku = fbmSkuForBase(baseSku);
+            const Pricing::Row *fbmRow = fbmRowByLower.value(fbmSku.toLower(), nullptr);
+            const QSet<QString> extraFbmMps = m_extraExistingFbmMarkets.value(baseLower);
+            bool needFbm = (!fbmRow);
+            if (!needFbm) {
+                for (const Pricing::Market &m : regMarkets) {
+                    if (extraFbmMps.contains(m.id))
+                        continue;
+                    const auto l = fbmRow->listings.value(m.id);
+                    if (!isFresh(l)) {
+                        needFbm = true;
+                        break;
+                    }
+                }
+            }
+            if (needFbm)
+                addFetchSku(fbmSku);
+        }
+
+        // For zero-stock mapped SKUs, only check the <sku>-FBM listing (never base FBA SKU)
+        // when it is not freshly cached, so existing offers on other continents get zeroed to 0.
+        for (const QString &baseSku : zeroStockFbmBaseSkus) {
+            const QString baseLower = baseSku.toLower();
             const QString fbmSku = fbmSkuForBase(baseSku);
             const Pricing::Row *fbmRow = fbmRowByLower.value(fbmSku.toLower(), nullptr);
             const QSet<QString> extraFbmMps = m_extraExistingFbmMarkets.value(baseLower);

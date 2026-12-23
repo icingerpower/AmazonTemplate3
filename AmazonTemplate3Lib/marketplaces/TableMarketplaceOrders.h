@@ -48,13 +48,21 @@ public:
         QDateTime returnUpdatedAt;      // UTC timestamp of latest return status change
 
         // Hidden fulfillment fields for sync
-        QString marketplaceId;  // AbstractTargetMarketplace::id() the order belongs to
-        QString parentOrderSn;  // MarketOrder::orderId
-        QString orderSn;        // MarketOrder::itemId
+        QString marketplaceId;  // AbstractTargetMarketplace::id() or region/store id the order belongs to
+        QString parentOrderSn;  // MarketOrder::orderId (Amazon: AmazonOrderId; Temu: parentOrderSn)
+        QString orderSn;        // MarketOrder::itemId  (Amazon: OrderItemId;   Temu: orderSn)
         QString sku;            // seller SKU (marketplace extCode = source SKU)
         qint64 goodsId = 0;
         qint64 skuId = 0;
         int quantity = 0;
+
+        // Optional marketplace-specific metadata (e.g. Amazon FBM -> CJ)
+        QString amazonMarketplaceId; // e.g. "ATVPDKIKX0DER" for SP-API confirmShipment
+        QString amazonRegionKey;     // e.g. "na", "eu", "jp", "ae", "sa"
+        QString iossNumber;          // optional EU Marketplace Facilitator IOSS number
+        QString buyerEmail;
+        QString productTitle;
+        QString cjStatus;            // e.g. "UNPAID", "PAID", "SHIPPED"
     };
 
     struct SyncBatch {

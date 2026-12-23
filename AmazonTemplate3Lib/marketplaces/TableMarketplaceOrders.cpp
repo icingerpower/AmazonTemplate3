@@ -152,25 +152,38 @@ QVariant TableMarketplaceOrders::data(const QModelIndex &index, int role) const
         return QBrush(returnRequestBackgroundColor());
     }
 
-    if (role == Qt::ToolTipRole && order.isReturnRequest) {
-        QStringList lines;
-        lines << (order.returnState.isEmpty()
-                      ? tr("Return request")
-                      : tr("Return request (%1)").arg(order.returnState));
-        if (!order.afterSalesId.isEmpty())
-            lines << tr("After-sales ID: %1").arg(order.afterSalesId);
-        if (order.returnUpdatedAt.isValid())
-            lines << tr("Updated: %1").arg(order.returnUpdatedAt.toLocalTime()
-                                               .toString(QStringLiteral("yyyy-MM-dd HH:mm")));
-        if (!order.returnTrackingNumber.isEmpty()) {
-            lines << (order.returnCarrierName.isEmpty()
-                          ? tr("Return tracking: %1").arg(order.returnTrackingNumber)
-                          : tr("Return tracking: %1 (%2)").arg(order.returnTrackingNumber,
-                                                               order.returnCarrierName));
+    if (role == Qt::ToolTipRole) {
+        if (order.isReturnRequest) {
+            QStringList lines;
+            lines << (order.returnState.isEmpty()
+                          ? tr("Return request")
+                          : tr("Return request (%1)").arg(order.returnState));
+            if (!order.afterSalesId.isEmpty())
+                lines << tr("After-sales ID: %1").arg(order.afterSalesId);
+            if (order.returnUpdatedAt.isValid())
+                lines << tr("Updated: %1").arg(order.returnUpdatedAt.toLocalTime()
+                                                   .toString(QStringLiteral("yyyy-MM-dd HH:mm")));
+            if (!order.returnTrackingNumber.isEmpty()) {
+                lines << (order.returnCarrierName.isEmpty()
+                              ? tr("Return tracking: %1").arg(order.returnTrackingNumber)
+                              : tr("Return tracking: %1 (%2)").arg(order.returnTrackingNumber,
+                                                                   order.returnCarrierName));
+            }
+            if (!order.returnReason.isEmpty())
+                lines << tr("Reason: %1").arg(order.returnReason);
+            return lines.join(QLatin1Char('\n'));
         }
-        if (!order.returnReason.isEmpty())
-            lines << tr("Reason: %1").arg(order.returnReason);
-        return lines.join(QLatin1Char('\n'));
+        QStringList lines;
+        if (!order.sku.isEmpty())
+            lines << tr("SKU: %1 (qty %2)").arg(order.sku).arg(order.quantity);
+        if (!order.productTitle.isEmpty())
+            lines << order.productTitle;
+        if (!order.orderSn.isEmpty() && order.orderSn != order.targetOrderId)
+            lines << tr("Order Item ID: %1").arg(order.orderSn);
+        if (!order.cjStatus.isEmpty())
+            lines << tr("CJ Status: %1").arg(order.cjStatus);
+        if (!lines.isEmpty())
+            return lines.join(QLatin1Char('\n'));
     }
 
     if (role == Qt::DisplayRole || role == Qt::EditRole) {
@@ -186,8 +199,11 @@ QVariant TableMarketplaceOrders::data(const QModelIndex &index, int role) const
                     ? order.orderDate.toLocalTime().toString(QStringLiteral("yyyy-MM-dd HH:mm"))
                     : QString();
             case ColType:
-                if (!order.isReturnRequest)
+                if (!order.isReturnRequest) {
+                    if (!order.cjStatus.isEmpty())
+                        return tr("Unshipped (CJ: %1)").arg(order.cjStatus);
                     return tr("Unshipped");
+                }
                 return order.returnState.isEmpty()
                     ? tr("Return request")
                     : tr("Return request (%1)").arg(order.returnState);
